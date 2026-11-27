@@ -1,5 +1,5 @@
 //! Fuzz-style tests for the GO Challenge 1 `case.raw` reader: truncated, malformed and oversized
-//! input must give an `Err`, never a panic. As in `matpower_fuzz_test.rs`, inputs are generated
+//! input must give an `Err`, never a panic, and so must converting what does read into a `Case`. As in `matpower_fuzz_test.rs`, inputs are generated
 //! deterministically from a fixed seed, so a failure always reproduces, and the seeds are the
 //! hand-written fixture, since the datasets aren't committed.
 
@@ -104,11 +104,13 @@ fn mutate(input: &[u8], rng: &mut Lcg) -> Vec<u8> {
     bytes
 }
 
-/// Parses `bytes` through `RawCase::from_bytes`, the path `from_path` uses, and fails the test
-/// if parsing panics.
+/// Parses `bytes` through `RawCase::from_bytes`, the path `from_path` uses, converts the result
+/// with `to_case` if it reads, and fails the test if either panics.
 fn assert_no_panic(bytes: &[u8]) {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let _ = RawCase::from_bytes(bytes);
+        if let Ok(raw) = RawCase::from_bytes(bytes) {
+            let _ = raw.to_case();
+        }
     }));
     if result.is_err() {
         panic!(
@@ -122,8 +124,13 @@ fn assert_no_panic(bytes: &[u8]) {
 fn go_raw_seeds_parse() {
     // The mutations only probe the reader if they start from valid input
     for seed in seeds() {
-        if let Err(err) = RawCase::parse(&seed) {
-            panic!("seed doesn't parse: {err}");
+        match RawCase::parse(&seed) {
+            Ok(raw) => {
+                if let Err(err) = raw.to_case() {
+                    panic!("seed doesn't convert: {err}");
+                }
+            }
+            Err(err) => panic!("seed doesn't parse: {err}"),
         }
     }
 }

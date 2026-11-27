@@ -1,5 +1,5 @@
 //! The GO Challenge 1 `case.raw` reader on the fetched data (`scripts/fetch-go-c1.sh`): every
-//! scenario of both bundles reads, and the totals and sizes match what G2's throwaway reader
+//! scenario of both bundles reads and converts into a `Case`, and the totals and sizes match what G2's throwaway reader
 //! counted (`docs/GoParserChecklist.md`, "What the data holds"), so each checks the other. It
 //! skips when the data isn't fetched, unless `YBUS_REQUIRE_CASES=1`, as in CI. Also tests the
 //! data's locator in `common`.
@@ -174,7 +174,7 @@ const SIZES: [(&str, usize, Ranges); 5] = [
 ];
 
 #[test]
-fn every_fetched_case_raw_reads_and_matches_g2s_counts() {
+fn every_fetched_case_raw_reads_converts_and_matches_g2s_counts() {
     let Some(dir) = common::go_c1_dir() else {
         return; // not fetched; the skip was reported on stderr
     };
@@ -189,6 +189,13 @@ fn every_fetched_case_raw_reads_and_matches_g2s_counts() {
         let path = scenario.join("case.raw");
         let case = RawCase::from_path(&path)
             .unwrap_or_else(|err| panic!("{} doesn't read: {err}", path.display()));
+        let (converted, _) = case
+            .to_case()
+            .unwrap_or_else(|err| panic!("{} doesn't convert: {err}", path.display()));
+        assert_eq!(
+            converted.branch.len(),
+            case.lines.len() + case.transformers.len()
+        );
         let transformers = &case.transformers;
         for (total, count) in totals.iter_mut().zip([
             case.buses.len(),

@@ -790,9 +790,18 @@ for scen in sorted(glob.glob('*/Original_Dataset_*/Network_*/scenario_*')):
 
 ## Phase G4: Conversion to `Case`
 
-- [ ] `RawCase::to_case` returns a validated `Case` and `GoKeys`. `GoKeys` maps each bus I to
-      its row, each generator's (I, ID) to its row, and each branch's (I, J, CKT) to its row,
-      with lines before transformers.
+- [x] `RawCase::to_case` returns a validated `Case` and `GoKeys` (`case/go/convert.rs`).
+      `GoKeys` maps each bus I to its row, each generator's (I, ID) to its row, and each
+      branch's (I, J, CKT) to its row, with lines before transformers. Case rows follow
+      `RawCase`'s, so what `Case` doesn't hold lines up with them.
+      - **Errors,** each naming `case.raw` and the record's line:
+        - a bus number used twice
+        - a record at a bus that doesn't exist
+        - two loads, fixed shunts or generators with one (I, ID)
+        - two branches with one (I, J, CKT), lines and transformers together, since
+          `case.con` names either the same way
+        - a second switched shunt at a bus
+        - the CW, CZ and CM rules below
       - **Buses:**
         - In-service loads sum into the demand and in-service fixed shunts into the shunt.
         - In-service switched shunts add BINIT to the susceptance, as given, even outside its
@@ -805,13 +814,18 @@ for scen in sorted(glob.glob('*/Original_Dataset_*/Network_*/scenario_*')):
           STAT.
         - `vg_pu` is the bus's VM, since VS isn't used.
         - The capability curve and ramp columns are 0.
-      - **Lines:** R, X and B, with RATEA as `rate_a` and RATEC as `rate_c`.
+      - **Lines:** R, X and B, with RATEA as `rate_a` and RATEC as `rate_c` (and RATEB as
+        `rate_b`, unused). GI, BI, GJ and BJ are ignored, as C.7 says; the data has none.
       - **Transformers:** R12 and X12, no charging, WINDV1/WINDV2 as the tap, ANG1 as the
         shift, MAG1 and MAG2 as `g_mag` and `b_mag`, and RATA1 and RATC1 as the ratings.
         CW and CM must be 1, and CZ 1, or 2 where that's equivalent (SBASE12 equal to SBASE,
         and NOMV1 and NOMV2 each 0 or their bus's BASKV, decided in G2). Anything else is an
         error naming the line. G3's reader already refuses a nonzero K.
       - **Angle limits:** ±360.
+
+      Tests: the fixture converts to values worked out by hand, with its keys, and each
+      error is checked for its line (`tests/go_case_test.rs`). Every fetched scenario
+      converts (`tests/go_raw_data_test.rs`), and the fuzz test converts what reads.
 - [ ] Switched-shunt ranges by C.9's rule, and contingency voltage limits, on `RawCase`. Tests
       check them on the fixtures.
 - [ ] **Write the bar** for the base case checks here, before running them on the data: the
