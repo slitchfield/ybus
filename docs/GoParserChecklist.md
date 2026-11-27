@@ -837,9 +837,38 @@ for scen in sorted(glob.glob('*/Original_Dataset_*/Network_*/scenario_*')):
       values outside their range, of which 630 are within 0.04 MVAr, 7 are 0.04 to 1 MVAr out
       and 53 are 1 to 19.9 MVAr out. G2's 8 includes 4 shunts whose first block has steps of
       0 MVAr, as well as the 4 with N1 = 0.
-- [ ] **Write the bar** for the base case checks here, before running them on the data: the
+- [x] **Write the bar** for the base case checks here, before running them on the data: the
       largest bus mismatch, in p.u., allowed at the Real-Time operating point, and how closely
-      the AC power flow must reproduce the file's VM and VA.
+      the AC power flow must reproduce the file's VM and VA. Decided with the maintainer
+      (2026-11-27), before any mismatch was computed. It applies to every Real-Time scenario
+      in the two bundles (120).
+      - **The mismatch** is `V ∘ conj(Ybus V) − Sbus` over the connected buses, in p.u. on
+        SBASE. V is the file's VM and VA. Sbus is the in-service generators' PG + jQG less the
+        loads. Ybus is built by `AcModel` from the converted case, with the shunts and BINIT.
+      - **Why two parts:** the files round VM to about 5 decimals and VA to about 4. On a
+        low-impedance branch, that alone can leave a mismatch near 0.01 p.u. The median
+        nonzero MAG2 is 0.0036 p.u., below that noise, so an absolute limit can't show the
+        magnetizing model is right; only a comparison can.
+
+      The bar:
+      1. **The absolute limit:** the largest |ΔP| or |ΔQ| at any bus is at most 0.01 p.u.
+         (1 MW or MVAr on 100 MVA).
+      2. **The model comparison:** the 2-norm of the mismatch over the buses at either end of
+         an in-service transformer must be smaller with our model than with each wrong one,
+         in every scenario where the wrong one changes anything. Elsewhere the models' mismatches
+         are identical. The wrong models:
+         - **the magnetizing admittance dropped,** where any in-service transformer has one
+         - **the magnetizing admittance divided by τ²,** as if it were on the far side of the
+           ratio, where one also has τ ≠ 1
+         - **the series impedance on winding 1's side of the ratio:** the branch reversed, with
+           tap 1/τ and shift −θ, and the magnetizing admittance kept at bus I. This applies
+           where any in-service transformer has τ ≠ 1 or θ ≠ 0.
+      3. **The AC power flow:** Newton's method with the default options (reactive limits not
+         enforced), started from the file's point, converges. Its VM is within 1e-3 p.u. of
+         the file's and its VA within 0.1° on every connected bus. The reference bus keeps
+         the file's angle, so the angles compare directly.
+
+      A miss is recorded and investigated, and the bar changes only with the maintainer.
 - [ ] **The base case checks,** on every Real-Time scenario in the two bundles:
       - the AC bus mismatch at the file's operating point, computed with our admittances, which
         checks the transformer and magnetizing model against Challenge 1's own equations
