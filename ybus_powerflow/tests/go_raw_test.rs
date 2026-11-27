@@ -171,3 +171,40 @@ fn path_and_bytes_read_as_the_text_does() {
         .to_string()
         .starts_with("can't read case file no/such/case.raw:"));
 }
+
+#[test]
+fn switched_shunt_ranges_follow_c9() {
+    let range =
+        |text: &str| RawCase::parse(text).unwrap().switched_shunts[0].susceptance_range_mvar();
+    let lines = fixture_lines();
+    let with_shunt = |from: &str, to: &str| {
+        let mut edited = lines.clone();
+        assert!(edited[47].contains(from), "line 48 has no {from:?}");
+        edited[47] = edited[47].replacen(from, to, 1);
+        edited.join("\n") + "\n"
+    };
+
+    // Blocks of 2 × 10 and 1 × −5 MVAr, then none
+    assert_eq!(range(&fixture()), (-5.0, 20.0));
+    // A block after the first empty one isn't counted
+    assert_eq!(
+        range(&with_shunt(
+            "  0,     0.00,  0,     0.00,",
+            "  0,     0.00,  3,     4.00,"
+        )),
+        (-5.0, 20.0)
+    );
+    // Nor is one after a block whose steps are 0 MVAr
+    assert_eq!(
+        range(&with_shunt("  1,    -5.00,", "  1,     0.00,")),
+        (0.0, 20.0)
+    );
+    // No blocks at all: the range is a point
+    assert_eq!(
+        range(&with_shunt(
+            "  2,    10.00,  1,    -5.00,",
+            "  0,     0.00,  0,     0.00,"
+        )),
+        (0.0, 0.0)
+    );
+}

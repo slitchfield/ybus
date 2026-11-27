@@ -179,7 +179,8 @@ departure is in bold.
   - **Generators:** 35,720 of 88,160 are out of service, and MBASE is 0 on 27,160.
   - **Switched shunts:**
     - The blocks have no gaps: no nonzero block follows a zero one.
-    - 8 shunts have no blocks, so their range is [0, 0].
+    - 8 shunts have no blocks, so their range is [0, 0]. (Clarified 2026-11-27, by G4's
+      ranges: 4 have N1 = 0, and 4 have steps of 0 MVAr in their first block.)
     - **690 BINIT values lie outside the C.9 range,** all in the Real-Time parts of Networks 05
       and 07. Of those, 630 are within 0.04 MVAr of the range, 7 are between 0.04 and 1 MVAr
     outside it, and 53 are 1 to 19.9 MVAr outside.
@@ -826,8 +827,16 @@ for scen in sorted(glob.glob('*/Original_Dataset_*/Network_*/scenario_*')):
       Tests: the fixture converts to values worked out by hand, with its keys, and each
       error is checked for its line (`tests/go_case_test.rs`). Every fetched scenario
       converts (`tests/go_raw_data_test.rs`), and the fuzz test converts what reads.
-- [ ] Switched-shunt ranges by C.9's rule, and contingency voltage limits, on `RawCase`. Tests
-      check them on the fixtures.
+- [x] Switched-shunt ranges by C.9's rule, and contingency voltage limits, on `RawCase`.
+      `RawSwitchedShunt::susceptance_range_mvar` sums the negative and the positive block
+      totals N·B over the leading blocks, up to the first whose total is 0. The contingency
+      voltage limits need nothing new: they're `RawBus::evhi_pu` and `evlo_pu`, in `Case`'s
+      bus order. Tests: the fixture's range, with a block after an empty one, one after a
+      0 MVAr block, and none at all (`tests/go_raw_test.rs`). Over the data, the ranges give
+      G2's counts (`tests/go_raw_data_test.rs`): 8 shunts with range [0, 0], and 690 BINIT
+      values outside their range, of which 630 are within 0.04 MVAr, 7 are 0.04 to 1 MVAr out
+      and 53 are 1 to 19.9 MVAr out. G2's 8 includes 4 shunts whose first block has steps of
+      0 MVAr, as well as the 4 with N1 = 0.
 - [ ] **Write the bar** for the base case checks here, before running them on the data: the
       largest bus mismatch, in p.u., allowed at the Real-Time operating point, and how closely
       the AC power flow must reproduce the file's VM and VA.

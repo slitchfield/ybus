@@ -1,8 +1,8 @@
 //! The GO Challenge 1 `case.raw` reader on the fetched data (`scripts/fetch-go-c1.sh`): every
-//! scenario of both bundles reads and converts into a `Case`, and the totals and sizes match what G2's throwaway reader
-//! counted (`docs/GoParserChecklist.md`, "What the data holds"), so each checks the other. It
-//! skips when the data isn't fetched, unless `YBUS_REQUIRE_CASES=1`, as in CI. Also tests the
-//! data's locator in `common`.
+//! scenario of both bundles reads and converts into a `Case`, and the totals, sizes and
+//! switched-shunt ranges match what G2's throwaway reader counted (`docs/GoParserChecklist.md`,
+//! "What the data holds"), so each checks the other. It skips when the data isn't fetched,
+//! unless `YBUS_REQUIRE_CASES=1`, as in CI. Also tests the data's locator in `common`.
 
 mod common;
 
@@ -185,6 +185,10 @@ fn every_fetched_case_raw_reads_converts_and_matches_g2s_counts() {
     let mut totals = [0usize; 7];
     // Each network's scenarios, and the range of each of its counts
     let mut sizes: BTreeMap<String, (usize, Ranges)> = BTreeMap::new();
+    // Switched shunts whose range is [0, 0], with no blocks or a first block of 0 MVAr, then BINIT values outside their C.9 range by at most
+    //   0.04 MVAr, by 0.04 to 1 MVAr, and by 1 MVAr or more, as G2 binned them; and the largest
+    let mut shunts = [0usize; 4];
+    let mut worst_outside = 0.0f64;
     for scenario in &scenarios {
         let path = scenario.join("case.raw");
         let case = RawCase::from_path(&path)
@@ -207,6 +211,22 @@ fn every_fetched_case_raw_reads_converts_and_matches_g2s_counts() {
             case.generators.iter().filter(|g| !g.status).count(),
         ]) {
             *total += count;
+        }
+
+        for shunt in &case.switched_shunts {
+            let (low, high) = shunt.susceptance_range_mvar();
+            if (low, high) == (0.0, 0.0) {
+                shunts[0] += 1;
+            }
+            let outside = (low - shunt.binit_mvar).max(shunt.binit_mvar - high);
+            if outside > 1e-6 {
+                worst_outside = worst_outside.max(outside);
+                shunts[match outside {
+                    o if o <= 0.04 + 1e-9 => 1,
+                    o if o < 1.0 => 2,
+                    _ => 3,
+                }] += 1;
+            }
         }
 
         let network = scenario
@@ -237,6 +257,15 @@ fn every_fetched_case_raw_reads_converts_and_matches_g2s_counts() {
         totals,
         [455_840, 88_160, 475_878, 153_006, 15_180, 5_700, 35_720],
         "buses, generators, lines, transformers, nonzero MAG2, CZ 2, generators out of service"
+    );
+    assert_eq!(
+        shunts,
+        [8, 630, 7, 53],
+        "switched shunts with range [0, 0], then BINIT outside the range by bin"
+    );
+    assert!(
+        (19.85..19.95).contains(&worst_outside),
+        "the largest BINIT outside its range, {worst_outside} MVAr, isn't G2's 19.9"
     );
     let want: BTreeMap<String, (usize, Ranges)> = SIZES
         .into_iter()

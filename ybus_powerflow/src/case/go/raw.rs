@@ -65,9 +65,12 @@ pub struct RawBus {
     pub nvhi_pu: f64,
     /// NVLO: the base case minimum voltage magnitude (p.u.).
     pub nvlo_pu: f64,
-    /// EVHI: the contingency maximum voltage magnitude (p.u.).
+    /// EVHI: the contingency maximum voltage magnitude (p.u.). `Case` holds only the base case
+    /// limits, NVHI and NVLO, and its bus rows are `RawCase::buses`'s, so this lines up with
+    /// them (see [`RawCase::to_case`]).
     pub evhi_pu: f64,
-    /// EVLO: the contingency minimum voltage magnitude (p.u.).
+    /// EVLO: the contingency minimum voltage magnitude (p.u.); see
+    /// [`evhi_pu`](RawBus::evhi_pu).
     pub evlo_pu: f64,
 }
 
@@ -236,6 +239,30 @@ pub struct RawSwitchedShunt {
     /// N1, B1 to N8, B8: each block's number of steps, and each step's susceptance (MVAr at
     /// 1.0 p.u. voltage).
     pub blocks: [(u32, f64); 8],
+}
+
+impl RawSwitchedShunt {
+    /// The range of susceptance the shunt can be set to (MVAr at 1.0 p.u. voltage), as
+    /// `(minimum, maximum)`, by the formulation's C.9: the sums of the negative and of the
+    /// positive block totals N·B, over the leading blocks up to the first whose total is 0.
+    /// A shunt with no blocks has the range `(0.0, 0.0)`.
+    ///
+    /// The range is taken as Challenge 1 defines it, so it can be continuous where PSS/E's
+    /// steps aren't. [`binit_mvar`](RawSwitchedShunt::binit_mvar) can lie outside it, and
+    /// [`RawCase::to_case`] keeps BINIT as given.
+    pub fn susceptance_range_mvar(&self) -> (f64, f64) {
+        self.blocks
+            .iter()
+            .map(|&(steps, step_mvar)| f64::from(steps) * step_mvar)
+            .take_while(|&total| total != 0.0)
+            .fold((0.0, 0.0), |(low, high), total| {
+                if total < 0.0 {
+                    (low + total, high)
+                } else {
+                    (low, high + total)
+                }
+            })
+    }
 }
 
 /// The sections of a revision 33 `case.raw` after the case identification, in order, with the
