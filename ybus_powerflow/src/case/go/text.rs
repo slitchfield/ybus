@@ -259,8 +259,8 @@ impl<'a> Record<'a> {
     }
 
     /// Field `index`, a short identifier as [`short_id`](Record::short_id) reads it, but which
-    /// may also be written without quotes: `case.rop`'s GENID is quoted in the formulation's
-    /// A.3.1 and bare in every file of the data, as in `1`.
+    /// may also be written without quotes: `case.rop`'s GENID and `case.inl`'s ID are quoted in
+    /// the formulation's A.3.1 and A.4, and bare in every file of the data, as in `1`.
     pub(super) fn short_id_maybe_quoted(
         &self,
         index: usize,

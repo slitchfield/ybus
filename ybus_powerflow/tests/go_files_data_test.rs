@@ -1,8 +1,8 @@
 //! The GO Challenge 1 readers of an instance's other files on the fetched data
-//! (`scripts/fetch-go-c1.sh`), starting with `case.rop`: every scenario's costs resolve against
-//! its `case.raw`, and the counts match what was counted with throwaway scripts
-//! (`docs/GoParserChecklist.md`, "What the data holds"), so each checks the other. It skips
-//! when the data isn't fetched, unless `YBUS_REQUIRE_CASES=1`, as in CI.
+//! (`scripts/fetch-go-c1.sh`), `case.rop` and `case.inl`: every scenario's costs and
+//! participation factors resolve against its `case.raw`, and the counts match what was counted
+//! with throwaway scripts (`docs/GoParserChecklist.md`, "What the data holds"), so each checks
+//! the other. It skips when the data isn't fetched, unless `YBUS_REQUIRE_CASES=1`, as in CI.
 
 mod common;
 
@@ -11,20 +11,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::go_c1_scenarios;
-use ybus_powerflow::case::go::{RawCase, RawCosts};
+use ybus_powerflow::case::go::{RawCase, RawCosts, RawParticipation};
 
-/// The `case.rop` `scenario` uses: its own where its network folder's `inputfiles.ini` says
-/// `ROP=x` (Network 10's), and the network folder's otherwise. `GoInstance` will follow
-/// `inputfiles.ini` itself.
-fn rop_path(scenario: &Path) -> PathBuf {
+/// The `case.<kind>` file `scenario` uses, for `kind` `rop` or `inl`: its own where its network
+/// folder's `inputfiles.ini` says `ROP=x` or `INL=x` (Network 10's), and the network folder's
+/// otherwise. `GoInstance` will follow `inputfiles.ini` itself.
+fn file_path(scenario: &Path, kind: &str) -> PathBuf {
     let network = scenario
         .parent()
         .expect("a scenario is in a network folder");
     let ini = fs::read_to_string(network.join("inputfiles.ini")).expect("every network has one");
-    if ini.lines().any(|line| line.trim() == "ROP=x") {
-        scenario.join("case.rop")
+    let own = format!("{}=x", kind.to_uppercase());
+    let name = format!("case.{kind}");
+    if ini.lines().any(|line| line.trim() == own) {
+        scenario.join(name)
     } else {
-        network.join("case.rop")
+        network.join(name)
     }
 }
 
@@ -42,7 +44,7 @@ fn every_scenario_s_costs_resolve_and_match_the_counts() {
     for scenario in &scenarios {
         let raw = RawCase::from_path(scenario.join("case.raw")).unwrap();
         let (mut case, keys) = raw.to_case().unwrap();
-        let path = rop_path(scenario);
+        let path = file_path(scenario, "rop");
         let costs = files.entry(path.clone()).or_insert_with(|| {
             RawCosts::from_path(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
         });
@@ -85,4 +87,52 @@ fn every_scenario_s_costs_resolve_and_match_the_counts() {
     );
     assert_eq!(zero_x, 4_376);
     assert_eq!((decreasing, concave), (0, 0));
+}
+
+#[test]
+fn every_scenario_s_participation_factors_resolve_and_match_the_counts() {
+    let Some(dir) = common::go_c1_dir() else {
+        return; // not fetched; the skip was reported on stderr
+    };
+    let scenarios = go_c1_scenarios(&dir);
+    assert_eq!(scenarios.len(), 240);
+
+    // Each distinct case.inl, read once, as case.rop is above
+    let mut files: BTreeMap<PathBuf, RawParticipation> = BTreeMap::new();
+    let (mut generators, mut zero_in_service) = (0, 0);
+    for scenario in &scenarios {
+        let raw = RawCase::from_path(scenario.join("case.raw")).unwrap();
+        let (case, keys) = raw.to_case().unwrap();
+        let path = file_path(scenario, "inl");
+        let participation = files.entry(path.clone()).or_insert_with(|| {
+            RawParticipation::from_path(&path)
+                .unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+        });
+        let factors = participation
+            .to_factors(&keys)
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        // Every generator is listed, though A.4 needn't list a factor of 0: to_factors refuses
+        //   a generator listed twice or one case.raw doesn't have, so as many records as
+        //   generators means one each
+        assert_eq!(participation.factors.len(), case.generator.len());
+        generators += factors.len();
+        zero_in_service += factors
+            .iter()
+            .zip(&case.generator)
+            .filter(|(&factor, generator)| factor == 0.0 && generator.status)
+            .count();
+    }
+    assert_eq!(generators, 88_160);
+    // As G2 counted: a factor of 0 on 72 generators, all in service
+    assert_eq!(zero_in_service, 72);
+
+    // Over the distinct files: one record per generator, 72 of them 0, and none negative,
+    //   which the reader refuses
+    assert_eq!(files.len(), 36);
+    let records: Vec<_> = files.values().flat_map(|file| &file.factors).collect();
+    assert_eq!(records.len(), 17_224);
+    assert_eq!(
+        records.iter().filter(|record| record.factor == 0.0).count(),
+        72
+    );
 }

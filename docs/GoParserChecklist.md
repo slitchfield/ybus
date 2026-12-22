@@ -241,6 +241,8 @@ departure is in bold.
     the OPF's piecewise linear costs (`opf/cost.rs`, as MATPOWER's `makeAy`) need.
 - **`case.inl`.** 7 fields per record. Every generator has exactly one record, and none refers to
   a generator that doesn't exist. R is never negative, and it's 0 on 72 in-service generators.
+  **ID is written without quotes** in all 17,224 records, as `case.rop`'s GENID is (found
+  2026-12-22), though A.4 quotes it.
 - **`case.con`.**
   - **Events:** each record has at most one event, as the spec says.
     - 207,902 branch outages: 184,506 lines and 23,396 transformers
@@ -762,6 +764,8 @@ for scen in sorted(glob.glob('*/Original_Dataset_*/Network_*/scenario_*')):
       - **A generator without a `case.inl` record is an error,** naming the file and the
         generator. It never happens in the data, so a missing record means a broken or
         mismatched file. Reading it as a participation factor of 0 was the alternative.
+        (Revised in G5, 2026-12-22: it's read as 0, as the formulation's A.4 lists only the
+        nonzero factors.)
       - **CZ other than 1 is read only where it's equivalent to 1:** CZ 2 with SBASE12 equal to
         SBASE and NOMV1 and NOMV2 each 0 or their bus's BASKV, as all 5,700 in the data are.
         Anything else is an error naming the line, rather than a misreading. Converting by
@@ -1100,8 +1104,9 @@ generator order or onto `OpfOutage`. Errors name the file and the line, as
       - **Errors naming the line:** a record in an unused section, a repeated TBL or LTBL, a
         dispatch unit at a generator `case.raw` doesn't have or a second one at a generator, a
         DSPTBL or CTBL naming no table, and X not strictly increasing. A generator without a
-        dispatch unit is an error naming the file and the generator, as G2 decided for
-        `case.inl`, at the line of the section's terminator. Tables no dispatch unit reaches
+        dispatch unit is an error naming the file and the generator, at the line of the
+        section's terminator. (G2 decided the same for `case.inl`, since revised there by A.4;
+        A.3 gives a cost no such default.) Tables no dispatch unit reaches
         are ignored, as C.10 never reads them.
       - **Convexity isn't required** by the reader: the OPF's piecewise linear costs need it,
         and that's the OPF's to check. The data's curves are all convex.
@@ -1117,17 +1122,34 @@ generator order or onto `OpfOutage`. Errors name the file and the line, as
       decreasing. The fuzz test, renamed `tests/go_fuzz_test.rs`, reads and resolves truncated,
       mutated and oversized `case.rop` input without a panic, including an NPAIRS far beyond
       the points given.
-- [ ] **`.inl`** (`case/go/inl.rs`): `RawInl`, the records' I, ID and R with their lines,
-      resolved with `GoKeys` into participation factors in generator order.
-      - **Errors:** a repeated (I, ID), or one that names no generator, naming the line. A
-        generator without a record is an error naming the file and the generator (decided in
-        G2), at the terminator's line.
-      - **The file ends** with a terminator line: `0`, or `0 / END OF DATA`, or `0` then `Q`,
-        with or without a final newline.
-      - **R is kept as given.** The data has none negative, and 72 in-service generators have 0.
+- [x] **`.inl`** (`case/go/inl.rs`): `RawParticipation::parse` (and `from_bytes`,
+      `from_path`) reads the one section's records, each with its line: I, ID and R, as
+      `RawParticipationFactor`s. `RawParticipation::to_factors(&GoKeys)` resolves them by C.11
+      into participation factors in generator order. Decided with the maintainer (2026-12-22):
+      - **A generator without a record has a factor of 0,** as A.4 says: "Each nonzero
+        generator participation factor is listed". This replaces G2's decision that it's an
+        error, which didn't cite A.4. Every generator is listed in the data, which the
+        whole-data test checks.
+      - **A negative R is an error** naming the line, as A.4 and C.11 have it nonnegative. The
+        data has none.
 
-      Tests: a fixture, its errors, and each of the three endings (`tests/go_inl_test.rs`).
-      Over the data: every generator has a factor, with 72 zeros among those in service.
+      And as read:
+      - **ID is read with or without quotes,** as `case.rop`'s GENID is: A.4 quotes it, and
+        all 17,224 in the data are bare.
+      - **Errors naming the line:** a record for a generator `case.raw` doesn't have, a second
+        record for a generator, and the field rules (7 fields, I from 1, R finite and from 0).
+      - **The file must end with its terminator,** `0` with or without a comment and a final
+        newline. Lines after it, such as `Q`, end the file. A `Q` or the end of the file before
+        it is an error.
+
+      Tests: the fixture (`tests/data/go/small/case.inl`) reads record by record, with one ID
+      quoted and one bare, and resolves with the unlisted generator at 0. The data's three
+      endings and CRLF read the same, and an empty file, 2 early endings and 8 edits are each
+      refused at their line (`tests/go_inl_test.rs`). Over the data
+      (`tests/go_files_data_test.rs`): every scenario's factors resolve, 88,160 in all, with
+      every generator listed once, and 72 factors of 0, all on in-service generators, both
+      per scenario and in the 36 distinct files' 17,224 records. `tests/go_fuzz_test.rs`
+      fuzzes `case.inl` too.
 - [ ] **`.con`** (`case/go/con.rs`): `Contingency { label, event, line }`, where `event` is an
       `Option<ContingencyEvent>`: `Branch { from, to, circuit }` or `Generator { bus, id }`.
       `Contingency::to_outage(&GoKeys)` gives the matching `OpfOutage`. From G2's findings:

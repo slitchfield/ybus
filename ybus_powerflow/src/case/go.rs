@@ -10,16 +10,19 @@
 //! [`RawCase`] reads `case.raw` faithfully, and [`RawCase::to_case`] converts it into a
 //! [`Case`](crate::case::Case), with the [`GoKeys`] that find its rows by the files'
 //! identifiers. [`RawCosts`] reads `case.rop`, and [`RawCosts::to_gencost`] resolves it through
-//! the keys into each generator's cost.
+//! the keys into each generator's cost. [`RawParticipation`] reads `case.inl`, and
+//! [`RawParticipation::to_factors`] resolves it into each generator's participation factor.
 
 use std::fmt;
 
 mod convert;
+mod inl;
 mod raw;
 mod rop;
 mod text;
 
 pub use convert::GoKeys;
+pub use inl::{RawParticipation, RawParticipationFactor};
 pub use raw::{
     RawBus, RawCase, RawFixedShunt, RawGenerator, RawLine, RawLoad, RawSwitchedShunt,
     RawTransformer,
