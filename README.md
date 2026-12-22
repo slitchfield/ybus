@@ -56,6 +56,11 @@ completed one that followed it: optimal power flow, interior-point solvers and a
   - **How tests use it:** `ybus_powerflow` tests find it through `ybus_powerflow/tests/common`
     (`go_c1_dir`). As with MATPOWER's cases, they skip when it hasn't been fetched, unless
     `YBUS_REQUIRE_CASES=1`. The Check CI job fetches it, caching the archives, and sets that.
+  - **The cross-check against MATPOWER:** `scripts/generate-go-reference.sh` converts scenario 1
+    of each network with MATPOWER's `psse2mpc`, into the gitignored
+    `testdata/go-c1-reference/`, for `tests/go_matpower_test.rs`. It needs Octave. Tests find
+    the output through `common::go_c1_reference_dir`. The Check CI job generates it only when
+    its cache of it is out of date.
 - **GPU tests:** the tests of `ybus_cuda` and of ybus_powerflow's `cuda` feature skip, saying so, on
   a machine without CUDA, as on CI. Set `YBUS_REQUIRE_CUDA=1` to make that a failure, when
   running `./check.sh` on a machine with a GPU.

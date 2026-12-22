@@ -34,16 +34,24 @@ jobs:
       - run: scripts/fetch-go-c1.sh
       # Cases that compute their data with code are evaluated by MATPOWER under Octave and
       #   written as literals. The key covers the MATPOWER pin and both normalization scripts.
-      #   Octave is only installed on a cache miss; on a hit the script finds its complete,
-      #   same-source output and exits.
+      #   On a hit the script finds its complete, same-source output and exits.
       - id: normalized
         uses: actions/cache@v6
         with:
           path: testdata/matpower/*-normalized
           key: normalized-${{ hashFiles('scripts/fetch-matpower.sh', 'scripts/normalize-cases.sh', 'scripts/normalize_cases.m') }}
-      - if: steps.normalized.outputs.cache-hit != 'true'
+      # MATPOWER's psse2mpc conversions of the GO data, for the GO reader's cross-check. The key
+      #   covers both pins and both generation scripts; on a hit the script exits, as above.
+      - id: go_reference
+        uses: actions/cache@v6
+        with:
+          path: testdata/go-c1-reference
+          key: go-reference-${{ hashFiles('scripts/fetch-matpower.sh', 'scripts/fetch-go-c1.sh', 'scripts/generate-go-reference.sh', 'scripts/generate_go_reference.m') }}
+      # Octave is only installed when either cache misses
+      - if: steps.normalized.outputs.cache-hit != 'true' || steps.go_reference.outputs.cache-hit != 'true'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends octave
       - run: scripts/normalize-cases.sh
+      - run: scripts/generate-go-reference.sh
       # The C header's generator, which check.sh runs to compare ybus.h with the crate. Keep the
       #   version in sync with ybus_ffi/generate-header.sh; rust-cache keeps the binary between
       #   runs, and cargo install exits early when it's already installed.

@@ -38,7 +38,10 @@ be one commit. Phase G0's decisions were made with the maintainer on 2026-11-24.
   `ac_opf_outages` and `dc_opf_outages` over them, take outages by case row.
 - **MATPOWER's PSS/E tools.** MATPOWER 8.1, which `scripts/fetch-matpower.sh` fetches, includes
   `psse2mpc`, and Octave runs it. `psse2mpc` folds loads, fixed shunts, switched shunts (at
-  their initial value) and branch-level shunts into the buses.
+  their initial value) and branch-level shunts into the buses. (Corrected 2026-12-22, from
+  `psse_convert.m` and `psse_convert_xfmr.m`: it doesn't read the transformers' MAG1 and MAG2
+  at all, it adds BINIT for out-of-service switched shunts too, it takes VG from VS, and it
+  sorts the buses by number.)
 
 ## The format
 
@@ -685,11 +688,12 @@ for scen in sorted(glob.glob('*/Original_Dataset_*/Network_*/scenario_*')):
 
 - [x] **Decide** how the files map onto the case model. Decided (2026-11-24): grow `Case` now.
       `Branch` gains a magnetizing admittance, so a transformer outage through
-      `OpfOutage::branch(row)` takes it out exactly. Folding it into the from bus's shunt, as
-      `psse2mpc` does, was the alternative: `Case` would stay unchanged, but an outage would
-      leave the shunt behind. This is a breaking change, released as 0.3.0. Everything else
-      `Case` can't hold (contingency limits, switched-shunt ranges, element IDs, participation
-      factors and contingencies) stays in the reader's own types.
+      `OpfOutage::branch(row)` takes it out exactly. Folding it into the from bus's shunt was
+      the alternative: `Case` would stay unchanged, but an outage would leave the shunt behind.
+      (Corrected 2026-12-22: this said `psse2mpc` folds it so, but `psse2mpc` drops it.) This
+      is a breaking change, released as 0.3.0. Everything else `Case` can't hold (contingency
+      limits, switched-shunt ranges, element IDs, participation factors and contingencies)
+      stays in the reader's own types.
 - [x] **Decide** where the reader lives. Decided (2026-11-24): a module of `ybus_powerflow`,
       `case::go`, beside `case::matpower`, which reuses `Case` and `PowerflowError`. A crate of
       its own was the alternative: a leaner power flow crate, but another one to version and
@@ -994,11 +998,38 @@ for scen in sorted(glob.glob('*/Original_Dataset_*/Network_*/scenario_*')):
          while |ΔQ| reaches 9.2 p.u. where a generator or switched shunt can vary it. That
          confirms the investigation: there, QG and BINIT are starting values. Networks 03 and
          07's mismatches are rounding, and their fixed buses show it as much as the rest.
-- [ ] **A cross-check against MATPOWER.** `scripts/generate-go-reference.sh` and a `.m` beside
-      `scripts/generate_reference.m` convert each network's base case with `psse2mpc` under
-      Octave. The test compares the bus and branch tables, with the magnetizing admittance,
-      which `psse2mpc` folds into the buses, compared on its own. The results are committed to
-      `ybus_powerflow/tests/data/go-reference/`, with attribution.
+- [x] **A cross-check against MATPOWER.** `scripts/generate-go-reference.sh` and
+      `scripts/generate_go_reference.m` convert scenario 1 of each of the 18 networks with
+      `psse2mpc` under Octave. `tests/go_matpower_test.rs` compares the result with `to_case`'s:
+      buses by number, and generators and branches by row.
+      - **Where the results go:** decided with the maintainer (2026-11-27), they're generated,
+        not committed. They're written into the gitignored `testdata/go-c1-reference/` and
+        cached in CI, as the normalized MATPOWER cases are. This item first said they'd be
+        committed.
+      - **The magnetizing admittance:** this item first said `psse2mpc` folds it into the
+        buses, to be compared on its own. It doesn't read it at all (corrected 2026-12-22). The
+        base case checks test it against the formulation's equations instead.
+      - **The known differences,** each modelled or left out with its reason in the test's
+        docs:
+        - the magnetizing admittance, which `psse2mpc` drops
+        - BINIT of out-of-service switched shunts, which `psse2mpc` adds to BS but C.9 doesn't
+          read
+        - VG, which `psse2mpc` takes from VS
+        - the bus order, which `psse2mpc` sorts
+      - **`psse2mpc`'s warnings** are checked against the kinds it gives for these files. All
+        are about sections Challenge 1 doesn't use: four section labels spelled differently
+        from its own (FACTS, GNE, VSC DC lines and the misspelled multi-section lines), and
+        skipped zone and owner names.
+
+      **Results (2026-12-22):** apart from the known differences, every compared value agrees
+      in all 18 scenarios:
+      - **Buses:** type, PD, QD, GS, BS, area, VM, VA, BASKV, zone and the voltage limits
+      - **Generators:** bus, PG, QG, the reactive and real limits, MBASE and status
+      - **Branches:** ends, R, X, B, the three ratings, tap, shift, status and the angle limits
+
+      The out-of-service BINIT difference shows on 6 buses, 3 in Network 05 of each bundle,
+      by up to 63.3 MVAr. With it left out, the test reports exactly those. Generating takes
+      about 100 s locally, and a rerun reuses the output.
 
 ## Phase G5: Costs, participation factors, contingencies and the instance
 
