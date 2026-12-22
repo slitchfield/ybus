@@ -11,6 +11,16 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/slitchfield/ybus/compare/v0.4.0...v0.4.1) - 2026-12-22
+
+### Other
+
+- Cross-check the GO conversion against MATPOWER's psse2mpc
+- Check the converted admittances against Challenge 1's own equations
+- Revise the base case bar: the starting point needn't balance
+- Compute switched-shunt ranges by C.9, and line up contingency limits
+- Convert RawCase into a Case, with GoKeys for the files' identifiers
+
 ### Added
 
 #### `ybus_powerflow`
