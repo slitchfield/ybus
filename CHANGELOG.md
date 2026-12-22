@@ -13,13 +13,20 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 ## [0.4.1](https://github.com/slitchfield/ybus/compare/v0.4.0...v0.4.1) - 2026-12-22
 
-### Other
-
-- Cross-check the GO conversion against MATPOWER's psse2mpc
-- Check the converted admittances against Challenge 1's own equations
-- Revise the base case bar: the starting point needn't balance
-- Compute switched-shunt ranges by C.9, and line up contingency limits
-- Convert RawCase into a Case, with GoKeys for the files' identifiers
+The GO Competition Challenge 1 reader's third step (`docs/GoParserChecklist.md`, goal 4): a
+`RawCase` read from `case.raw` converts into a `Case`, which the rest of `ybus_powerflow` can
+solve.
+- **Why a patch release:** the changes are new API only, which cargo-semver-checks reports as
+  compatible. Nothing that exists changes, and there's no change in results.
+- **Checked two ways** in the tests, which CI runs on the GO data:
+  - **Against the formulation:** at every bus of all 240 scenarios, the converted case's power
+    mismatch agrees to 1e-9 p.u. with the bus imbalance the formulation's own equations (38
+    to 49) give.
+  - **Against MATPOWER's `psse2mpc`:** in 18 scenarios, every compared bus, generator and
+    branch value agrees, apart from the ways `psse2mpc` reads the files differently, which
+    the test models: it drops the magnetizing admittance, counts out-of-service switched
+    shunts, takes VG from VS and sorts the buses.
+- **`ybus_sparse`, `ybus_ipm` and `ybus_cuda`** are unchanged, released at the shared version.
 
 ### Added
 
@@ -27,10 +34,11 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 - **`RawCase::to_case`** converts a `RawCase` into a validated `Case`, as the GO Challenge 1
   formulation's Appendix C reads it (goal 4, phase G4). Loads and shunts are summed into their
-  buses, and transformers become branches with their magnetizing admittance. `GoKeys` finds the
-  case's rows by the files' identifiers: bus numbers, (bus, ID) pairs and (from, to, circuit)
-  triples. Records that refer to missing buses, repeated keys, and transformer unit codes
-  Challenge 1's model doesn't read are errors naming the line.
+  buses, and transformers become branches with their magnetizing admittance. Records that refer
+  to missing buses, repeated keys, and transformer unit codes Challenge 1's model doesn't read
+  are errors naming the line.
+- **`GoKeys`,** returned with the `Case`, finds its rows by the identifiers the GO files use:
+  bus numbers, (bus, ID) pairs for generators and (from, to, circuit) triples for branches.
 - **`RawSwitchedShunt::susceptance_range_mvar`,** a switched shunt's range by C.9, which `Case`
   can't hold.
 
@@ -295,5 +303,5 @@ releases.
   evaluation (and `ybus_ipm`'s and `ybus_sparse`'s parallel LDLᵀ), and `cuda` (experimental)
   for the DC studies on a GPU, through `ybus_cuda`.
 
-[Unreleased]: https://github.com/slitchfield/ybus/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/slitchfield/ybus/compare/v0.4.1...HEAD
 [0.1.0]: https://github.com/slitchfield/ybus/releases/tag/v0.1.0
