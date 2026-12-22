@@ -4,8 +4,11 @@
 #   dependency order (docs/PublishingChecklist.md, P4). ybus_ffi is skipped by its
 #   publish = false. Nothing is uploaded.
 #
-# Usage: scripts/check-package.sh
+# Usage: scripts/check-package.sh [--allow-dirty]
 #   Fails if cargo does, and exits 1 if cargo warns about anything but the accepted kinds below.
+#   --allow-dirty packages the working tree with its uncommitted changes, which cargo refuses
+#   by default: ./check.sh passes it, since it's run mid-change. CI and a release's dry run
+#   (docs/Releasing.md) don't, so they check exactly what's committed.
 #
 # The accepted warnings (docs/PublishingChecklist.md, P3, item 1):
 #   - "ignoring test|example|benchmark ... not included in the published package": the packages
@@ -20,6 +23,16 @@
 #   left out of an include list isn't one: with an SPDX license, cargo doesn't look for it.)
 set -euo pipefail
 
+DIRTY=()
+case "${1:-}" in
+    "") ;;
+    --allow-dirty) DIRTY=(--allow-dirty) ;;
+    *)
+        echo "usage: scripts/check-package.sh [--allow-dirty]" >&2
+        exit 2
+        ;;
+esac
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 
@@ -30,7 +43,7 @@ trap 'rm -f "${LOG}"' EXIT
 #   pipefail, cargo's own failure fails the script. --color never, since CI sets
 #   CARGO_TERM_COLOR=always, and colour codes before "warning:" would hide every line from the
 #   checks below.
-cargo publish --workspace --dry-run --locked --color never 2>&1 | tee "${LOG}"
+cargo publish --workspace --dry-run --locked ${DIRTY[@]+"${DIRTY[@]}"} --color never 2>&1 | tee "${LOG}"
 
 # The dry run says it aborted each upload. If no such line is found, the output wasn't read as
 #   expected, and the warning check below would pass whatever cargo said.

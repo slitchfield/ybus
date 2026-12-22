@@ -84,3 +84,9 @@ for feature in ybus_sparse/serde ybus_sparse/rayon ybus_powerflow/rayon ybus_pow
     doc --features "$feature"
 done
 cargo test --workspace --doc
+# The publish dry run, as the Package CI job runs it but with the working tree's uncommitted
+#   changes: each publishable crate packaged and built from its package, failing on any warning
+#   but the accepted ones, such as a file name Windows reserves. It reads the local Cargo.lock,
+#   which isn't committed, so a dependency yanked since it was written fails here and not in
+#   CI; cargo update moves past it.
+scripts/check-package.sh --allow-dirty
