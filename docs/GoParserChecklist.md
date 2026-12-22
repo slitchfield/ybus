@@ -136,6 +136,13 @@ departure is in bold.
   - **A stray `case.raw3`** sits in bundle 2's Real-Time Network_01R-020/scenario_1, beside
     its `case.raw` and differing from it. `inputfiles.ini` doesn't name it, so a reader that
     follows `inputfiles.ini` never sees it.
+  - **`readme.txt` (added 2026-12-22)** describes the format and lists the network's record
+    counts. **They're not all right:** Network 10's give 610 generators where its files have
+    560 or 570, and bundle 1's Network 03 gives 96 scenarios where it has 10. The other
+    networks' scenario, generator and `case.inl` counts agree with the files, but the counts
+    aren't used as a check.
+  - **No solutions (added 2026-12-22):** the bundles hold no solution files and no reference
+    objective values.
 - **Sizes,** over every scenario of each network, in both parts and both bundles:
 
   | Network | Scenarios | Buses | Loads | Fixed shunts | Generators | Lines | Transformers | Switched shunts | Contingencies per scenario |
@@ -224,6 +231,11 @@ departure is in bold.
     chain (dispatch unit to dispatch table to cost table), and no record refers to a missing
     one.
   - **Curves:** 2 to 6 points each, with X strictly increasing and Y never decreasing.
+  - **Sections used (added 2026-12-22):** in all 36 files, exactly three of the 16 sections
+    hold records: the generator dispatch units, the active power dispatch tables and the
+    piecewise linear cost tables, 17,224 records each. The other 13 are empty.
+  - **Convex (added 2026-12-22):** all 17,224 curves have slopes that never decrease, which
+    the OPF's piecewise linear costs (`opf/cost.rs`, as MATPOWER's `makeAy`) need.
 - **`case.inl`.** 7 fields per record. Every generator has exactly one record, and none refers to
   a generator that doesn't exist. R is never negative, and it's 0 on 72 in-service generators.
 - **`case.con`.**
@@ -1033,35 +1045,126 @@ for scen in sorted(glob.glob('*/Original_Dataset_*/Network_*/scenario_*')):
 
 ## Phase G5: Costs, participation factors, contingencies and the instance
 
-- [ ] **`.rop`:** the three sections used, and each generator's chain resolved to a
-      `GenCost::PiecewiseLinear` (startup and shutdown 0), in generator order, into
-      `Case.gencost`. A broken chain names the file and line. From G2's findings:
-      - Line 1 is the modification code record, and is also its section's terminator.
-      - Cost points are read by NPAIRS, never tested as terminators, since 56,980 begin with
+Planned with the maintainer on 2026-12-22. Each file is read faithfully into records that keep
+their lines, as `RawCase` is, then resolved through `GoKeys` (`case/go/convert.rs`) into
+generator order or onto `OpfOutage`. Errors name the file and the line, as
+`PowerflowError::GoParse`. The data facts these items rely on are under "What the data holds".
+
+**Decisions (2026-12-22):**
+- **The survey's OPF bar:** every base case's DC OPF must converge. The AC OPF's outcome is
+  recorded, and each failure is diagnosed before the survey closes, since MATPOWER's model
+  isn't Challenge 1's: it has hard power balance, switched shunts fixed at BINIT, line
+  ratings in MVA and no contingency limits. Requiring every AC OPF to converge was the
+  alternative, but a miss could be a correct reading of a case MATPOWER's model can't solve.
+- **Contingency limits:** `GoInstance::contingency_case()` gives the `Case` with Challenge 1's
+  contingency limits, RATC and EVHI/EVLO, for outages to run on. Leaving them to goal 3 was the
+  alternative, but goal 2 of this checklist lists them as data the reader provides. The
+  generators' response by participation factor is the SCOPF's model, so it stays in goal 3.
+- **The reference:** the competition's own reader, `data.py` in
+  [GOCompetition/Evaluation](https://github.com/GOCompetition/Evaluation) (Python, stdlib only,
+  `Data.read(raw, rop, inl, con)`), compared once, locally, with the results recorded here.
+  The repository has no license file, so none of it is committed, and CI doesn't fetch it.
+  What's committed checks against hand-written fixtures and G2's counts, which were computed
+  independently. MATPOWER has no reader for these three files, and `readme.txt`'s counts
+  aren't all right.
+
+- [ ] **`.rop`** (`case/go/rop.rs`): `RawCosts`, with the three sections used, each record with
+      its line: the generator dispatch units (BUS, GENID, DSPTBL), the active power dispatch
+      tables (TBL, CTBL) and the piecewise linear cost tables (LTBL, NPAIRS and the points).
+      Resolved with `GoKeys` into one `GenCost::PiecewiseLinear` per generator, in generator
+      order, X in MW and Y in $/h, with startup and shutdown 0, for `Case.gencost`. From G2's
+      findings and the 2026-12-22 counts:
+      - **Line 1 is data:** the modification code record, and also its section's terminator.
+      - **Points are read by NPAIRS,** never tested as terminators, since 56,980 begin with
         `0`.
-- [ ] **`.inl`:** participation factors in generator order. A generator without a record is an
-      error naming the file and the generator (decided in G2). The file ends with a terminator,
-      or with `0` and then `Q`, with or without a final newline.
-- [ ] **`.con`:** `Contingency { label, event }`, where `event` is a `ContingencyEvent::Branch
-      { from, to, circuit }` or a `ContingencyEvent::Generator { bus, id }`. Through `GoKeys`,
-      `Contingency::to_outage` gives the matching `OpfOutage`. From G2's findings:
-      - **A record can have no event** (12 in the data), so `event` is an `Option`, and
-        `to_outage` of one gives `OpfOutage::default()`, an outage of nothing: the base case.
+      - **The other 13 sections must be empty,** as in all 36 files. A record in one is an
+        error, as G3 refuses what Challenge 1 doesn't use.
+      - **Errors naming the line:** a record in an unused section, a repeated key (a
+        generator's dispatch unit, a TBL or an LTBL), a dispatch unit at a generator that
+        doesn't exist, a broken chain, and X not strictly increasing. A generator without a
+        dispatch unit is an error naming the file and the generator, as G2 decided for
+        `case.inl`, at the line of the section's terminator.
+      - **Convexity isn't required** by the reader: the OPF's piecewise linear costs need it,
+        and that's the OPF's to check. The data's curves are all convex.
+
+      Tests: a fixture with costs worked out by hand, and each error checked for its line
+      (`tests/go_rop_test.rs`). Over the data (`tests/go_files_data_test.rs`): every chain
+      resolves, 17,224 dispatch units, tables and cost tables in the 36 files, 56,980 points at
+      X = 0, and every curve convex.
+- [ ] **`.inl`** (`case/go/inl.rs`): `RawInl`, the records' I, ID and R with their lines,
+      resolved with `GoKeys` into participation factors in generator order.
+      - **Errors:** a repeated (I, ID), or one that names no generator, naming the line. A
+        generator without a record is an error naming the file and the generator (decided in
+        G2), at the terminator's line.
+      - **The file ends** with a terminator line: `0`, or `0 / END OF DATA`, or `0` then `Q`,
+        with or without a final newline.
+      - **R is kept as given.** The data has none negative, and 72 in-service generators have 0.
+
+      Tests: a fixture, its errors, and each of the three endings (`tests/go_inl_test.rs`).
+      Over the data: every generator has a factor, with 72 zeros among those in service.
+- [ ] **`.con`** (`case/go/con.rs`): `Contingency { label, event, line }`, where `event` is an
+      `Option<ContingencyEvent>`: `Branch { from, to, circuit }` or `Generator { bus, id }`.
+      `Contingency::to_outage(&GoKeys)` gives the matching `OpfOutage`. From G2's findings:
+      - **A record can have no event** (12 in the data). `to_outage` of one gives
+        `OpfOutage::default()`, an outage of nothing: the base case.
       - **An outage can name an element already out of service** (2 in the data). It's kept as
-        written, and `to_outage` maps it to the element's row like any other. `OpfOutage`
-        already defines that case: "a row already out of service stays out".
-      - **A label** is any token without spaces.
-- [ ] **`GoInstance`:** the `RawCase`, the `Case`, the keys, the participation factors and the
-      contingencies, read by `from_paths(raw, rop, inl, con)` or by `from_scenario_dir`. That
-      finds the files through the network folder's `inputfiles.ini`, whose `[INPUTS]` section
-      maps each file type to `.` (the network folder) or `x` (the scenario folder). It ignores
-      files that `inputfiles.ini` doesn't name, such as the stray `case.raw3`.
-- [ ] **The survey,** in `docs/benchmarks/go-c1-reader-<date>.md`. It reads every scenario in
-      both bundles and records:
-      - the reading times
-      - the base case checks against the bar
-      - G2's counts
-      - a DC and an AC OPF of each base case
-      - one contingency of each through `ac_opf_outages`
-- [ ] **Close the goal:** a README section on reading GO instances, the CHANGELOG entry, and
-      goal 4 marked done in `LongTermGoals.md`.
+        written, and maps to the element's row like any other: `OpfOutage` already says "a row
+        already out of service stays out".
+      - **A label** is any token without spaces. A repeated label in one file is an error.
+      - **Errors naming the line:** a record with two events, an unknown event line, a missing
+        `END`, and from `to_outage`, an element the keys don't have. A branch is looked up in
+        the direction written, as `GoKeys::branch_row` is.
+
+      Tests: a fixture with both events, an empty record and an outage of an element already
+      out, and each error (`tests/go_con_test.rs`). Over the data: 245,702 contingencies, of
+      which 184,506 are line outages, 23,396 transformer outages and 37,788 generator outages,
+      12 have no event and 2 name a branch already out, and every one maps to an `OpfOutage`.
+- [ ] **`GoInstance`** (`case/go/instance.rs`): the `RawCase`, the `Case` with `gencost` from
+      `.rop`, the `GoKeys`, the participation factors and the contingencies.
+      - **`from_paths(raw, rop, inl, con)`** reads the four files.
+      - **`from_scenario_dir`** finds them through the network folder's `inputfiles.ini`,
+        whose `[INPUTS]` section maps `RAW`, `ROP`, `INL` and `CON` to `.` (the network
+        folder) or `x` (the scenario folder); Network 10 has `ROP=x` and `INL=x`. Files it
+        doesn't name, such as the stray `case.raw3`, are ignored. A missing or unreadable file
+        is `PowerflowError::NoCaseFile`. A problem in `inputfiles.ini` (a missing key, or a
+        value other than `.` or `x`) is a `GoParse` naming a new `GoFile::InputFiles`, which
+        `GoFile`'s `#[non_exhaustive]` allows without a breaking release.
+      - **`contingency_case()`:** the `Case` with each branch's `rate_a` set to its `rate_c`
+        (RATC), and each bus's voltage limits set to EVHI and EVLO, for outages through
+        `ac_opf_outages` and `dc_opf_outages`. Ratings stay in MVA: the factor v in a line's
+        current rating is for goal 3 (see "Ratings" under "The format").
+
+      Tests: fixture folders for both layouts and for each `inputfiles.ini` error, and
+      `contingency_case`'s limits (`tests/go_instance_test.rs`). Over the data:
+      `from_scenario_dir` reads every scenario of both bundles.
+- [ ] **The cross-check against GO's `data.py`,** recorded here (a docs-only commit):
+      - **What's compared:** in every scenario, each generator's cost points, its
+        participation factor, and the contingency list in order (labels and events), between
+        `data.py`'s reading and `GoInstance`'s. An ignored test writes ours out.
+      - **How:** GOCompetition/Evaluation cloned at a pinned commit into a directory of its
+        own outside the repository, and a throwaway script run with `python3 -I`, the data and
+        the clone passed as arguments. The script and the commit go in a `<details>` block, as
+        G2's commands do. None of GO's code is committed.
+      - **The bar:** every compared value agrees exactly, as both read the same decimal text.
+        A difference is investigated and recorded, and one that's ours is fixed first.
+- [ ] **Write the survey's bar** here, in its own commit, before the survey runs:
+      - **Reading:** every scenario of both bundles reads through `from_scenario_dir`. The
+        reading times are recorded, with no limit.
+      - **The counts:** G2's counts are reproduced, and G4's revised base case bar is rerun and
+        its results recorded.
+      - **The DC OPF** of every base case converges. A miss stops the survey and is reported.
+      - **The AC OPF** of every base case: its outcome, objective and iterations are recorded.
+        Each failure is diagnosed before the survey closes. It's rerun with each of MATPOWER's
+        model differences relaxed in turn: the reactive limits widened, the ratings removed,
+        and the voltage limits widened. The relaxation that lets it solve names the binding
+        difference. A case that still fails with all three relaxed is a solver failure, to be
+        investigated.
+      - **Contingencies:** every contingency of every scenario maps to an `OpfOutage`. One per
+        scenario, the first with an event, runs on `contingency_case()` through
+        `ac_opf_outages`, warm from the base. Its outcome is recorded, and a failure is
+        diagnosed as the AC base's are.
+- [ ] **The survey,** `ybus_powerflow/examples/go_survey.rs` run by
+      `scripts/benchmark-go.sh`, as `opf_survey.rs` is by `benchmark-opf.sh`. It writes
+      `docs/benchmarks/go-c1-reader-<date>.md` and `.csv`, judged by the bar above.
+- [ ] **Close the goal:** a README section on reading GO instances, the CHANGELOG entry under
+      `[Unreleased]`, and goal 4 marked done in `LongTermGoals.md`.
