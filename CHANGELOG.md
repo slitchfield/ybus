@@ -11,6 +11,13 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 ## [Unreleased]
 
+## [0.4.2](https://github.com/slitchfield/ybus/compare/v0.4.1...v0.4.2) - 2026-12-22
+
+### Other
+
+- Read GO case.rop files into RawCosts, and resolve each generator's cost
+- Refuse transformers without a ratio and branches repeated in reverse
+
 ### Added
 
 #### `ybus_powerflow`
