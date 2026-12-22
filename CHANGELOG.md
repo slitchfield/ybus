@@ -11,6 +11,18 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 ## [Unreleased]
 
+### Fixed
+
+#### `ybus_powerflow`
+
+- **`RawCase::to_case` refuses two kinds of broken `case.raw`** that it used to convert
+  without an error. Neither occurs in the GO Competition data.
+  - **A transformer whose WINDV1 or WINDV2 isn't positive.** A WINDV1 of 0 gave a tap of 0,
+    which `Case` reads as a line's ratio of 1, so the case was solved as if the transformer
+    were 1:1. A WINDV2 of 0 gave an infinite or NaN ratio.
+  - **A branch repeated in the other direction,** (J, I, CKT) after (I, J, CKT). PSS/E names
+    one branch by both, but it was read as two parallel branches.
+
 ## [0.4.1](https://github.com/slitchfield/ybus/compare/v0.4.0...v0.4.1) - 2026-12-22
 
 The GO Competition Challenge 1 reader's third step (`docs/GoParserChecklist.md`, goal 4): a

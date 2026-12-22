@@ -832,9 +832,13 @@ for scen in sorted(glob.glob('*/Original_Dataset_*/Network_*/scenario_*')):
         - a record at a bus that doesn't exist
         - two loads, fixed shunts or generators with one (I, ID)
         - two branches with one (I, J, CKT), lines and transformers together, since
-          `case.con` names either the same way
+          `case.con` names either the same way, and in either direction, since PSS/E names
+          one branch by both (added 2026-12-22, from G4's review)
         - a second switched shunt at a bus
         - the CW, CZ and CM rules below
+        - a WINDV1 or WINDV2 that isn't positive (added 2026-12-22, from G4's review): a
+          WINDV1 of 0 gave a tap of 0, which `Case` reads as a line's ratio of 1, and a WINDV2
+          of 0 no ratio at all. The data's smallest are 0.9 and 1.0.
       - **Buses:**
         - In-service loads sum into the demand and in-service fixed shunts into the shunt.
         - In-service switched shunts add BINIT to the susceptance, as given, even outside its
@@ -843,8 +847,8 @@ for scen in sorted(glob.glob('*/Original_Dataset_*/Network_*/scenario_*')):
         - The bus type is IDE's, copied (decided in G2). G3's reader already refuses an IDE
           other than 1 to 4.
       - **Generators:**
-        - Copied: PG, QG, QT and QB for the reactive limits, PT and PB for the real limits, and
-          STAT.
+        - Copied: PG, QG, QT and QB for the reactive limits, PT and PB for the real limits,
+          MBASE and STAT.
         - `vg_pu` is the bus's VM, since VS isn't used.
         - The capability curve and ramp columns are 0.
       - **Lines:** R, X and B, with RATEA as `rate_a` and RATEC as `rate_c` (and RATEB as
