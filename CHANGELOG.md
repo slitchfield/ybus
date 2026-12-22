@@ -11,6 +11,20 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 ## [Unreleased]
 
+### Added
+
+#### `ybus_powerflow`
+
+- **`RawCosts`, reading `case.rop`,** the GO Challenge 1 generator costs (goal 4, phase G5).
+  `RawCosts::parse`, `from_bytes` and `from_path` read the generator dispatch units, active
+  power dispatch tables and piecewise linear cost tables faithfully, each record with its line,
+  and `RawCosts::to_gencost` resolves each generator's chain through the `GoKeys` into a
+  `GenCost::PiecewiseLinear`, in generator order, for `Case::gencost`.
+  - **Strict:** a record in one of the 13 sections Challenge 1 doesn't use, a broken chain, a
+    repeated table, a generator without a dispatch unit, and cost points whose X doesn't
+    increase are errors naming the line.
+  - **GENID** is read with or without quotes: the formulation quotes it, and the data doesn't.
+
 ### Fixed
 
 #### `ybus_powerflow`

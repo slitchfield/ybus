@@ -9,12 +9,14 @@
 //!
 //! [`RawCase`] reads `case.raw` faithfully, and [`RawCase::to_case`] converts it into a
 //! [`Case`](crate::case::Case), with the [`GoKeys`] that find its rows by the files'
-//! identifiers.
+//! identifiers. [`RawCosts`] reads `case.rop`, and [`RawCosts::to_gencost`] resolves it through
+//! the keys into each generator's cost.
 
 use std::fmt;
 
 mod convert;
 mod raw;
+mod rop;
 mod text;
 
 pub use convert::GoKeys;
@@ -22,6 +24,7 @@ pub use raw::{
     RawBus, RawCase, RawFixedShunt, RawGenerator, RawLine, RawLoad, RawSwitchedShunt,
     RawTransformer,
 };
+pub use rop::{RawCostTable, RawCosts, RawDispatchTable, RawDispatchUnit};
 
 /// One of the four files of a GO Challenge 1 instance, as errors name it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -45,10 +45,21 @@ impl GoKeys {
     pub fn branch_row(&self, from: usize, to: usize, circuit: &str) -> Option<usize> {
         self.branches.get(&(from, to, circuit.to_string())).copied()
     }
+
+    /// Each generator's bus and ID, by case generator row: the other readers name a generator
+    /// with these in their errors.
+    pub(super) fn generator_keys(&self) -> Vec<(usize, &str)> {
+        // to_case gives every generator a row of its own, so each row is set once
+        let mut keys = vec![(0, ""); self.generators.len()];
+        for ((bus, id), &row) in &self.generators {
+            keys[row] = (*bus, id.as_str());
+        }
+        keys
+    }
 }
 
 /// Inserts `key`, first seen on `line`, into `seen`, or returns the line it was first seen on.
-fn first_seen<K: std::hash::Hash + Eq>(
+pub(super) fn first_seen<K: std::hash::Hash + Eq>(
     seen: &mut HashMap<K, usize>,
     key: K,
     line: usize,
