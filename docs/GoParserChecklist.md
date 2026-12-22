@@ -1154,7 +1154,8 @@ generator order or onto `OpfOutage`. Errors name the file and the line, as
       every generator listed once, and 72 factors of 0, all on in-service generators, both
       per scenario and in the 36 distinct files' 17,224 records. `tests/go_fuzz_test.rs`
       fuzzes `case.inl` too.
-- [x] **`.con`** (`case/go/con.rs`): `Contingencies::parse` (and `from_bytes`, `from_path`)
+- [x] **`.con`** (`case/go/contingency.rs`, since `con.rs` is a name Windows reserves, which
+      `cargo package` warns of): `Contingencies::parse` (and `from_bytes`, `from_path`)
       reads the file into `Contingency { source_line, label, event }`, where `event` is an
       `Option<ContingencyEvent>`: `Branch { from, to, circuit }` or `Generator { bus, id }`.
       `Contingency::to_outage(&GoKeys)` gives the matching `OpfOutage` by C.12, and

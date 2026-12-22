@@ -17,14 +17,14 @@
 
 use std::fmt;
 
-mod con;
+mod contingency;
 mod convert;
 mod inl;
 mod raw;
 mod rop;
 mod text;
 
-pub use con::{Contingencies, Contingency, ContingencyEvent};
+pub use contingency::{Contingencies, Contingency, ContingencyEvent};
 pub use convert::GoKeys;
 pub use inl::{RawParticipation, RawParticipationFactor};
 pub use raw::{
