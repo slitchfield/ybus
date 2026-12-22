@@ -11,6 +11,20 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 ## [Unreleased]
 
+### Added
+
+#### `ybus_powerflow`
+
+- **`RawParticipation`, reading `case.inl`,** the GO Challenge 1 participation factors (goal 4,
+  phase G5). `RawParticipation::parse`, `from_bytes` and `from_path` read each record's I, ID
+  and R with its line, and `RawParticipation::to_factors` resolves them through the `GoKeys`
+  into each generator's factor, in generator order.
+  - **As the formulation's A.4 reads it:** a generator without a record has a factor of 0,
+    since only the nonzero factors need be listed, and a negative R is an error.
+  - **Strict:** a record for a generator `case.raw` doesn't have, a second record for one, and
+    a file without its terminator are errors naming the line. ID is read with or without
+    quotes, as `case.rop`'s GENID is.
+
 ## [0.4.2](https://github.com/slitchfield/ybus/compare/v0.4.1...v0.4.2) - 2026-12-22
 
 The GO Competition Challenge 1 reader's fourth step (`docs/GoParserChecklist.md`, goal 4,

@@ -1,6 +1,6 @@
-//! Fuzz-style tests for the GO Challenge 1 readers, of `case.raw` and `case.rop`: truncated,
-//! malformed and oversized input must give an `Err`, never a panic, and so must converting what
-//! does read, into a `Case` or into costs. As in `matpower_fuzz_test.rs`, inputs are generated
+//! Fuzz-style tests for the GO Challenge 1 readers, of `case.raw`, `case.rop` and `case.inl`:
+//! truncated, malformed and oversized input must give an `Err`, never a panic, and so must
+//! converting what does read, into a `Case`, costs or participation factors. As in `matpower_fuzz_test.rs`, inputs are generated
 //! deterministically from a fixed seed, so a failure always reproduces, and the seeds are the
 //! hand-written fixtures, since the datasets aren't committed.
 
@@ -8,7 +8,7 @@ use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 
-use ybus_powerflow::case::go::{GoKeys, RawCase, RawCosts};
+use ybus_powerflow::case::go::{GoKeys, RawCase, RawCosts, RawParticipation};
 
 /// The fixture `name`, with LF and with CRLF line endings
 fn fixture_seeds(name: &str) -> Vec<String> {
@@ -28,6 +28,11 @@ fn seeds() -> Vec<String> {
 /// The `case.rop` fixture, with LF and with CRLF line endings
 fn rop_seeds() -> Vec<String> {
     fixture_seeds("case.rop")
+}
+
+/// The `case.inl` fixture, with LF and with CRLF line endings
+fn inl_seeds() -> Vec<String> {
+    fixture_seeds("case.inl")
 }
 
 /// The keys of the `case.raw` fixture, which the `case.rop` fixture's costs resolve against
@@ -275,5 +280,78 @@ fn go_rop_fuzz_oversized_input_never_panics() {
     ];
     for case in &cases {
         assert_rop_no_panic(case.as_bytes(), &keys);
+    }
+}
+
+/// Parses `bytes` through `RawParticipation::from_bytes`, resolves the result against `keys`
+/// if it reads, and fails the test if either panics.
+fn assert_inl_no_panic(bytes: &[u8], keys: &GoKeys) {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(participation) = RawParticipation::from_bytes(bytes) {
+            let _ = participation.to_factors(keys);
+        }
+    }));
+    if result.is_err() {
+        panic!(
+            "case.inl parsing panicked on input {:?}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+}
+
+#[test]
+fn go_inl_seeds_parse() {
+    let keys = keys();
+    for seed in inl_seeds() {
+        match RawParticipation::parse(&seed) {
+            Ok(participation) => {
+                if let Err(err) = participation.to_factors(&keys) {
+                    panic!("seed doesn't resolve: {err}");
+                }
+            }
+            Err(err) => panic!("seed doesn't parse: {err}"),
+        }
+    }
+}
+
+#[test]
+fn go_inl_fuzz_truncation_never_panics() {
+    let keys = keys();
+    for seed in inl_seeds() {
+        for end in 0..=seed.len() {
+            assert_inl_no_panic(&seed.as_bytes()[..end], &keys);
+        }
+    }
+}
+
+#[test]
+fn go_inl_fuzz_mutation_never_panics() {
+    let keys = keys();
+    let seeds = inl_seeds();
+    let mut rng = Lcg(0x60_1a1);
+    for round in 0..20_000 {
+        let input = mutate(seeds[round % seeds.len()].as_bytes(), &mut rng);
+        assert_inl_no_panic(&input, &keys);
+    }
+}
+
+#[test]
+fn go_inl_fuzz_oversized_input_never_panics() {
+    let keys = keys();
+    let cases = [
+        // Bus numbers too large for usize or exactly in f64, and an R past f64
+        "18446744073709551616,1,0,0,0,1,0\n0\n".to_string(),
+        "1e300,1,0,0,0,1,0\n0\n".to_string(),
+        "1,1,0,0,0,1e400,0\n0\n".to_string(),
+        // Very long lines, many records and many repeats of one generator
+        format!("{}\n0\n", "9".repeat(100_000)),
+        format!("{}0\n", "1,1,0,0,0,1,0\n".repeat(10_000)),
+        format!("{}0\n", "3,7,0,0,0,1,0\n".repeat(10_000)),
+        // Terminators only, and a quote that never closes
+        "0\n".repeat(10_000),
+        format!("1,'{}", "x".repeat(10_000)),
+    ];
+    for case in &cases {
+        assert_inl_no_panic(case.as_bytes(), &keys);
     }
 }
