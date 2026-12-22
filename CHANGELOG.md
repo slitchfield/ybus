@@ -26,12 +26,14 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 ## [0.4.0](https://github.com/slitchfield/ybus/compare/v0.3.0...v0.4.0) - 2026-11-27
 
-### Other
-
-- Read every fetched case.raw in the tests, and fetch the GO data in CI
-- Read GO Challenge 1 case.raw files into RawCase
-- Tokenize the GO files' comma format
-- Add GoParse and GoFile, and share the readers' decoding
+The GO Competition Challenge 1 reader's second step (`docs/GoParserChecklist.md`, goal 4):
+`ybus_powerflow` reads a `case.raw` file into the reader's own types.
+- **Why 0.4.0:** cargo-semver-checks flagged the new `PowerflowError::GoParse` variant as a
+  break, since it changes the implicit discriminant of the `cuda` feature's `Gpu` variant (27
+  to 28). No code can observe that: `PowerflowError` has variants with fields, so it can't be
+  cast with `as`, and it's `#[non_exhaustive]`, so matches already need a wildcard arm. The
+  rest is new API (below): no other break, and no change in results.
+- **`ybus_sparse`, `ybus_ipm` and `ybus_cuda`** are unchanged, released at the shared version.
 
 ### Added
 
@@ -283,5 +285,5 @@ releases.
   evaluation (and `ybus_ipm`'s and `ybus_sparse`'s parallel LDLᵀ), and `cuda` (experimental)
   for the DC studies on a GPU, through `ybus_cuda`.
 
-[Unreleased]: https://github.com/slitchfield/ybus/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/slitchfield/ybus/compare/v0.4.0...HEAD
 [0.1.0]: https://github.com/slitchfield/ybus/releases/tag/v0.1.0
