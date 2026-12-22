@@ -297,6 +297,21 @@ fn keys_must_be_unique() {
         24,
         "a branch from bus 2 to bus 3 with circuit '1' is already on line 22",
     );
+    // PSS/E names a branch by (I, J, CKT) in either order
+    refused(
+        "a line repeated in the other direction",
+        &edited(&text, 21, "     1,     2,'TL'", "     2,     1,'1 '"),
+        21,
+        "a branch from bus 2 to bus 1 with circuit '1' is already on line 20, written from bus 1 \
+         to bus 2",
+    );
+    refused(
+        "a transformer with a line's key in the other direction",
+        &edited(&text, 22, "     3,     4,", "     3,     2,"),
+        24,
+        "a branch from bus 2 to bus 3 with circuit '1' is already on line 22, written from bus 3 \
+         to bus 2",
+    );
     let lines = fixture_lines();
     let mut doubled = lines.clone();
     doubled.insert(48, lines[47].clone());
@@ -305,6 +320,30 @@ fn keys_must_be_unique() {
         &(doubled.join("\n") + "\n"),
         49,
         "bus 4 has a switched shunt already, on line 48",
+    );
+}
+
+#[test]
+fn transformer_windings_must_give_a_ratio() {
+    let text = fixture();
+    // A tap of 0 would be read as a line's ratio of 1, and WINDV2 = 0 would give none
+    refused(
+        "WINDV1 0",
+        &edited(&text, 26, "1.02500, 230.000", "0.00000, 230.000"),
+        24,
+        "WINDV1 is 0 and WINDV2 is 1, and both must be positive",
+    );
+    refused(
+        "WINDV1 negative",
+        &edited(&text, 26, "1.02500, 230.000", "-1.02500, 230.000"),
+        24,
+        "WINDV1 is -1.025 and WINDV2 is 1, and both must be positive",
+    );
+    refused(
+        "WINDV2 0",
+        &edited(&text, 27, "1.00000, 115.000", "0.00000, 115.000"),
+        24,
+        "WINDV1 is 1.025 and WINDV2 is 0, and both must be positive",
     );
 }
 

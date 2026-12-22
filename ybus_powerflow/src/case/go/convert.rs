@@ -39,8 +39,9 @@ impl GoKeys {
     }
 
     /// The case branch row of the line or transformer from bus `from` (I) to bus `to` (J) with
-    /// circuit `circuit`. The direction counts: the branch from `to` to `from` is another key,
-    /// as `case.con` names branches in `case.raw`'s order.
+    /// circuit `circuit`. The direction counts, as `case.con` names branches in `case.raw`'s
+    /// order: the branch isn't found from `to` to `from`, and no other branch can be, since
+    /// [`RawCase::to_case`] refuses a branch repeated in the other direction.
     pub fn branch_row(&self, from: usize, to: usize, circuit: &str) -> Option<usize> {
         self.branches.get(&(from, to, circuit.to_string())).copied()
     }
@@ -92,11 +93,14 @@ impl RawCase {
     /// - a bus number used twice
     /// - a record at a bus that doesn't exist
     /// - two loads, fixed shunts or generators with the same ID at one bus
-    /// - two branches, lines or transformers, with the same I, J and CKT
+    /// - two branches, lines or transformers, with the same I, J and CKT, in either direction,
+    ///   since PSS/E names one branch by both
     /// - a second switched shunt at a bus
     /// - a transformer with CW or CM other than 1, or with CZ other than 1, except for a CZ of
     ///   2 that means the same: SBASE1-2 equal to SBASE, and NOMV1 and NOMV2 each 0 or their
     ///   bus's BASKV
+    /// - a transformer with a WINDV1 or WINDV2 that isn't positive, for which the ratio
+    ///   WINDV1/WINDV2 means nothing
     ///
     /// Then the case is checked by [`Case::validate`].
     pub fn to_case(&self) -> Result<(Case, GoKeys), PowerflowError> {
@@ -272,6 +276,16 @@ impl RawCase {
             };
             row_of(what, line, from)?;
             row_of(what, line, to)?;
+            // PSS/E names a branch by (I, J, CKT) in either order
+            if let Some(first) = seen.get(&(to, from, circuit)).filter(|_| from != to) {
+                return Err(error(
+                    line,
+                    format!(
+                        "a branch from bus {from} to bus {to} with circuit '{circuit}' is \
+                         already on line {first}, written from bus {to} to bus {from}"
+                    ),
+                ));
+            }
             first_seen(&mut seen, (from, to, circuit), line).map_err(|first| {
                 error(
                     line,
@@ -303,7 +317,7 @@ impl RawCase {
             });
         }
         for transformer in &self.transformers {
-            self.check_units(transformer, &buses)?;
+            self.check_transformer(transformer, &buses)?;
             branch.push(Branch {
                 from_label: transformer.from_label,
                 to_label: transformer.to_label,
@@ -347,15 +361,26 @@ impl RawCase {
         ))
     }
 
-    /// Checks that `transformer`'s CW, CZ and CM mean what C.8 reads its data as: CW and CM 1,
-    /// and CZ 1, or 2 where that's the same. `buses` maps bus labels to rows, and both of its
-    /// buses exist.
-    fn check_units(
+    /// Checks that `transformer`'s data means what C.8 reads it as: WINDV1 and WINDV2 positive,
+    /// so that their ratio is one, and for the units, CW and CM 1, and CZ 1, or 2 where that's
+    /// the same. `buses` maps bus labels to rows, and both of its buses exist.
+    fn check_transformer(
         &self,
         transformer: &RawTransformer,
         buses: &HashMap<usize, usize>,
     ) -> Result<(), PowerflowError> {
         let line = transformer.source_line;
+        // A tap of 0 would be read as a line's, and WINDV2 = 0 would give no ratio at all
+        if !(transformer.windv1 > 0.0 && transformer.windv2 > 0.0) {
+            return Err(error(
+                line,
+                format!(
+                    "a transformer's WINDV1 is {} and WINDV2 is {}, and both must be positive \
+                     for the ratio WINDV1/WINDV2",
+                    transformer.windv1, transformer.windv2
+                ),
+            ));
+        }
         if transformer.cw != 1 {
             return Err(error(
                 line,
