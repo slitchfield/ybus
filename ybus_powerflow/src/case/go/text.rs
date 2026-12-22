@@ -255,6 +255,30 @@ impl<'a> Record<'a> {
     /// them to two, as in `'1 '`.
     pub(super) fn short_id(&self, index: usize, name: &str) -> Result<String, PowerflowError> {
         let id = self.string(index, name)?;
+        self.check_short_id(index, name, id)
+    }
+
+    /// Field `index`, a short identifier as [`short_id`](Record::short_id) reads it, but which
+    /// may also be written without quotes: `case.rop`'s GENID is quoted in the formulation's
+    /// A.3.1 and bare in every file of the data, as in `1`.
+    pub(super) fn short_id_maybe_quoted(
+        &self,
+        index: usize,
+        name: &str,
+    ) -> Result<String, PowerflowError> {
+        match self.fields.get(index) {
+            Some(Field::Bare(text)) => self.check_short_id(index, name, text.to_string()),
+            _ => self.short_id(index, name),
+        }
+    }
+
+    /// `id`, field `index`, if it's one or two upper case letters or digits.
+    fn check_short_id(
+        &self,
+        index: usize,
+        name: &str,
+        id: String,
+    ) -> Result<String, PowerflowError> {
         let valid = (1..=2).contains(&id.len())
             && id
                 .bytes()

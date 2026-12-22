@@ -1,20 +1,39 @@
-//! Fuzz-style tests for the GO Challenge 1 `case.raw` reader: truncated, malformed and oversized
-//! input must give an `Err`, never a panic, and so must converting what does read into a `Case`. As in `matpower_fuzz_test.rs`, inputs are generated
+//! Fuzz-style tests for the GO Challenge 1 readers, of `case.raw` and `case.rop`: truncated,
+//! malformed and oversized input must give an `Err`, never a panic, and so must converting what
+//! does read, into a `Case` or into costs. As in `matpower_fuzz_test.rs`, inputs are generated
 //! deterministically from a fixed seed, so a failure always reproduces, and the seeds are the
-//! hand-written fixture, since the datasets aren't committed.
+//! hand-written fixtures, since the datasets aren't committed.
 
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 
-use ybus_powerflow::case::go::RawCase;
+use ybus_powerflow::case::go::{GoKeys, RawCase, RawCosts};
 
-/// The fixture, with LF and with CRLF line endings
-fn seeds() -> Vec<String> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/go/small/case.raw");
+/// The fixture `name`, with LF and with CRLF line endings
+fn fixture_seeds(name: &str) -> Vec<String> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data/go/small")
+        .join(name);
     let lf = fs::read_to_string(path).expect("the fixture is committed");
     let crlf = lf.replace('\n', "\r\n");
     vec![lf, crlf]
+}
+
+/// The `case.raw` fixture, with LF and with CRLF line endings
+fn seeds() -> Vec<String> {
+    fixture_seeds("case.raw")
+}
+
+/// The `case.rop` fixture, with LF and with CRLF line endings
+fn rop_seeds() -> Vec<String> {
+    fixture_seeds("case.rop")
+}
+
+/// The keys of the `case.raw` fixture, which the `case.rop` fixture's costs resolve against
+fn keys() -> GoKeys {
+    let raw = RawCase::parse(&seeds()[0]).expect("the fixture reads");
+    raw.to_case().expect("the fixture converts").1
 }
 
 /// Tokens that tend to break this reader: its structural characters, terminators and the file
@@ -173,5 +192,88 @@ fn go_raw_fuzz_oversized_input_never_panics() {
     ];
     for case in &cases {
         assert_no_panic(case.as_bytes());
+    }
+}
+
+/// Parses `bytes` through `RawCosts::from_bytes`, resolves the result against `keys` if it
+/// reads, and fails the test if either panics.
+fn assert_rop_no_panic(bytes: &[u8], keys: &GoKeys) {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(costs) = RawCosts::from_bytes(bytes) {
+            let _ = costs.to_gencost(keys);
+        }
+    }));
+    if result.is_err() {
+        panic!(
+            "case.rop parsing panicked on input {:?}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+}
+
+#[test]
+fn go_rop_seeds_parse() {
+    let keys = keys();
+    for seed in rop_seeds() {
+        match RawCosts::parse(&seed) {
+            Ok(costs) => {
+                if let Err(err) = costs.to_gencost(&keys) {
+                    panic!("seed doesn't resolve: {err}");
+                }
+            }
+            Err(err) => panic!("seed doesn't parse: {err}"),
+        }
+    }
+}
+
+#[test]
+fn go_rop_fuzz_truncation_never_panics() {
+    let keys = keys();
+    for seed in rop_seeds() {
+        for end in 0..=seed.len() {
+            assert_rop_no_panic(&seed.as_bytes()[..end], &keys);
+        }
+    }
+}
+
+#[test]
+fn go_rop_fuzz_mutation_never_panics() {
+    let keys = keys();
+    let seeds = rop_seeds();
+    let mut rng = Lcg(0x60_c057);
+    for round in 0..20_000 {
+        let input = mutate(seeds[round % seeds.len()].as_bytes(), &mut rng);
+        assert_rop_no_panic(&input, &keys);
+    }
+}
+
+#[test]
+fn go_rop_fuzz_oversized_input_never_panics() {
+    let keys = keys();
+    // The modification code and the four empty sections before the dispatch units
+    let head = "0\n0\n0\n0\n0\n";
+    let to_costs = "0\n0\n0\n0\n0\n";
+    let cases = [
+        // An NPAIRS far beyond the points given, which mustn't be reserved up front
+        format!("{head}{to_costs}1,'L',4294967295\n0,0\n1,1\n0\nQ\n"),
+        format!("{head}{to_costs}1,'L',18446744073709551616\n0,0\n"),
+        // Table numbers too large for usize or exactly in f64
+        format!("{head}1,1,0,18446744073709551616\n0\n"),
+        format!("{head}1,1,0,1e300\n0\n"),
+        // Very long lines and many records and points
+        format!("{head}{}\n", "9".repeat(100_000)),
+        format!("{head}{}0\n", "1,1,0,1\n".repeat(10_000)),
+        format!(
+            "{head}{to_costs}1,'L',100000\n{}0\n",
+            (0..100_000)
+                .map(|k| format!("{k},{k}\n"))
+                .collect::<String>()
+        ),
+        // Terminators only, and a quote that never closes
+        "0\n".repeat(10_000),
+        format!("{head}{to_costs}1,'{}", "x".repeat(10_000)),
+    ];
+    for case in &cases {
+        assert_rop_no_panic(case.as_bytes(), &keys);
     }
 }

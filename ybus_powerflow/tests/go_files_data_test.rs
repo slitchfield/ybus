@@ -1,0 +1,88 @@
+//! The GO Challenge 1 readers of an instance's other files on the fetched data
+//! (`scripts/fetch-go-c1.sh`), starting with `case.rop`: every scenario's costs resolve against
+//! its `case.raw`, and the counts match what was counted with throwaway scripts
+//! (`docs/GoParserChecklist.md`, "What the data holds"), so each checks the other. It skips
+//! when the data isn't fetched, unless `YBUS_REQUIRE_CASES=1`, as in CI.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use common::go_c1_scenarios;
+use ybus_powerflow::case::go::{RawCase, RawCosts};
+
+/// The `case.rop` `scenario` uses: its own where its network folder's `inputfiles.ini` says
+/// `ROP=x` (Network 10's), and the network folder's otherwise. `GoInstance` will follow
+/// `inputfiles.ini` itself.
+fn rop_path(scenario: &Path) -> PathBuf {
+    let network = scenario
+        .parent()
+        .expect("a scenario is in a network folder");
+    let ini = fs::read_to_string(network.join("inputfiles.ini")).expect("every network has one");
+    if ini.lines().any(|line| line.trim() == "ROP=x") {
+        scenario.join("case.rop")
+    } else {
+        network.join("case.rop")
+    }
+}
+
+#[test]
+fn every_scenario_s_costs_resolve_and_match_the_counts() {
+    let Some(dir) = common::go_c1_dir() else {
+        return; // not fetched; the skip was reported on stderr
+    };
+    let scenarios = go_c1_scenarios(&dir);
+    assert_eq!(scenarios.len(), 240);
+
+    // Each distinct case.rop, read once: networks other than 10 share one per part
+    let mut files: BTreeMap<PathBuf, RawCosts> = BTreeMap::new();
+    let mut generators = 0;
+    for scenario in &scenarios {
+        let raw = RawCase::from_path(scenario.join("case.raw")).unwrap();
+        let (mut case, keys) = raw.to_case().unwrap();
+        let path = rop_path(scenario);
+        let costs = files.entry(path.clone()).or_insert_with(|| {
+            RawCosts::from_path(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+        });
+        let gencost = costs
+            .to_gencost(&keys)
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        generators += gencost.len();
+        case.gencost = Some(gencost);
+        case.validate().unwrap();
+    }
+    // Every generator of every scenario, in service or not, has a cost
+    assert_eq!(generators, 88_160);
+
+    // Over the distinct files: each has exactly one record of each kind per generator
+    assert_eq!(files.len(), 36);
+    let total = |count: fn(&RawCosts) -> usize| files.values().map(count).sum::<usize>();
+    assert_eq!(total(|costs| costs.dispatch_units.len()), 17_224);
+    assert_eq!(total(|costs| costs.dispatch_tables.len()), 17_224);
+    assert_eq!(total(|costs| costs.cost_tables.len()), 17_224);
+
+    // The curves: how many have each number of points, how many points have an X of 0 (the
+    //   lines A.3.3 warns aren't terminators), and that each is convex with Y never
+    //   decreasing, as the OPF's piecewise linear costs need
+    let mut npairs: BTreeMap<usize, usize> = BTreeMap::new();
+    let (mut zero_x, mut decreasing, mut concave) = (0, 0, 0);
+    for curve in files.values().flat_map(|costs| &costs.cost_tables) {
+        let points = &curve.points;
+        *npairs.entry(points.len()).or_default() += 1;
+        zero_x += points.iter().filter(|&&(x, _)| x == 0.0).count();
+        decreasing += points.windows(2).any(|pair| pair[1].1 < pair[0].1) as usize;
+        let slopes: Vec<f64> = points
+            .windows(2)
+            .map(|pair| (pair[1].1 - pair[0].1) / (pair[1].0 - pair[0].0))
+            .collect();
+        concave += slopes.windows(2).any(|pair| pair[1] < pair[0]) as usize;
+    }
+    assert_eq!(
+        npairs.into_iter().collect::<Vec<_>>(),
+        [(2, 2_076), (3, 144), (4, 908), (5, 11_828), (6, 2_268)]
+    );
+    assert_eq!(zero_x, 4_376);
+    assert_eq!((decreasing, concave), (0, 0));
+}

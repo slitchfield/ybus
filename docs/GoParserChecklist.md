@@ -225,8 +225,11 @@ departure is in bold.
 - **`case.rop`.**
   - **Line 1 is data:** its `0` is the modification code record, and the same line is that
     section's terminator. 16 terminated sections follow, then `Q`.
-  - **56,980 cost-point lines begin with `0`** (an X of 0 MW), so points must be read by NPAIRS,
-    never tested as terminators. That's the spec's warning about `0` lines that are data.
+  - **Cost-point lines begin with `0`,** so points must be read by NPAIRS, never tested as
+    terminators. That's the spec's warning about `0` lines that are data. In the 36 files,
+    5,248 point lines begin with `0`, 4,376 of them an X of 0 MW. (Corrected 2026-12-22: this
+    said 56,980 with an X of 0. That counted each file once per scenario using it, and every
+    point line beginning with `0`, such as `0.5`; per scenario, 54,760 have an X of 0.)
   - **Coverage:** every generator, in service or not, has exactly one dispatch unit and a full
     chain (dispatch unit to dispatch table to cost table), and no record refers to a missing
     one.
@@ -810,7 +813,8 @@ for scen in sorted(glob.glob('*/Original_Dataset_*/Network_*/scenario_*')):
       - malformed input, checking the file and line named (`tests/go_raw_syntax_test.rs`, 23
         edits of the fixture)
       - a `catch_unwind` fuzz test, as `tests/matpower_fuzz_test.rs` does
-        (`tests/go_raw_fuzz_test.rs`)
+        (`tests/go_raw_fuzz_test.rs`, renamed `go_fuzz_test.rs` in G5 as it took the other
+        files)
 - [x] **The real data,** in the tests and in CI, as decided with the maintainer (2026-11-26).
       - **The test:** `tests/go_raw_data_test.rs` reads every fetched `case.raw`, through
         `common::go_c1_dir`, which skips when the data isn't fetched unless
@@ -1072,29 +1076,47 @@ generator order or onto `OpfOutage`. Errors name the file and the line, as
   independently. MATPOWER has no reader for these three files, and `readme.txt`'s counts
   aren't all right.
 
-- [ ] **`.rop`** (`case/go/rop.rs`): `RawCosts`, with the three sections used, each record with
-      its line: the generator dispatch units (BUS, GENID, DSPTBL), the active power dispatch
-      tables (TBL, CTBL) and the piecewise linear cost tables (LTBL, NPAIRS and the points).
-      Resolved with `GoKeys` into one `GenCost::PiecewiseLinear` per generator, in generator
-      order, X in MW and Y in $/h, with startup and shutdown 0, for `Case.gencost`. From G2's
-      findings and the 2026-12-22 counts:
+- [x] **`.rop`** (`case/go/rop.rs`): `RawCosts::parse` (and `from_bytes`, `from_path`) reads
+      the three sections used, each record with its line: the generator dispatch units (BUS,
+      GENID, DSPTBL), the active power dispatch tables (TBL, CTBL) and the piecewise linear cost
+      tables (LTBL, NPAIRS and the points). `RawCosts::to_gencost(&GoKeys)` resolves them by
+      C.10 into one `GenCost::PiecewiseLinear` per generator, in generator order, X in MW and
+      Y in $/h, with startup and shutdown 0, for `Case.gencost`.
       - **Line 1 is data:** the modification code record, and also its section's terminator.
-      - **Points are read by NPAIRS,** never tested as terminators, since 56,980 begin with
-        `0`.
+        It must read `0`: other codes change data, and Challenge 1 gives it in full.
+      - **Points are read by NPAIRS,** never tested as terminators, since 5,248 point lines in
+        the 36 files begin with `0`, 4,376 of them an X of 0. NPAIRS must be at least 1, as
+        A.3.3 says, and X must increase strictly.
+      - **GENID is read with or without quotes** (found 2026-12-22): A.3.1 quotes it, but every
+        one of the 17,224 in the data is bare, as in `1`. Either way it's a short ID once
+        trimmed, so `1` matches `case.raw`'s `'1 '`. Every `case.raw` generator ID in the data
+        is digits without a leading zero, so reading the bare text needs no number rules.
       - **The other 13 sections must be empty,** as in all 36 files. A record in one is an
-        error, as G3 refuses what Challenge 1 doesn't use.
-      - **Errors naming the line:** a record in an unused section, a repeated key (a
-        generator's dispatch unit, a TBL or an LTBL), a dispatch unit at a generator that
-        doesn't exist, a broken chain, and X not strictly increasing. A generator without a
+        error. That's stricter than `case.raw`, whose unused sections are skipped whatever
+        they hold, because here a record would be a cost given another way, such as a
+        quadratic or polynomial cost table, which skipping would drop without a word.
+        (Corrected 2026-12-22: the plan said G3 refuses unused sections' records, but it skips
+        them.)
+      - **Errors naming the line:** a record in an unused section, a repeated TBL or LTBL, a
+        dispatch unit at a generator `case.raw` doesn't have or a second one at a generator, a
+        DSPTBL or CTBL naming no table, and X not strictly increasing. A generator without a
         dispatch unit is an error naming the file and the generator, as G2 decided for
-        `case.inl`, at the line of the section's terminator.
+        `case.inl`, at the line of the section's terminator. Tables no dispatch unit reaches
+        are ignored, as C.10 never reads them.
       - **Convexity isn't required** by the reader: the OPF's piecewise linear costs need it,
         and that's the OPF's to check. The data's curves are all convex.
 
-      Tests: a fixture with costs worked out by hand, and each error checked for its line
-      (`tests/go_rop_test.rs`). Over the data (`tests/go_files_data_test.rs`): every chain
-      resolves, 17,224 dispatch units, tables and cost tables in the 36 files, 56,980 points at
-      X = 0, and every curve convex.
+      Tests: the fixture (`tests/data/go/small/case.rop`, matching `case.raw`'s three
+      generators) reads record by record and resolves to costs worked out by hand, with CRLF
+      and an early `Q` reading the same, and an empty file and 24 edits each refused at
+      their line
+      (`tests/go_rop_test.rs`). Over the data (`tests/go_files_data_test.rs`): every scenario's
+      costs resolve, 88,160 in all; the 36 distinct files hold 17,224 dispatch units, dispatch
+      tables and cost tables; the curves have 2 points (2,076), 3 (144), 4 (908), 5 (11,828)
+      and 6 (2,268), with 4,376 points at X = 0; and every curve is convex with Y never
+      decreasing. The fuzz test, renamed `tests/go_fuzz_test.rs`, reads and resolves truncated,
+      mutated and oversized `case.rop` input without a panic, including an NPAIRS far beyond
+      the points given.
 - [ ] **`.inl`** (`case/go/inl.rs`): `RawInl`, the records' I, ID and R with their lines,
       resolved with `GoKeys` into participation factors in generator order.
       - **Errors:** a repeated (I, ID), or one that names no generator, naming the line. A
