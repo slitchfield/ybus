@@ -965,11 +965,35 @@ for scen in sorted(glob.glob('*/Original_Dataset_*/Network_*/scenario_*')):
 
       A miss of 1 or 2 is recorded and investigated, and the bar changes only with the
       maintainer.
-- [ ] **The base case checks** (`tests/go_base_case_test.rs`), judged by the revised bar:
+- [x] **The base case checks** (`tests/go_base_case_test.rs`), judged by the revised bar:
       - our admittances against the formulation's flow and balance equations, on every scenario
       - the Real-Time starting points against the hard bounds, with the recorded exceptions
       - the Real-Time mismatch and AC power flow, recorded
 
+      **Results (2026-12-22):** the revised bar is met.
+      1. **Our admittances:** they differ from the formulation's equations by at most
+         1.0e-11 p.u., in Network 03's Real-Time part, against the limit of 1e-9. Each part's
+         largest difference is between 2.4e-13 and 1.0e-11.
+      2. **The bounds:** the Real-Time starting points break exactly the recorded ones. The
+         largest violations:
+         - out-of-service generators' outputs: 1.9 to 12.6 p.u.
+         - Network 07's BINIT: 4.0e-4 p.u.
+         - Network 10's PG: 2.7 p.u.
+      3. **The record:** every power flow converges.
+
+         ```
+         network  max |ΔP|  max |ΔQ|  max |ΔQ|, fixed Q  iterations  vm_pu    va_deg
+         01R      9.6e-5    2.265     7.9e-5             3           4.5e-2   7.7e-1
+         03R      4.4e-2    1.637e-1  1.632e-1           2           8.9e-6   1.8e-4
+         05R      1.8e-4    9.157     2.1e-4             5           2.8e-1   23.0
+         07R      2.1e-2    9.3e-2    9.3e-2             2           2.0e-5   3.6e-4
+         10R      5.1e-4    5.1e-4    4.4e-4             1           9.0e-5   2.9e-3
+         ```
+
+         In Networks 01 and 05, the buses whose reactive power is fixed balance to 2.1e-4 p.u.,
+         while |ΔQ| reaches 9.2 p.u. where a generator or switched shunt can vary it. That
+         confirms the investigation: there, QG and BINIT are starting values. Networks 03 and
+         07's mismatches are rounding, and their fixed buses show it as much as the rest.
 - [ ] **A cross-check against MATPOWER.** `scripts/generate-go-reference.sh` and a `.m` beside
       `scripts/generate_reference.m` convert each network's base case with `psse2mpc` under
       Octave. The test compares the bus and branch tables, with the magnetizing admittance,
