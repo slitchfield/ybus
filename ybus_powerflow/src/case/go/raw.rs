@@ -57,9 +57,9 @@ pub struct RawBus {
     pub area: usize,
     /// ZONE: the zone number.
     pub zone: usize,
-    /// VM: the voltage magnitude (p.u.), part of the operating point.
+    /// VM: the voltage magnitude (p.u.), part of the starting point (formulation D.4).
     pub vm_pu: f64,
-    /// VA: the voltage angle (degrees), part of the operating point.
+    /// VA: the voltage angle (degrees), part of the starting point (formulation D.4).
     pub va_deg: f64,
     /// NVHI: the base case maximum voltage magnitude (p.u.).
     pub nvhi_pu: f64,
@@ -120,9 +120,9 @@ pub struct RawGenerator {
     pub bus_label: usize,
     /// ID: its identifier among the bus's generators, trimmed.
     pub id: String,
-    /// PG: the real power output (MW), part of the operating point.
+    /// PG: the real power output (MW), part of the starting point (formulation D.4).
     pub pg_mw: f64,
-    /// QG: the reactive power output (MVAr), part of the operating point.
+    /// QG: the reactive power output (MVAr), part of the starting point (formulation D.4).
     pub qg_mvar: f64,
     /// QT: the maximum reactive power output (MVAr).
     pub qt_mvar: f64,
@@ -234,7 +234,8 @@ pub struct RawSwitchedShunt {
     pub bus_label: usize,
     /// STAT: whether it's in service.
     pub status: bool,
-    /// BINIT: the initial susceptance (MVAr at 1.0 p.u. voltage), part of the operating point.
+    /// BINIT: the initial susceptance (MVAr at 1.0 p.u. voltage), part of the starting point
+    /// (formulation D.4).
     pub binit_mvar: f64,
     /// N1, B1 to N8, B8: each block's number of steps, and each step's susceptance (MVAr at
     /// 1.0 p.u. voltage).
