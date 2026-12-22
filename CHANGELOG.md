@@ -11,6 +11,20 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 ## [Unreleased]
 
+## [0.4.2](https://github.com/slitchfield/ybus/compare/v0.4.1...v0.4.2) - 2026-12-22
+
+The GO Competition Challenge 1 reader's fourth step (`docs/GoParserChecklist.md`, goal 4,
+phase G5): the generators' costs, read from `case.rop`. Also two fixes from reviewing the
+conversion released in 0.4.1.
+- **Why a patch release:** the changes are new API and two errors for broken files, which
+  cargo-semver-checks reports as compatible. Nothing else changes, and results don't: neither
+  fix's case occurs in the GO data, and MATPOWER files are read as before.
+- **Checked** against a hand-written fixture, and in all 240 scenarios of the GO data, which CI
+  runs: every generator's cost resolves, and the counts of records, points and curve shapes
+  match ones taken independently. Every curve in the data is convex, as the OPF's piecewise
+  linear costs need.
+- **`ybus_sparse`, `ybus_ipm` and `ybus_cuda`** are unchanged, released at the shared version.
+
 ### Added
 
 #### `ybus_powerflow`
@@ -329,5 +343,5 @@ releases.
   evaluation (and `ybus_ipm`'s and `ybus_sparse`'s parallel LDLᵀ), and `cuda` (experimental)
   for the DC studies on a GPU, through `ybus_cuda`.
 
-[Unreleased]: https://github.com/slitchfield/ybus/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/slitchfield/ybus/compare/v0.4.2...HEAD
 [0.1.0]: https://github.com/slitchfield/ybus/releases/tag/v0.1.0
