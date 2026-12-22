@@ -11,6 +11,9 @@
 //!   empty field is an error.
 //! - **Strictness:** what full PSS/E allows but Challenge 1 rules out (fields separated by
 //!   blanks, double-quoted strings) is an error, not read with a guess.
+//!
+//! `case.con` separates its tokens with blanks instead (A.5). Its reader splits its lines
+//! itself, and reads their numbers and IDs through [`Record::from_tokens`] by the same rules.
 
 use super::GoFile;
 use crate::powerflow_error::PowerflowError;
@@ -154,6 +157,17 @@ impl<'a> Record<'a> {
             }
         }
         Ok(Record { file, line, fields })
+    }
+
+    /// A record of `tokens`, each a bare field: `case.con`'s lines, which separate their fields
+    /// with blanks and have no quotes (A.5), so that their numbers and IDs are read by the
+    /// same rules as the comma files'.
+    pub(super) fn from_tokens(file: GoFile, line: usize, tokens: &[&'a str]) -> Record<'a> {
+        Record {
+            file,
+            line,
+            fields: tokens.iter().map(|&token| Field::Bare(token)).collect(),
+        }
     }
 
     /// The line the record is on.

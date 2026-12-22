@@ -1,6 +1,6 @@
-//! Fuzz-style tests for the GO Challenge 1 readers, of `case.raw`, `case.rop` and `case.inl`:
-//! truncated, malformed and oversized input must give an `Err`, never a panic, and so must
-//! converting what does read, into a `Case`, costs or participation factors. As in `matpower_fuzz_test.rs`, inputs are generated
+//! Fuzz-style tests for the GO Challenge 1 readers, of `case.raw`, `case.rop`, `case.inl` and
+//! `case.con`: truncated, malformed and oversized input must give an `Err`, never a panic, and
+//! so must converting what does read, into a `Case`, costs, participation factors or outages. As in `matpower_fuzz_test.rs`, inputs are generated
 //! deterministically from a fixed seed, so a failure always reproduces, and the seeds are the
 //! hand-written fixtures, since the datasets aren't committed.
 
@@ -8,7 +8,7 @@ use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 
-use ybus_powerflow::case::go::{GoKeys, RawCase, RawCosts, RawParticipation};
+use ybus_powerflow::case::go::{Contingencies, GoKeys, RawCase, RawCosts, RawParticipation};
 
 /// The fixture `name`, with LF and with CRLF line endings
 fn fixture_seeds(name: &str) -> Vec<String> {
@@ -33,6 +33,11 @@ fn rop_seeds() -> Vec<String> {
 /// The `case.inl` fixture, with LF and with CRLF line endings
 fn inl_seeds() -> Vec<String> {
     fixture_seeds("case.inl")
+}
+
+/// The `case.con` fixture, with LF and with CRLF line endings
+fn con_seeds() -> Vec<String> {
+    fixture_seeds("case.con")
 }
 
 /// The keys of the `case.raw` fixture, which the `case.rop` fixture's costs resolve against
@@ -353,5 +358,84 @@ fn go_inl_fuzz_oversized_input_never_panics() {
     ];
     for case in &cases {
         assert_inl_no_panic(case.as_bytes(), &keys);
+    }
+}
+
+/// Parses `bytes` through `Contingencies::from_bytes`, maps the result onto outages through
+/// `keys` if it reads, and fails the test if either panics.
+fn assert_con_no_panic(bytes: &[u8], keys: &GoKeys) {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(contingencies) = Contingencies::from_bytes(bytes) {
+            let _ = contingencies.to_outages(keys);
+        }
+    }));
+    if result.is_err() {
+        panic!(
+            "case.con parsing panicked on input {:?}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+}
+
+#[test]
+fn go_con_seeds_parse() {
+    let keys = keys();
+    for seed in con_seeds() {
+        match Contingencies::parse(&seed) {
+            Ok(contingencies) => {
+                if let Err(err) = contingencies.to_outages(&keys) {
+                    panic!("seed doesn't map: {err}");
+                }
+            }
+            Err(err) => panic!("seed doesn't parse: {err}"),
+        }
+    }
+}
+
+#[test]
+fn go_con_fuzz_truncation_never_panics() {
+    let keys = keys();
+    for seed in con_seeds() {
+        for end in 0..=seed.len() {
+            assert_con_no_panic(&seed.as_bytes()[..end], &keys);
+        }
+    }
+}
+
+#[test]
+fn go_con_fuzz_mutation_never_panics() {
+    let keys = keys();
+    let seeds = con_seeds();
+    let mut rng = Lcg(0x60_c0a);
+    for round in 0..20_000 {
+        let input = mutate(seeds[round % seeds.len()].as_bytes(), &mut rng);
+        assert_con_no_panic(&input, &keys);
+    }
+}
+
+#[test]
+fn go_con_fuzz_oversized_input_never_panics() {
+    let keys = keys();
+    let event = |from: &str| format!("OPEN BRANCH FROM BUS {from} TO BUS 2 CIRCUIT 1");
+    let cases = [
+        // Bus numbers too large for usize or exactly in f64
+        format!(
+            "CONTINGENCY A\n{}\nEND\nEND\n",
+            event("18446744073709551616")
+        ),
+        format!("CONTINGENCY A\n{}\nEND\nEND\n", event("1e300")),
+        // A very long label and line, and many contingencies
+        format!("CONTINGENCY {}\nEND\nEND\n", "L".repeat(100_000)),
+        format!("{}\n", "OPEN ".repeat(100_000)),
+        (0..10_000)
+            .map(|k| format!("CONTINGENCY C{k}\n{}\nEND\n", event("1")))
+            .collect::<String>()
+            + "END\n",
+        // Start lines and ENDs only
+        "CONTINGENCY A\n".repeat(10_000),
+        "END\n".repeat(10_000),
+    ];
+    for case in &cases {
+        assert_con_no_panic(case.as_bytes(), &keys);
     }
 }

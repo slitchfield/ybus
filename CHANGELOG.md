@@ -24,6 +24,17 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   - **Strict:** a record for a generator `case.raw` doesn't have, a second record for one, and
     a file without its terminator are errors naming the line. ID is read with or without
     quotes, as `case.rop`'s GENID is.
+- **`Contingencies`, reading `case.con`,** the GO Challenge 1 contingencies (goal 4, phase G5).
+  `Contingencies::parse`, `from_bytes` and `from_path` read each `Contingency`: its label and
+  its event, a `ContingencyEvent::Branch` or `ContingencyEvent::Generator`, or none.
+  `Contingency::to_outage` maps it through the `GoKeys` onto the `OpfOutage` of its element's
+  case row, ready for `ac_opf_outages` and `dc_opf_outages`, and `Contingencies::to_outages`
+  maps them all.
+  - **A contingency with no event** is an outage of nothing, the base case, and one of an
+    element already out of service maps to its row like any other.
+  - **Strict:** anything but the two events Challenge 1 uses, a second event, a repeated label,
+    a blank line, a missing final `END` and an element `case.raw` doesn't have are errors naming
+    the line. Branches are looked up in the direction written.
 
 ## [0.4.2](https://github.com/slitchfield/ybus/compare/v0.4.1...v0.4.2) - 2026-12-22
 
