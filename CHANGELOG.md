@@ -11,6 +11,19 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 ## [Unreleased]
 
+### Added
+
+#### `ybus_powerflow`
+
+- **`RawCase::to_case`** converts a `RawCase` into a validated `Case`, as the GO Challenge 1
+  formulation's Appendix C reads it (goal 4, phase G4). Loads and shunts are summed into their
+  buses, and transformers become branches with their magnetizing admittance. `GoKeys` finds the
+  case's rows by the files' identifiers: bus numbers, (bus, ID) pairs and (from, to, circuit)
+  triples. Records that refer to missing buses, repeated keys, and transformer unit codes
+  Challenge 1's model doesn't read are errors naming the line.
+- **`RawSwitchedShunt::susceptance_range_mvar`,** a switched shunt's range by C.9, which `Case`
+  can't hold.
+
 ## [0.4.0](https://github.com/slitchfield/ybus/compare/v0.3.0...v0.4.0) - 2026-11-27
 
 ### Other

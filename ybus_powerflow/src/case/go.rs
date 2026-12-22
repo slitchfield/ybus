@@ -6,12 +6,18 @@
 //! (contingencies). The Challenge 1 problem formulation's Appendix A defines them, and its
 //! Appendix C how they're read. Errors name the file and the line, as
 //! [`PowerflowError::GoParse`](crate::PowerflowError::GoParse).
+//!
+//! [`RawCase`] reads `case.raw` faithfully, and [`RawCase::to_case`] converts it into a
+//! [`Case`](crate::case::Case), with the [`GoKeys`] that find its rows by the files'
+//! identifiers.
 
 use std::fmt;
 
+mod convert;
 mod raw;
 mod text;
 
+pub use convert::GoKeys;
 pub use raw::{
     RawBus, RawCase, RawFixedShunt, RawGenerator, RawLine, RawLoad, RawSwitchedShunt,
     RawTransformer,

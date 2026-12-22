@@ -38,7 +38,10 @@ be one commit. Phase G0's decisions were made with the maintainer on 2026-11-24.
   `ac_opf_outages` and `dc_opf_outages` over them, take outages by case row.
 - **MATPOWER's PSS/E tools.** MATPOWER 8.1, which `scripts/fetch-matpower.sh` fetches, includes
   `psse2mpc`, and Octave runs it. `psse2mpc` folds loads, fixed shunts, switched shunts (at
-  their initial value) and branch-level shunts into the buses.
+  their initial value) and branch-level shunts into the buses. (Corrected 2026-12-22, from
+  `psse_convert.m` and `psse_convert_xfmr.m`: it doesn't read the transformers' MAG1 and MAG2
+  at all, it adds BINIT for out-of-service switched shunts too, it takes VG from VS, and it
+  sorts the buses by number.)
 
 ## The format
 
@@ -64,12 +67,17 @@ read), which OEDI hosts with the datasets (see "The data" below).
 
   The sections between the transformer and switched shunt sections, such as area interchange
   and the DC lines, aren't used.
-- **The transformer model (C.8, equations 68 and 69).** The series admittance is
-  g + jb = 1/(R12 + jX12), the ratio τ = WINDV1/WINDV2 and the shift θ = ANG1, with no
-  charging. The magnetizing admittance MAG1 + jMAG2 is to ground at bus I and isn't divided by
-  τ², so it adds to Yff alone. RATA1 is the base case rating and RATC1 the contingency one.
+- **The transformer model (C.8, equations 42 to 45, and 68 to 71 in contingencies).** The
+  series admittance is g + jb = 1/(R12 + jX12), the ratio τ = WINDV1/WINDV2 and the shift
+  θ = ANG1, with no charging. The magnetizing admittance MAG1 + jMAG2 is to ground at bus I and
+  isn't divided by τ², so it adds to Yff alone. RATA1 is the base case rating and RATC1 the
+  contingency one.
 - **Lines (C.7).** RATEA is the base case rating and RATEC the contingency one. The line-end
   shunts GI, BI, GJ and BJ aren't used.
+- **Ratings (3.6, 3.7, 3.12, 3.13).** A line's rating limits its current: √(p² + q²) ≤ R·v at
+  each end (equations 52 and 54), so it's in MVA only at 1 p.u. A transformer's limits its
+  apparent power, √(p² + q²) ≤ s. Noted 2026-12-22, for goal 3: `Case`'s MVA ratings carry the
+  numbers, but an SCOPF scoring lines as Challenge 1 does has to apply the factor v.
 - **Voltage limits (C.3).** NVHI and NVLO apply in the base case, and EVHI and EVLO in
   contingencies.
 - **Switched shunts (C.9).** The susceptance is continuous. Its initial value is BINIT, and its
@@ -96,9 +104,18 @@ gocompetition.energy.gov, was unreachable on 2026-11-24 because of an expired ce
   network folder holds `case.rop`, usually `case.inl`, an `inputfiles.ini` saying where each
   file is, a `readme.txt` and the scenario folders. A scenario folder holds `case.raw` and
   `case.con`, and sometimes its own `case.inl`.
-- **The starting point.** Real-Time `case.raw` files carry a base case operating point (VM, VA,
-  PG, QG and BINIT) that "should be feasible but not optimal". The Offline files make no such
-  claim.
+- **The starting point.** Every `case.raw` carries a base case starting point: VM, VA, PG, QG
+  and BINIT (formulation D.4). D.4 says that "in general we make no assertion of feasibility or
+  optimality for this point". The dataset format document, `Challenge_1_Dataset_Format.pdf` on
+  the same OEDI page, makes no assertion for the Offline points, "but the Real-Time version,
+  which is derived from an economical unconstrained solution, should be feasible but not
+  optimal".
+  - **Feasible means within the hard bounds,** equations 32 to 37, which the evaluator checks
+    to 1e-4 (F.1). Power balance (46 to 51) is a soft constraint, priced by slack variables,
+    so a feasible point needn't balance. The authors' own worst-case solution (D.3) sets each
+    variable to the middle of its bounds.
+  - **Corrected 2026-12-22.** G2 quoted only "should be feasible but not optimal", and G4's
+    first bar read it as a balanced operating point. See G4's bar.
 - **The bundles used here** are the two smallest, `Challenge_1_Original_Dataset_1_Scenarios.zip`
   (14 MB) and `Challenge_1_Original_Dataset_2_Scenarios.zip` (10 MB).
 
@@ -179,10 +196,13 @@ departure is in bold.
   - **Generators:** 35,720 of 88,160 are out of service, and MBASE is 0 on 27,160.
   - **Switched shunts:**
     - The blocks have no gaps: no nonzero block follows a zero one.
-    - 8 shunts have no blocks, so their range is [0, 0].
+    - 8 shunts have no blocks, so their range is [0, 0]. (Clarified 2026-11-27, by G4's
+      ranges: 4 have N1 = 0, and 4 have steps of 0 MVAr in their first block.)
     - **690 BINIT values lie outside the C.9 range,** all in the Real-Time parts of Networks 05
       and 07. Of those, 630 are within 0.04 MVAr of the range, 7 are between 0.04 and 1 MVAr
-    outside it, and 53 are 1 to 19.9 MVAr outside.
+    outside it, and 53 are 1 to 19.9 MVAr outside. (Clarified 2026-12-22: the 630 are the
+    in-service ones. The 60 further out are all on out-of-service shunts, which C.9 doesn't
+    read.)
   - **Keys:** no (I, ID) or (I, J, CKT) repeats within a table. No (I, J, CKT) is shared by a
     line and a transformer, and none also appears as (J, I, CKT).
 - **Real-Time against Offline.** Matched by key, **the used fields of 50 of the 120 pairs differ
@@ -668,11 +688,12 @@ for scen in sorted(glob.glob('*/Original_Dataset_*/Network_*/scenario_*')):
 
 - [x] **Decide** how the files map onto the case model. Decided (2026-11-24): grow `Case` now.
       `Branch` gains a magnetizing admittance, so a transformer outage through
-      `OpfOutage::branch(row)` takes it out exactly. Folding it into the from bus's shunt, as
-      `psse2mpc` does, was the alternative: `Case` would stay unchanged, but an outage would
-      leave the shunt behind. This is a breaking change, released as 0.3.0. Everything else
-      `Case` can't hold (contingency limits, switched-shunt ranges, element IDs, participation
-      factors and contingencies) stays in the reader's own types.
+      `OpfOutage::branch(row)` takes it out exactly. Folding it into the from bus's shunt was
+      the alternative: `Case` would stay unchanged, but an outage would leave the shunt behind.
+      (Corrected 2026-12-22: this said `psse2mpc` folds it so, but `psse2mpc` drops it.) This
+      is a breaking change, released as 0.3.0. Everything else `Case` can't hold (contingency
+      limits, switched-shunt ranges, element IDs, participation factors and contingencies)
+      stays in the reader's own types.
 - [x] **Decide** where the reader lives. Decided (2026-11-24): a module of `ybus_powerflow`,
       `case::go`, beside `case::matpower`, which reuses `Case` and `PowerflowError`. A crate of
       its own was the alternative: a leaner power flow crate, but another one to version and
@@ -731,8 +752,8 @@ for scen in sorted(glob.glob('*/Original_Dataset_*/Network_*/scenario_*')):
         Anything else is an error naming the line, rather than a misreading. Converting by
         PSS/E's rules would go beyond the formulation, with nothing in the data to test it.
       - **BINIT is kept as given,** outside its C.9 range or not, and the range is recorded
-        beside it. The operating point is a starting point, and G4's mismatch check compares
-        against the file's. Clamping it into the range was the alternative.
+        beside it. The operating point is a starting point (D.4), and G4's checks take BINIT as
+        the file gives it. Clamping it into the range was the alternative.
 
 ## Phase G3: The `.raw` reader
 
@@ -790,9 +811,18 @@ for scen in sorted(glob.glob('*/Original_Dataset_*/Network_*/scenario_*')):
 
 ## Phase G4: Conversion to `Case`
 
-- [ ] `RawCase::to_case` returns a validated `Case` and `GoKeys`. `GoKeys` maps each bus I to
-      its row, each generator's (I, ID) to its row, and each branch's (I, J, CKT) to its row,
-      with lines before transformers.
+- [x] `RawCase::to_case` returns a validated `Case` and `GoKeys` (`case/go/convert.rs`).
+      `GoKeys` maps each bus I to its row, each generator's (I, ID) to its row, and each
+      branch's (I, J, CKT) to its row, with lines before transformers. Case rows follow
+      `RawCase`'s, so what `Case` doesn't hold lines up with them.
+      - **Errors,** each naming `case.raw` and the record's line:
+        - a bus number used twice
+        - a record at a bus that doesn't exist
+        - two loads, fixed shunts or generators with one (I, ID)
+        - two branches with one (I, J, CKT), lines and transformers together, since
+          `case.con` names either the same way
+        - a second switched shunt at a bus
+        - the CW, CZ and CM rules below
       - **Buses:**
         - In-service loads sum into the demand and in-service fixed shunts into the shunt.
         - In-service switched shunts add BINIT to the susceptance, as given, even outside its
@@ -805,29 +835,201 @@ for scen in sorted(glob.glob('*/Original_Dataset_*/Network_*/scenario_*')):
           STAT.
         - `vg_pu` is the bus's VM, since VS isn't used.
         - The capability curve and ramp columns are 0.
-      - **Lines:** R, X and B, with RATEA as `rate_a` and RATEC as `rate_c`.
+      - **Lines:** R, X and B, with RATEA as `rate_a` and RATEC as `rate_c` (and RATEB as
+        `rate_b`, unused). GI, BI, GJ and BJ are ignored, as C.7 says; the data has none.
       - **Transformers:** R12 and X12, no charging, WINDV1/WINDV2 as the tap, ANG1 as the
         shift, MAG1 and MAG2 as `g_mag` and `b_mag`, and RATA1 and RATC1 as the ratings.
         CW and CM must be 1, and CZ 1, or 2 where that's equivalent (SBASE12 equal to SBASE,
         and NOMV1 and NOMV2 each 0 or their bus's BASKV, decided in G2). Anything else is an
         error naming the line. G3's reader already refuses a nonzero K.
       - **Angle limits:** ±360.
-- [ ] Switched-shunt ranges by C.9's rule, and contingency voltage limits, on `RawCase`. Tests
-      check them on the fixtures.
-- [ ] **Write the bar** for the base case checks here, before running them on the data: the
-      largest bus mismatch, in p.u., allowed at the Real-Time operating point, and how closely
-      the AC power flow must reproduce the file's VM and VA.
-- [ ] **The base case checks,** on every Real-Time scenario in the two bundles:
-      - the AC bus mismatch at the file's operating point, computed with our admittances, which
-        checks the transformer and magnetizing model against Challenge 1's own equations
-      - an AC power flow, which must converge and reproduce the file's voltages
 
-      Both are judged by the bar.
-- [ ] **A cross-check against MATPOWER.** `scripts/generate-go-reference.sh` and a `.m` beside
-      `scripts/generate_reference.m` convert each network's base case with `psse2mpc` under
-      Octave. The test compares the bus and branch tables, with the magnetizing admittance,
-      which `psse2mpc` folds into the buses, compared on its own. The results are committed to
-      `ybus_powerflow/tests/data/go-reference/`, with attribution.
+      Tests: the fixture converts to values worked out by hand, with its keys, and each
+      error is checked for its line (`tests/go_case_test.rs`). Every fetched scenario
+      converts (`tests/go_raw_data_test.rs`), and the fuzz test converts what reads.
+- [x] Switched-shunt ranges by C.9's rule, and contingency voltage limits, on `RawCase`.
+      `RawSwitchedShunt::susceptance_range_mvar` sums the negative and the positive block
+      totals N·B over the leading blocks, up to the first whose total is 0. The contingency
+      voltage limits need nothing new: they're `RawBus::evhi_pu` and `evlo_pu`, in `Case`'s
+      bus order. Tests: the fixture's range, with a block after an empty one, one after a
+      0 MVAr block, and none at all (`tests/go_raw_test.rs`). Over the data, the ranges give
+      G2's counts (`tests/go_raw_data_test.rs`): 8 shunts with range [0, 0], and 690 BINIT
+      values outside their range, of which 630 are within 0.04 MVAr, 7 are 0.04 to 1 MVAr out
+      and 53 are 1 to 19.9 MVAr out. G2's 8 includes 4 shunts whose first block has steps of
+      0 MVAr, as well as the 4 with N1 = 0.
+- [x] **Write the bar** for the base case checks here, before running them on the data: the
+      largest bus mismatch, in p.u., allowed at the Real-Time operating point, and how closely
+      the AC power flow must reproduce the file's VM and VA. Decided with the maintainer
+      (2026-11-27), before any mismatch was computed. It applies to every Real-Time scenario
+      in the two bundles (120). **Revised with the maintainer on 2026-12-22,** after the first
+      run missed it; the revision follows the first bar.
+      - **The mismatch** is `V ∘ conj(Ybus V) − Sbus` over the connected buses, in p.u. on
+        SBASE. V is the file's VM and VA. Sbus is the in-service generators' PG + jQG less the
+        loads. Ybus is built by `AcModel` from the converted case, with the shunts and BINIT.
+      - **Why two parts:** the files round VM to about 5 decimals and VA to about 4. On a
+        low-impedance branch, that alone can leave a mismatch near 0.01 p.u. The median
+        nonzero MAG2 is 0.0036 p.u., below that noise, so an absolute limit can't show the
+        magnetizing model is right; only a comparison can.
+
+      The first bar (2026-11-27):
+      1. **The absolute limit:** the largest |ΔP| or |ΔQ| at any bus is at most 0.01 p.u.
+         (1 MW or MVAr on 100 MVA).
+      2. **The model comparison:** the 2-norm of the mismatch over the buses at either end of
+         an in-service transformer must be smaller with our model than with each wrong one,
+         in every scenario where the wrong one changes anything. Elsewhere the models' mismatches
+         are identical. The wrong models:
+         - **the magnetizing admittance dropped,** where any in-service transformer has one
+         - **the magnetizing admittance divided by τ²,** as if it were on the far side of the
+           ratio, where one also has τ ≠ 1
+         - **the series impedance on winding 1's side of the ratio:** the branch reversed, with
+           tap 1/τ and shift −θ, and the magnetizing admittance kept at bus I. This applies
+           where any in-service transformer has τ ≠ 1 or θ ≠ 0.
+      3. **The AC power flow:** Newton's method with the default options (reactive limits not
+         enforced), started from the file's point, converges. Its VM is within 1e-3 p.u. of
+         the file's and its VA within 0.1° on every connected bus. The reference bus keeps
+         the file's angle, so the angles compare directly.
+
+      A miss is recorded and investigated, and the bar changes only with the maintainer.
+
+      **The first run (2026-12-22) missed it** in 110 of the 120 scenarios. Only Network 10
+      met the absolute limit. Each network's worst values:
+
+      ```
+      network  mismatch_pu  ratio: no_mag  mag/τ²   reversed  iterations  vm_pu    va_deg
+      01R      2.265        –              –        –         3           4.5e-2   7.7e-1
+      03R      1.637e-1     1.002          1.000    0.847     2           8.9e-6   1.8e-4
+      05R      9.157        –              –        –         5           2.8e-1   23.0
+      07R      9.263e-2     0.819          1.000    0.239     2           2.0e-5   3.6e-4
+      10R      5.1e-4       –              –        1.000     1           9.0e-5   2.9e-3
+      ```
+
+      Each ratio is our model's mismatch norm over a wrong model's, at its largest (a dash: the
+      wrong model changes nothing in that network). What the investigation found:
+      - **Networks 01 and 05: QG and BINIT are starting values, not a balance.**
+        - **Real power balances:** |ΔP| ≤ 1.8e-4 p.u. at every bus.
+        - **Reactive power doesn't, but only where it can vary:** |ΔQ| exceeds 0.01 p.u. only
+          at buses with an in-service generator or switched shunt. In scenario 1 of each, the
+          reactive power the voltages imply is within the bus's summed [QB, QT] at every such
+          generator bus but one (in Network 05), and within the C.9 range at every such shunt.
+          For example, generator 144 in Network 01 has QG = QB = −49.41 MVAr, while its
+          voltages imply +141 MVAr.
+        - **The power flow:** it holds BINIT fixed at load buses, so it lands up to 0.28 p.u.
+          and 23° from the file.
+      - **Networks 03 and 07: rounding.** The mismatches come in equal and opposite pairs across
+        branches as small as x = 6e-5. There, VM's rounding to 1e-5 alone moves about
+        0.17 p.u. The power flow reproduces the file to 2e-5 p.u. and 4e-4°.
+      - **The comparison: rounding hides the magnetizing terms.** The rounding gives a norm near
+        0.2 p.u. at the transformer ends, against magnetizing terms near 0.004 p.u. So our
+        model and the magnetizing admittance over τ² differed only in the fourth digit, either
+        way. That accounts for 32 of the comparison's 33 misses. The 33rd, in Network 10, is a
+        tie to four digits with the reversed model (1.574e-3 p.u. each).
+      - **The premise:** the first bar read "should be feasible" as a balanced point. The
+        authors claim only bounds, and D.4 makes no claim at all (see "The starting point"
+        under "The data").
+
+      **The revised bar (2026-12-22).** It checks the model against the formulation's
+      equations directly, checks the authors' actual claim on its own, and records the rest:
+      1. **Our admittances against the formulation,** on every scenario of both parts (240),
+         at the file's VM and VA, Offline included.
+         - **What's compared:** at every bus, our mismatch `V ∘ conj(Ybus V) − Sbus` against
+           the formulation's bus imbalance, the left sides of equations 46 and 49 with the sign
+           changed.
+         - **How the imbalance is computed:** from `RawCase` alone, with each line's and
+           transformer's flows as equations 38 to 45 write them, and the loads, fixed shunts,
+           switched shunts and generators as C.4 to C.9 read them.
+         - **The limit:** they agree to 1e-9 p.u. in P and in Q at every bus, and every bus is
+           in the model. The largest series admittance in the data is 1.6e4 p.u., so the
+           rounding of double precision is near 1e-11. The smallest nonzero MAG2 is 8e-4 p.u.,
+           so any misplaced element would differ by far more.
+         - **Why this works:** it's an identity at any voltages, so it holds whether or not the
+           file's point balances. It replaces the absolute limit and the comparison.
+      2. **The authors' claim,** on the 120 Real-Time scenarios: the starting point is within
+         the hard bounds 32 to 37, to the evaluator's 1e-4 p.u. (F.1).
+         - **The bounds:** VM within [NVLO, NVHI]. An in-service generator's PG within
+           [PB, PT] and QG within [QB, QT]. An in-service switched shunt's BINIT within its C.9
+           range. An out-of-service generator's PG and QG at 0 (34, 36).
+         - **The exceptions:** these were found while investigating the first bar, on
+           2026-12-22. The test asserts exactly these, per network, so a change in the reader
+           or the data shows. They're findings about the data, not misses of the conversion:
+           - Network 10: 8 in-service PG values outside [PB, PT], by up to 2.7 p.u.
+           - Network 07: 360 in-service BINIT values outside their range, by at most 4e-4 p.u.
+             (0.04 MVAr)
+           - **Out-of-service generators with a nonzero PG or QG:** 417 in Network 01, 720 in
+             03, 2,100 in 05 and 1,860 in 07, counted over each network's scenarios. The
+             conversion leaves these generators out, so nothing reads those values.
+
+           Everything else is within its bounds, including every VM and every in-service QG.
+      3. **Recorded, not judged,** on the 120 Real-Time scenarios. These describe the data; the
+         authors make no claim that the point balances. For each network:
+         - the largest |ΔP| and |ΔQ| of the mismatch
+         - the largest |ΔQ| at buses whose reactive power is fixed, meaning no in-service
+           generator or switched shunt
+         - an AC power flow from the file's point (Newton's method, default options): whether
+           it converges, its iterations, and its largest distance from the file's VM and VA
+
+      A miss of 1 or 2 is recorded and investigated, and the bar changes only with the
+      maintainer.
+- [x] **The base case checks** (`tests/go_base_case_test.rs`), judged by the revised bar:
+      - our admittances against the formulation's flow and balance equations, on every scenario
+      - the Real-Time starting points against the hard bounds, with the recorded exceptions
+      - the Real-Time mismatch and AC power flow, recorded
+
+      **Results (2026-12-22):** the revised bar is met.
+      1. **Our admittances:** they differ from the formulation's equations by at most
+         1.0e-11 p.u., in Network 03's Real-Time part, against the limit of 1e-9. Each part's
+         largest difference is between 2.4e-13 and 1.0e-11.
+      2. **The bounds:** the Real-Time starting points break exactly the recorded ones. The
+         largest violations:
+         - out-of-service generators' outputs: 1.9 to 12.6 p.u.
+         - Network 07's BINIT: 4.0e-4 p.u.
+         - Network 10's PG: 2.7 p.u.
+      3. **The record:** every power flow converges.
+
+         ```
+         network  max |ΔP|  max |ΔQ|  max |ΔQ|, fixed Q  iterations  vm_pu    va_deg
+         01R      9.6e-5    2.265     7.9e-5             3           4.5e-2   7.7e-1
+         03R      4.4e-2    1.637e-1  1.632e-1           2           8.9e-6   1.8e-4
+         05R      1.8e-4    9.157     2.1e-4             5           2.8e-1   23.0
+         07R      2.1e-2    9.3e-2    9.3e-2             2           2.0e-5   3.6e-4
+         10R      5.1e-4    5.1e-4    4.4e-4             1           9.0e-5   2.9e-3
+         ```
+
+         In Networks 01 and 05, the buses whose reactive power is fixed balance to 2.1e-4 p.u.,
+         while |ΔQ| reaches 9.2 p.u. where a generator or switched shunt can vary it. That
+         confirms the investigation: there, QG and BINIT are starting values. Networks 03 and
+         07's mismatches are rounding, and their fixed buses show it as much as the rest.
+- [x] **A cross-check against MATPOWER.** `scripts/generate-go-reference.sh` and
+      `scripts/generate_go_reference.m` convert scenario 1 of each of the 18 networks with
+      `psse2mpc` under Octave. `tests/go_matpower_test.rs` compares the result with `to_case`'s:
+      buses by number, and generators and branches by row.
+      - **Where the results go:** decided with the maintainer (2026-11-27), they're generated,
+        not committed. They're written into the gitignored `testdata/go-c1-reference/` and
+        cached in CI, as the normalized MATPOWER cases are. This item first said they'd be
+        committed.
+      - **The magnetizing admittance:** this item first said `psse2mpc` folds it into the
+        buses, to be compared on its own. It doesn't read it at all (corrected 2026-12-22). The
+        base case checks test it against the formulation's equations instead.
+      - **The known differences,** each modelled or left out with its reason in the test's
+        docs:
+        - the magnetizing admittance, which `psse2mpc` drops
+        - BINIT of out-of-service switched shunts, which `psse2mpc` adds to BS but C.9 doesn't
+          read
+        - VG, which `psse2mpc` takes from VS
+        - the bus order, which `psse2mpc` sorts
+      - **`psse2mpc`'s warnings** are checked against the kinds it gives for these files. All
+        are about sections Challenge 1 doesn't use: four section labels spelled differently
+        from its own (FACTS, GNE, VSC DC lines and the misspelled multi-section lines), and
+        skipped zone and owner names.
+
+      **Results (2026-12-22):** apart from the known differences, every compared value agrees
+      in all 18 scenarios:
+      - **Buses:** type, PD, QD, GS, BS, area, VM, VA, BASKV, zone and the voltage limits
+      - **Generators:** bus, PG, QG, the reactive and real limits, MBASE and status
+      - **Branches:** ends, R, X, B, the three ratings, tap, shift, status and the angle limits
+
+      The out-of-service BINIT difference shows on 6 buses, 3 in Network 05 of each bundle,
+      by up to 63.3 MVAr. With it left out, the test reports exactly those. Generating takes
+      about 100 s locally, and a rerun reuses the output.
 
 ## Phase G5: Costs, participation factors, contingencies and the instance
 

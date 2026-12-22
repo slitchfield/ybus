@@ -57,17 +57,20 @@ pub struct RawBus {
     pub area: usize,
     /// ZONE: the zone number.
     pub zone: usize,
-    /// VM: the voltage magnitude (p.u.), part of the operating point.
+    /// VM: the voltage magnitude (p.u.), part of the starting point (formulation D.4).
     pub vm_pu: f64,
-    /// VA: the voltage angle (degrees), part of the operating point.
+    /// VA: the voltage angle (degrees), part of the starting point (formulation D.4).
     pub va_deg: f64,
     /// NVHI: the base case maximum voltage magnitude (p.u.).
     pub nvhi_pu: f64,
     /// NVLO: the base case minimum voltage magnitude (p.u.).
     pub nvlo_pu: f64,
-    /// EVHI: the contingency maximum voltage magnitude (p.u.).
+    /// EVHI: the contingency maximum voltage magnitude (p.u.). `Case` holds only the base case
+    /// limits, NVHI and NVLO, and its bus rows are `RawCase::buses`'s, so this lines up with
+    /// them (see [`RawCase::to_case`]).
     pub evhi_pu: f64,
-    /// EVLO: the contingency minimum voltage magnitude (p.u.).
+    /// EVLO: the contingency minimum voltage magnitude (p.u.); see
+    /// [`evhi_pu`](RawBus::evhi_pu).
     pub evlo_pu: f64,
 }
 
@@ -117,9 +120,9 @@ pub struct RawGenerator {
     pub bus_label: usize,
     /// ID: its identifier among the bus's generators, trimmed.
     pub id: String,
-    /// PG: the real power output (MW), part of the operating point.
+    /// PG: the real power output (MW), part of the starting point (formulation D.4).
     pub pg_mw: f64,
-    /// QG: the reactive power output (MVAr), part of the operating point.
+    /// QG: the reactive power output (MVAr), part of the starting point (formulation D.4).
     pub qg_mvar: f64,
     /// QT: the maximum reactive power output (MVAr).
     pub qt_mvar: f64,
@@ -231,11 +234,36 @@ pub struct RawSwitchedShunt {
     pub bus_label: usize,
     /// STAT: whether it's in service.
     pub status: bool,
-    /// BINIT: the initial susceptance (MVAr at 1.0 p.u. voltage), part of the operating point.
+    /// BINIT: the initial susceptance (MVAr at 1.0 p.u. voltage), part of the starting point
+    /// (formulation D.4).
     pub binit_mvar: f64,
     /// N1, B1 to N8, B8: each block's number of steps, and each step's susceptance (MVAr at
     /// 1.0 p.u. voltage).
     pub blocks: [(u32, f64); 8],
+}
+
+impl RawSwitchedShunt {
+    /// The range of susceptance the shunt can be set to (MVAr at 1.0 p.u. voltage), as
+    /// `(minimum, maximum)`, by the formulation's C.9: the sums of the negative and of the
+    /// positive block totals N·B, over the leading blocks up to the first whose total is 0.
+    /// A shunt with no blocks has the range `(0.0, 0.0)`.
+    ///
+    /// The range is taken as Challenge 1 defines it, so it can be continuous where PSS/E's
+    /// steps aren't. [`binit_mvar`](RawSwitchedShunt::binit_mvar) can lie outside it, and
+    /// [`RawCase::to_case`] keeps BINIT as given.
+    pub fn susceptance_range_mvar(&self) -> (f64, f64) {
+        self.blocks
+            .iter()
+            .map(|&(steps, step_mvar)| f64::from(steps) * step_mvar)
+            .take_while(|&total| total != 0.0)
+            .fold((0.0, 0.0), |(low, high), total| {
+                if total < 0.0 {
+                    (low + total, high)
+                } else {
+                    (low, high + total)
+                }
+            })
+    }
 }
 
 /// The sections of a revision 33 `case.raw` after the case identification, in order, with the

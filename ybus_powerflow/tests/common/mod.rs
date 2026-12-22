@@ -41,6 +41,11 @@
 //! same rules: `GO_C1_DIR` if set, which must hold GO scenarios, and otherwise
 //! `testdata/go-c1/` once every bundle the script pins has its `.ybus-verified` marker. It skips
 //! or fails as above. [`go_c1_scenarios`] lists the scenario folders below it.
+//!
+//! [`go_c1_reference_dir`] finds MATPOWER's `psse2mpc` conversions of that data, written by
+//! `scripts/generate-go-reference.sh` into `testdata/go-c1-reference/`. As with the normalized
+//! cases, they only count once complete (`.ybus-go-reference`) and made from the MATPOWER
+//! installation and the GO data currently in use (their `SOURCE` file).
 
 // Each integration test file compiles this module separately and uses only part of it
 #![allow(dead_code)]
@@ -67,6 +72,9 @@ pub const VERIFIED_MARKER: &str = ".ybus-verified";
 
 /// Written by `scripts/normalize-cases.sh` once its output is complete.
 pub const NORMALIZED_MARKER: &str = ".ybus-normalized";
+
+/// Written by `scripts/generate-go-reference.sh` once its output is complete.
+pub const GO_REFERENCE_MARKER: &str = ".ybus-go-reference";
 
 /// The outcome of looking for a case file.
 #[derive(Debug, PartialEq)]
@@ -453,4 +461,64 @@ pub fn go_c1_scenarios(dir: &Path) -> Vec<PathBuf> {
     }
     found.sort();
     found
+}
+
+/// Looks for `scripts/generate-go-reference.sh`'s output in `reference`, which must be complete
+/// and made from the MATPOWER installation at `matpower_source` and the GO data at `go_dir`.
+/// Reads no environment variables.
+pub fn locate_go_reference(reference: &Path, go_dir: &Path, matpower_source: &Path) -> Located {
+    if !reference.join(GO_REFERENCE_MARKER).is_file() {
+        return Located::Missing(format!(
+            "the GO data isn't converted with psse2mpc (no complete output at {}); run \
+             scripts/generate-go-reference.sh, which needs Octave",
+            reference.display()
+        ));
+    }
+
+    // The script records the physical paths of the directories it read
+    let physical = |dir: &Path| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let expected = [
+        format!("source {}", physical(matpower_source).display()),
+        format!("go {}", physical(go_dir).display()),
+    ];
+    let recorded = fs::read_to_string(reference.join("SOURCE")).unwrap_or_default();
+    if !recorded
+        .lines()
+        .take(2)
+        .eq(expected.iter().map(String::as_str))
+    {
+        return Located::Missing(format!(
+            "the psse2mpc conversions at {} weren't made from {} and {}; rerun \
+             scripts/generate-go-reference.sh",
+            reference.display(),
+            physical(matpower_source).display(),
+            physical(go_dir).display()
+        ));
+    }
+    Located::Found {
+        path: reference.to_path_buf(),
+        warning: None,
+    }
+}
+
+/// The directory of MATPOWER's `psse2mpc` conversions of the GO data, or `None` (after
+/// reporting why on stderr) when the data or its conversions are missing and cases aren't
+/// required. Panics if they're required but missing. The conversions must come from the GO data
+/// [`go_c1_dir`] finds and the MATPOWER installation [`normalized_case`] would use.
+pub fn go_c1_reference_dir() -> Option<PathBuf> {
+    let go_dir = go_c1_dir()?;
+    let env_dir = env::var_os(MATPOWER_DIR_VAR)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    let require = parse_require(env::var(REQUIRE_VAR).ok().as_deref());
+    let root = workspace_root();
+    let source = env_dir.unwrap_or_else(|| fetched_dir(&root, &pinned_matpower_version(&root)));
+    resolve(
+        locate_go_reference(
+            &root.join("testdata").join("go-c1-reference"),
+            &go_dir,
+            &source,
+        ),
+        require,
+    )
 }
