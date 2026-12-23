@@ -1227,16 +1227,181 @@ generator order or onto `OpfOutage`. Errors name the file and the line, as
       script), with the same costs and factors as reading the files `inputfiles.ini` names
       one at a time, 88,160 generators, 245,702 contingencies each with its outage, and each
       `contingency_case` valid.
-- [ ] **The cross-check against GO's `data.py`,** recorded here (a docs-only commit):
-      - **What's compared:** in every scenario, each generator's cost points, its
-        participation factor, and the contingency list in order (labels and events), between
-        `data.py`'s reading and `GoInstance`'s. An ignored test writes ours out.
-      - **How:** GOCompetition/Evaluation cloned at a pinned commit into a directory of its
-        own outside the repository, and a throwaway script run with `python3 -I`, the data and
-        the clone passed as arguments. The script and the commit go in a `<details>` block, as
-        G2's commands do. None of GO's code is committed.
-      - **The bar:** every compared value agrees exactly, as both read the same decimal text.
-        A difference is investigated and recorded, and one that's ours is fixed first.
+- [x] **The cross-check against GO's `data.py`,** recorded here (2026-12-22). The plan had it
+      a docs-only commit; it also adds the ignored test that writes our side out.
+      - **What's compared:** in every scenario, each generator's cost points and
+        participation factor, by its (bus, ID), and the contingency list in order, labels and
+        events, between `data.py`'s reading and `GoInstance`'s. The ignored test
+        `write_every_scenario_for_the_data_py_cross_check` (`tests/go_files_data_test.rs`)
+        writes ours, with floats in Rust's shortest round-trip form, so Python reads back the
+        same `f64`. `data.py` doesn't resolve costs itself, so the script follows each
+        generator's chain as C.10 does: dispatch unit, DSPTBL to TBL, CTBL to LTBL. Its files
+        are found through `inputfiles.ini` by Python's `configparser`, apart from our reading.
+      - **How:** GOCompetition/Evaluation cloned at commit
+        `6449d3c58616a49be1787726b308ef00f42e7b10` (2020-03-09, `master`'s last) into a
+        directory of its own outside the repository, and the script below run with
+        `python3 -I` (Python 3.10.7), the clone, the data and our dump passed as arguments.
+        None of GO's code is committed.
+      - **Result: everything agrees exactly.** All 240 scenarios: 88,160 generators, in the
+        same order, each with its cost points and participation factor equal as `f64`s, and
+        245,702 contingencies, labels and events, in the same order, 12 with no event.
+        `data.py` keeps each kind of record in a dict, so a repeated key would hide one, but
+        its counts match: 88,160 dispatch units and 88,160 `case.inl` records over the
+        scenarios. Its `Data.read` doesn't rescale the factors: `normalize_participation_factors`
+        runs only in `scrub`, its data-preparation step.
+      - **The script finds differences:** run on a copy of our dump with three planted, a
+        factor off by 1e-12, a cost point's Y off by about 1e-9 and a contingency dropped,
+        it reports all three scenarios.
+      - **What `data.py` printed:** 70 alerts while reading `case.raw`, one in each scenario of
+        five Real-Time networks (bundle 1's 03, 07 and 10, bundle 2's 03 and 07), all "extra
+        field" on line 1. Its end-of-line comment, such as `AUG 24 2018  11:29` after a comma,
+        is split as a field by its CSV reading; it removes the comment and reads on, as our
+        reader does by A.1.2's comment rule. Nothing to change.
+
+<details>
+<summary>The cross-check's commands and script (throwaway, read-only)</summary>
+
+```sh
+mkdir -p go-eval/script && cd go-eval
+git clone https://github.com/GOCompetition/Evaluation.git clone
+git -C clone checkout 6449d3c58616a49be1787726b308ef00f42e7b10
+# Our side, from the repository
+YBUS_GO_DUMP=$PWD/ybus-dump.tsv cargo test -p ybus_powerflow --test go_files_data_test \
+    write_every -- --ignored
+# The script below, saved as script/crosscheck.py, run from its own folder
+cd script && python3 -I crosscheck.py ../clone <repository>/testdata/go-c1 ../ybus-dump.tsv
+```
+
+```python
+"""Compares GoInstance's reading of every GO Challenge 1 scenario, as the ignored test
+write_every_scenario_for_the_data_py_cross_check dumps it, with GO's own reader, data.py.
+
+Usage: python3 -I crosscheck.py <clone of GOCompetition/Evaluation> <GO data folder> <dump>
+"""
+import configparser
+import contextlib
+import io
+import os
+import sys
+from multiprocessing import Pool
+
+clone, data_dir, dump = sys.argv[1:4]
+sys.path.insert(0, clone)
+import data  # GO's data.py
+
+
+def read_dump(path):
+    scenarios, current = {}, None
+    with open(path) as f:
+        for line in f:
+            fields = line.rstrip('\n').split('\t')
+            if fields[0] == 'S':
+                current = {'generators': [], 'contingencies': []}
+                scenarios[fields[1]] = current
+            elif fields[0] == 'G':
+                bus, gid, factor = int(fields[1]), fields[2], float(fields[3])
+                points = [tuple(float(v) for v in p.split(',')) for p in fields[4:]]
+                current['generators'].append(((bus, gid), factor, points))
+            elif fields[0] == 'C':
+                label, kind = fields[1], fields[2]
+                if kind == 'B':
+                    event = ('B', int(fields[3]), int(fields[4]), fields[5])
+                elif kind == 'G':
+                    event = ('G', int(fields[3]), fields[4])
+                else:
+                    event = None
+                current['contingencies'].append((label, event))
+    return scenarios
+
+
+def paths(scenario):
+    """The four files, found through inputfiles.ini by configparser"""
+    network = os.path.dirname(scenario)
+    ini = configparser.ConfigParser()
+    ini.read(os.path.join(network, 'inputfiles.ini'))
+    out = []
+    for key in ('raw', 'rop', 'inl', 'con'):
+        folder = {'x': scenario, '.': network}[ini['INPUTS'][key]]
+        out.append(os.path.join(folder, 'case.' + key))
+    return out
+
+
+def compare(item):
+    name, ours = item
+    problems = []
+    d = data.Data()
+    noise = io.StringIO()
+    with contextlib.redirect_stdout(noise):
+        d.read(*paths(os.path.join(data_dir, name)))
+    rop, inl = d.rop, d.inl
+    # The generators, in file order, then each one's cost chain and participation factor
+    keys = list(d.raw.generators.keys())
+    our_keys = [key for key, _, _ in ours['generators']]
+    if keys != our_keys:
+        problems.append('generator keys differ')
+    counts = (len(rop.generator_dispatch_records), len(inl.generator_inl_records))
+    for key, factor, points in ours['generators']:
+        try:
+            unit = rop.generator_dispatch_records[key]
+            table = rop.active_power_dispatch_records[unit.dsptbl]
+            curve = rop.piecewise_linear_cost_functions[table.ctbl]
+            theirs = [(p.x, p.y) for p in curve.points]
+        except KeyError as err:
+            problems.append('%s: no cost chain (%s)' % (key, err))
+            continue
+        if theirs != points:
+            problems.append('%s: points %s, ours %s' % (key, theirs, points))
+        record = inl.generator_inl_records.get(key)
+        r = record.r if record is not None else 0.0
+        if r != factor:
+            problems.append('%s: factor %r, ours %r' % (key, r, factor))
+    # The contingencies, in file order (dicts keep insertion order)
+    theirs = []
+    for c in d.con.contingencies.values():
+        events = [('B', e.i, e.j, e.ckt) for e in c.branch_out_events]
+        events += [('G', e.i, e.id) for e in c.generator_out_events]
+        if len(events) > 1:
+            problems.append('%s: %d events' % (c.label, len(events)))
+        theirs.append((c.label, events[0] if events else None))
+    if theirs != ours['contingencies']:
+        diffs = [(a, b) for a, b in zip(theirs, ours['contingencies']) if a != b]
+        problems.append('contingencies differ: %d vs %d, first differences %s'
+                        % (len(theirs), len(ours['contingencies']), diffs[:3]))
+    return (name, problems, len(keys), counts, len(theirs),
+            sum(e is None for _, e in theirs), len(noise.getvalue().splitlines()))
+
+
+if __name__ == '__main__':
+    ours = read_dump(dump)
+    with Pool() as pool:
+        results = pool.map(compare, sorted(ours.items()), chunksize=1)
+    bad = [(name, p) for name, p, *_ in results if p]
+    print('scenarios compared: %d' % len(results))
+    print('generators: %d, of which with cost records %d and inl records %d'
+          % (sum(r[2] for r in results), sum(r[3][0] for r in results),
+             sum(r[3][1] for r in results)))
+    print('contingencies: %d, of which with no event %d'
+          % (sum(r[4] for r in results), sum(r[5] for r in results)))
+    print('lines data.py printed while reading: %d' % sum(r[6] for r in results))
+    print('scenarios with differences: %d' % len(bad))
+    for name, problems in bad[:5]:
+        print(name)
+        for p in problems[:5]:
+            print('   ', p)
+```
+
+Its output:
+
+```text
+scenarios compared: 240
+generators: 88160, of which with cost records 88160 and inl records 88160
+contingencies: 245702, of which with no event 12
+lines data.py printed while reading: 70
+scenarios with differences: 0
+```
+
+</details>
+
 - [ ] **Write the survey's bar** here, in its own commit, before the survey runs:
       - **Reading:** every scenario of both bundles reads through `from_scenario_dir`. The
         reading times are recorded, with no limit.
