@@ -9,11 +9,15 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::go_c1_scenarios;
-use ybus_powerflow::case::go::{Contingencies, GoInstance, RawCase, RawCosts, RawParticipation};
+use ybus_powerflow::case::go::{
+    Contingencies, ContingencyEvent, GoInstance, RawCase, RawCosts, RawParticipation,
+};
+use ybus_powerflow::case::GenCost;
 
 /// The `case.<kind>` file `scenario` uses, for `kind` `rop` or `inl`: its own where its network
 /// folder's `inputfiles.ini` says `ROP=x` or `INL=x` (Network 10's), and the network folder's
@@ -230,4 +234,58 @@ fn every_scenario_reads_whole_through_its_inputfiles_ini() {
     assert_eq!(own, 20);
     assert_eq!((costs.len(), factors.len()), (36, 36));
     assert_eq!((generators, contingencies), (88_160, 245_702));
+}
+
+/// Writes `GoInstance`'s reading of every scenario to the file `YBUS_GO_DUMP` names, for the
+/// cross-check against GO's own reader, `data.py` (`docs/GoParserChecklist.md`, G5). Ignored:
+/// the comparison runs outside the repository, by the script the checklist records.
+///
+/// The file is tab-separated text, with numbers in Rust's shortest round-trip form:
+/// - `S <scenario>`: a scenario, by its path below the data folder; the lines after it are its
+/// - `G <bus> <id> <factor> <x>,<y> ...`: a generator, in case order, with its participation
+///   factor and its cost points
+/// - `C <label> B <from> <to> <circuit>`, `C <label> G <bus> <id>` or `C <label> N`: a
+///   contingency, in file order, opening a branch, removing a generator, or with no event
+#[test]
+#[ignore = "writes the data.py cross-check's input; set YBUS_GO_DUMP to the output file"]
+fn write_every_scenario_for_the_data_py_cross_check() {
+    let out = std::env::var_os("YBUS_GO_DUMP").expect("YBUS_GO_DUMP names the output file");
+    let Some(dir) = common::go_c1_dir() else {
+        panic!("the GO data isn't fetched; see scripts/fetch-go-c1.sh");
+    };
+    let mut text = String::new();
+    for scenario in go_c1_scenarios(&dir) {
+        let instance = GoInstance::from_scenario_dir(&scenario)
+            .unwrap_or_else(|err| panic!("{}: {err}", scenario.display()));
+        let name = scenario.strip_prefix(&dir).unwrap();
+        writeln!(text, "S\t{}", name.display()).unwrap();
+        let gencost = instance.case.gencost.as_ref().unwrap();
+        for (k, generator) in instance.raw.generators.iter().enumerate() {
+            let GenCost::PiecewiseLinear { points, .. } = &gencost[k] else {
+                panic!("GO costs are piecewise linear");
+            };
+            let points: Vec<String> = points.iter().map(|(x, y)| format!("{x:?},{y:?}")).collect();
+            writeln!(
+                text,
+                "G\t{}\t{}\t{:?}\t{}",
+                generator.bus_label,
+                generator.id,
+                instance.participation_factors[k],
+                points.join("\t")
+            )
+            .unwrap();
+        }
+        for contingency in &instance.contingencies.contingencies {
+            let event = match &contingency.event {
+                Some(ContingencyEvent::Branch { from, to, circuit }) => {
+                    format!("B\t{from}\t{to}\t{circuit}")
+                }
+                Some(ContingencyEvent::Generator { bus, id }) => format!("G\t{bus}\t{id}"),
+                None => "N".to_string(),
+                Some(other) => panic!("an event Challenge 1 doesn't have: {other:?}"),
+            };
+            writeln!(text, "C\t{}\t{event}", contingency.label).unwrap();
+        }
+    }
+    fs::write(&out, text).unwrap();
 }
