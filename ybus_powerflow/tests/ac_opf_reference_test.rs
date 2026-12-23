@@ -6,9 +6,13 @@ mod common;
 
 use std::path::Path;
 
-use common::reference::{acopf_deviation, committed_dir, read_acopf, relative_difference};
+use common::reference::{
+    acopf_deviation, committed_dir, read_acopf, relative_difference, AcOpfReference,
+};
 use ybus_powerflow::case::Case;
-use ybus_powerflow::opf::ac::ac_opf;
+use ybus_powerflow::opf::ac::{ac_opf, ac_opf_with_options, AcOpfOptions};
+use ybus_powerflow::opf::ties::identical_generators;
+use ybus_powerflow::opf::IdenticalGenerators;
 
 /// How far each quantity may be from MATPOWER's (p.u., degrees, MW, MVAr and the prices' units)
 /// on the committed cases. The largest difference measured is 5.4e-9, in case30's voltage-limit
@@ -66,11 +70,64 @@ const LOCAL_LAM_Q: f64 = 2e-4;
 /// The objective's bar where MATPOWER's run took Octave's least-squares fallback
 const FALLBACK_OBJECTIVE: f64 = 1e-6;
 
-/// Compares one local case, returning what differs.
+/// The bars of the default solve, with identical generators tied, on a case that has them: a
+/// different problem from MATPOWER's, so a different path, which must converge wherever
+/// MATPOWER's does. Measured on the 19 local cases with groups of up to 10k buses
+/// (`docs/OptimizationChecklist.md`, "Identical generators"), on the 10 MATPOWER converges on:
+/// objectives within 2.8e-12, `LAM_P` within 5.0e-7 and `LAM_Q` within 2.0e-4, the last two on
+/// case3012wp, whose `LAM_Q` is ill-determined (above).
+const TIED_OBJECTIVE: f64 = 1e-10;
+const TIED_LAM_P: f64 = 1e-6;
+const TIED_LAM_Q: f64 = 4e-4;
+
+/// Compares one local case, returning what differs: MATPOWER's formulation
+/// (`IdenticalGenerators::Independent`) step for step, then, if the case has identical
+/// generators, the default solve, which ties them, by its outcome, objective and prices.
 fn check_local(name: &str, case_path: &Path, reference_dir: &Path) -> Vec<String> {
     let case = Case::from_path(case_path).unwrap();
     let reference = read_acopf(reference_dir, name, "opf").unwrap();
-    let solution = match ac_opf(&case) {
+    let mut problems = check_matpower_path(name, &case, &reference);
+    if identical_generators(&case).is_empty() {
+        return problems;
+    }
+    let tied = match ac_opf(&case) {
+        Ok(solution) => solution,
+        Err(err) => {
+            problems.push(format!("{name} (tied): {err}"));
+            return problems;
+        }
+    };
+    if reference.success && !tied.converged() {
+        problems.push(format!(
+            "{name} (tied): {:?} after {} iterations, MATPOWER converged",
+            tied.status, tied.iterations
+        ));
+    } else if reference.success && !reference.singular {
+        let objective =
+            (tied.objective - reference.objective).abs() / reference.objective.abs().max(1.0);
+        let lam_p = relative_difference(&tied.lam_p, &reference.lam_p);
+        let lam_q = relative_difference(&tied.lam_q, &reference.lam_q);
+        eprintln!("{name} (tied): objective {objective:e}, lam_p {lam_p:e}, lam_q {lam_q:e}");
+        for (quantity, difference, bar) in [
+            ("objective", objective, TIED_OBJECTIVE),
+            ("lam_p", lam_p, TIED_LAM_P),
+            ("lam_q", lam_q, TIED_LAM_Q),
+        ] {
+            if difference.is_nan() || difference > bar {
+                problems.push(format!(
+                    "{name} (tied): {quantity} differs by {difference:e} (relative)"
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// Compares MATPOWER's formulation of one local case with MATPOWER's results, step for step
+fn check_matpower_path(name: &str, case: &Case, reference: &AcOpfReference) -> Vec<String> {
+    let mut options = AcOpfOptions::default();
+    options.identical_generators = IdenticalGenerators::Independent;
+    let solution = match ac_opf_with_options(case, &options) {
         Ok(solution) => solution,
         Err(err) => return vec![format!("{name}: {err}")],
     };

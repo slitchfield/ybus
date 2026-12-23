@@ -4,7 +4,8 @@
 //! and record peak memory.
 //!
 //! Usage: `opf_survey --model dc|ac [--solver mips|mehrotra] [--kkt lu|ldlt|ldlt-uncorrected]
-//! [--kkt-ordering amd|matched] [--line-search off|monotone|adaptive] <case.m> [<reference-dir>]`,
+//! [--kkt-ordering amd|matched] [--line-search off|monotone|adaptive]
+//! [--identical-generators tied|independent] <case.m> [<reference-dir>]`,
 //! or `opf_survey --header`. The solver is MIPS by default, as in
 //! MATPOWER, or the predictor-corrector method, each at MATPOWER's OPF settings
 //! (`DcOpfOptions::mehrotra`, `AcOpfOptions::mehrotra`). The KKT matrix is factored by LU by default, or by the pivoted
@@ -13,7 +14,8 @@
 //! AC OPF's predictor-corrector settings factor by LDLᵀ), so `lu` is LU for every solver.
 //! `--line-search` sets the predictor-corrector method's `LineSearch` (`Off` by default; MIPS
 //! ignores it): `monotone` or `adaptive`, each of which needs LDLᵀ and turns the inertia
-//! correction on.
+//! correction on. `--identical-generators` sets the options' `IdenticalGenerators`: `tied`, the
+//! library's default, or `independent`, MATPOWER's own formulation, for its exact path.
 //!
 //! Prints one CSV line, with the columns in `HEADER`. Parsing and the OPF (model and solve
 //! together, as MATPOWER's elapsed time covers its setup and solve) are each timed by their median
@@ -34,8 +36,11 @@ use reference::{AcOpfReference, DcOpfReference};
 use ybus_powerflow::case::Case;
 use ybus_powerflow::opf::ac::{ac_opf_with_options, AcOpfOptions, AcOpfSolution};
 use ybus_powerflow::opf::dc::{dc_opf_with_options, DcOpfOptions, DcOpfSolution};
+use ybus_powerflow::opf::ties::{identical_generators, marginal_ties, OpfModel};
 use ybus_powerflow::opf::{History, IterationMode, KktResiduals, LineSearch, Status};
-use ybus_powerflow::opf::{KktFactorization, KktOrdering, KktStatistics, OpfSolver};
+use ybus_powerflow::opf::{
+    IdenticalGenerators, KktFactorization, KktOrdering, KktStatistics, OpfSolver,
+};
 
 /// The columns.
 ///
@@ -64,6 +69,10 @@ use ybus_powerflow::opf::{KktFactorization, KktOrdering, KktStatistics, OpfSolve
 ///   halvings over the solve (`backtracks`), the steps taken with a second-order correction,
 ///   the restoration phases and their iterations, and the adaptive barrier's switches to fixed
 ///   mode, its returns to free mode, and its fixed-mode iterations.
+/// - **Identical generators** (last): `tied` or `independent` (`--identical-generators`), the
+///   case's groups of identical generators and the units in them (`opf::ties::
+///   identical_generators`), and, for a solve that didn't converge, the tie analysis of its
+///   point: the units in its marginal ties (`opf::ties::marginal_ties`), empty otherwise.
 const HEADER: &str = "case,buses,branches,generators,model,parse_ms,opf_ms,opf_runs,outcome,\
                       iterations,matpower_success,matpower_iterations,singular,matpower_ms,\
                       objective_rel,lam_p_rel,lam_q_rel,primal_abs,multiplier_abs,\
@@ -75,7 +84,8 @@ const HEADER: &str = "case,buses,branches,generators,model,parse_ms,opf_ms,opf_r
                       analyses,kkt_factorization,refinement_steps,inertia_corrections,\
                       kkt_factorizations,kkt_delays,kkt_two_by_two,kkt_factor_entries,kkt_ordering,\
                       line_search,backtracks,second_order,restorations,restoration_iterations,\
-                      switches,returns,fixed_iterations";
+                      switches,returns,fixed_iterations,identical_generators,tie_groups,\
+                      tie_units,marginal_tie_units";
 
 /// What the predictor-corrector method's line search did over a solve, from its record
 #[derive(Clone, Copy, Default)]
@@ -246,20 +256,28 @@ fn main() -> ExitCode {
         },
         rest => (LineSearch::Off, rest),
     };
+    let (identical, rest) = match rest {
+        [flag, mode, rest @ ..] if flag == "--identical-generators" => match mode.as_str() {
+            "tied" => (IdenticalGenerators::Tied, rest),
+            "independent" => (IdenticalGenerators::Independent, rest),
+            _ => return usage(),
+        },
+        rest => (IdenticalGenerators::Tied, rest),
+    };
     let (case, references) = match rest {
         [case] => (case, None),
         [case, references] => (case, Some(Path::new(references))),
         _ => return usage(),
     };
-    match survey(
-        Path::new(case),
-        references,
+    let settings = Settings {
         model,
         solver,
         kkt,
         ordering,
         line_search,
-    ) {
+        identical,
+    };
+    match survey(Path::new(case), references, settings) {
         Ok(line) => {
             println!("{line}");
             ExitCode::SUCCESS
@@ -271,11 +289,21 @@ fn main() -> ExitCode {
     }
 }
 
+/// How a case is solved, from the arguments
+struct Settings {
+    model: Model,
+    solver: Solver,
+    kkt: Kkt,
+    ordering: KktOrdering,
+    line_search: LineSearch,
+    identical: IdenticalGenerators,
+}
+
 fn usage() -> ExitCode {
     eprintln!(
         "usage: opf_survey --model dc|ac [--solver mips|mehrotra] [--kkt lu|ldlt|ldlt-uncorrected] \
-         [--kkt-ordering amd|matched] [--line-search off|monotone|adaptive] <case.m> \
-         [<reference-dir>] | --header"
+         [--kkt-ordering amd|matched] [--line-search off|monotone|adaptive] \
+         [--identical-generators tied|independent] <case.m> [<reference-dir>] | --header"
     );
     ExitCode::from(2)
 }
@@ -475,15 +503,15 @@ fn differences(a: &Fields, b: &Fields) -> String {
 
 /// The CSV line for the case at `path`. Errors only if the case can't be read; an OPF that fails
 /// is reported in the line.
-fn survey(
-    path: &Path,
-    references: Option<&Path>,
-    model: Model,
-    solver: Solver,
-    factorization: Kkt,
-    ordering: KktOrdering,
-    line_search: LineSearch,
-) -> Result<String, String> {
+fn survey(path: &Path, references: Option<&Path>, settings: Settings) -> Result<String, String> {
+    let Settings {
+        model,
+        solver,
+        kkt: factorization,
+        ordering,
+        line_search,
+        identical,
+    } = settings;
     let name = path
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -502,6 +530,7 @@ fn survey(
                     .with_kkt_ordering(ordering),
                 line_search,
             );
+            options.identical_generators = identical;
             let (t, n, s) = time(|| dc_opf_with_options(&case, &options));
             (t, n, s.map(|s| Fields::dc(&s)))
         }
@@ -516,6 +545,7 @@ fn survey(
                     .with_kkt_ordering(ordering),
                 line_search,
             );
+            options.identical_generators = identical;
             let (t, n, s) = time(|| ac_opf_with_options(&case, &options));
             (t, n, s.map(|s| Fields::ac(&s)))
         }
@@ -641,10 +671,35 @@ fn survey(
         ),
         None => ",,,".to_string(),
     };
+    // The identical generators, and a failed solve's marginal ties at its point
+    let groups = identical_generators(&case);
+    let marginal = match ours.as_ref() {
+        Ok(fields) if !fields.success => {
+            let pg_mw = &fields.primal[if model == Model::Dc { 1 } else { 2 }];
+            let kind = match model {
+                Model::Dc => OpfModel::Dc,
+                Model::Ac => OpfModel::Ac,
+            };
+            marginal_ties(&case, pg_mw, kind, identical)
+                .map_err(|err| err.to_string())?
+                .units
+                .to_string()
+        }
+        _ => String::new(),
+    };
+    let identical_name = match identical {
+        IdenticalGenerators::Independent => "independent",
+        _ => "tied",
+    };
+    let ties = format!(
+        "{identical_name},{},{},{marginal}",
+        groups.len(),
+        groups.iter().map(Vec::len).sum::<usize>()
+    );
     Ok(format!(
         "{name},{},{},{},{model_name},{:.3},{:.3},{runs},{outcome},{iterations},{core},{legacy},\
          {solver_name},{kkt},{analyses},{kkt_name},{refinement_steps},{inertia_corrections},\
-         {statistics},{ordering_name},{},{}",
+         {statistics},{ordering_name},{},{},{ties}",
         case.bus.len(),
         case.branch.len(),
         case.generator.len(),

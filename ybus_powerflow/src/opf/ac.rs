@@ -20,6 +20,9 @@
 //!   each dispatchable load (a generator with `Pmin < 0 = Pmax` and a nonzero reactive limit),
 //!   `ang`, `makeAang`'s angle difference limits, and `ycon`, `makeAy`'s segment constraints.
 //!   (`opf_setup`'s first linear constraints, for PQ capability curves, are refused instead.)
+//!   Then, not MATPOWER's: the ties of identical generators' outputs, `Pg_i − Pg_lead = 0` and
+//!   `Qg_i − Qg_lead = 0`, unless the options' `identical_generators` is
+//!   [`IdenticalGenerators::Independent`] (see [`crate::opf::ties`]).
 //! - **Objective:** the polynomial costs of `Pg` and `Qg` from [`OpfCosts`], constant terms
 //!   included as `opt_model`'s `nlp_costfcn` includes them, plus `Σ y`.
 //!
@@ -50,9 +53,10 @@ use crate::opf::derivatives::{
     squared_magnitude_hessian, weighted_hessian, Flows, FlowsPlan, SquaredMagnitudeHessianPlan,
     SquaredMagnitudesPlan, WeightedHessianPlan,
 };
+use crate::opf::ties::ties;
 use crate::opf::{
-    helper_start, per_degree, reference_buses, starting_point, Key, Layout, LinearRows, OpfSolver,
-    OpfStart, WarmStart,
+    helper_start, per_degree, reference_buses, starting_point, tie_rows, IdenticalGenerators, Key,
+    Layout, LinearRows, OpfSolver, OpfStart, TieRow, WarmStart,
 };
 use crate::powerflow_error::PowerflowError;
 use crate::topology::{Network, Signature};
@@ -66,6 +70,9 @@ pub struct AcOpfOptions {
     /// The solver and its options. The default is MATPOWER's for the AC OPF: MIPS, with its
     /// defaults but `feastol` set to `opf.violation`, 5e-6, and `cost_mult` 1e-4.
     pub solver: OpfSolver,
+    /// Whether identical generators' outputs are tied equal ([`IdenticalGenerators::Tied`],
+    /// the default) or left as MATPOWER leaves them (see [`crate::opf::ties`])
+    pub identical_generators: IdenticalGenerators,
 }
 
 impl Default for AcOpfOptions {
@@ -75,6 +82,7 @@ impl Default for AcOpfOptions {
         mips.cost_mult = 1e-4;
         AcOpfOptions {
             solver: OpfSolver::Mips(mips),
+            identical_generators: IdenticalGenerators::Tied,
         }
     }
 }
@@ -94,6 +102,7 @@ impl AcOpfOptions {
         mehrotra.kkt_factorization = KktFactorization::Ldlt;
         AcOpfOptions {
             solver: OpfSolver::Mehrotra(mehrotra),
+            identical_generators: IdenticalGenerators::Tied,
         }
     }
 }
@@ -694,6 +703,10 @@ struct Inputs {
     power_factor: Vec<usize>,
     first_angle_row: usize,
     angle_limited: Vec<usize>,
+    /// The rows of `A` before the ties, and the ties' rows: in `A` when tied, and in the layout
+    ///   always, as `map_start` maps onto it
+    untied: usize,
+    ties: Vec<TieRow>,
     /// The branches (internal) with a flow limit
     limited: Vec<usize>,
     flow_max: Vec<f64>,
@@ -701,7 +714,12 @@ struct Inputs {
 }
 
 impl Inputs {
-    fn new(case: &Case, network: &Network, refs: &[usize]) -> Result<Inputs, PowerflowError> {
+    fn new(
+        case: &Case,
+        network: &Network,
+        refs: &[usize],
+        mode: IdenticalGenerators,
+    ) -> Result<Inputs, PowerflowError> {
         let nb = network.bus_rows.len();
         let ng = network.gen_rows.len();
         let base = case.base_mva;
@@ -742,6 +760,13 @@ impl Inputs {
         let first_angle_row = rows.len();
         let angle_limited = rows.angle_limits(case, network, va);
         rows.piecewise(&costs, pg, Some(qg), y);
+        let untied = rows.len();
+        let free_q = |k: usize| power_factor_rows.binary_search(&k).is_err();
+        let tied = ties(case, network, IdenticalGenerators::Tied);
+        let ties = tie_rows(case, network, &tied, pg, Some((qg, &free_q)));
+        if mode == IdenticalGenerators::Tied {
+            rows.ties(&ties);
+        }
         let (a, l, u) = rows.finish(nx);
 
         let limited: Vec<usize> = (0..network.branch_rows.len())
@@ -769,6 +794,8 @@ impl Inputs {
             power_factor: power_factor_rows,
             first_angle_row,
             angle_limited,
+            untied,
+            ties,
             limited,
             flow_max,
             load,
@@ -787,7 +814,8 @@ impl Inputs {
 /// - **Read from the case:** the loads (`pd_mw`, `qd_mvar`); the generators' limits and data
 ///   (`pmin_mw`, `pmax_mw`, `qmin_mvar`, `qmax_mvar`, `pg_mw`, `qg_mvar`, `vg_pu`); the costs'
 ///   coefficients and breakpoints; the buses' voltage limits (`vmin_pu`, `vmax_pu`) and the
-///   reference angles; and the branches' flow limits (`rate_a_mva`) and angle limits.
+///   reference angles; and the branches' flow limits (`rate_a_mva`) and angle limits. Which
+///   generators are identical ([`crate::opf::ties`]) follows from those values on each solve.
 /// - **Kept from the model:** the topology and the branches' electrical data (`r`, `x`, `b`,
 ///   taps and shifts), which make the admittances.
 /// - **Refused** with [`PowerflowError::TopologyMismatch`]: a changed topology (as
@@ -843,7 +871,7 @@ impl AcOpfModel {
     fn layout(&self, case: &Case) -> Result<(Layout, Inputs), PowerflowError> {
         Network::new(case, check_impedance)?;
         self.signature.check(case)?;
-        let inputs = Inputs::new(case, &self.network, &self.refs)?;
+        let inputs = Inputs::new(case, &self.network, &self.refs, IdenticalGenerators::Tied)?;
         let network = &self.network;
         let buses = &network.bus_rows;
         let gens = &network.gen_rows;
@@ -871,6 +899,7 @@ impl AcOpfModel {
             .rows
             .extend(inputs.angle_limited.iter().map(|k| Key::Angle(branch(k))));
         layout.piecewise(&inputs.costs, gens);
+        layout.rows.extend(inputs.ties.iter().map(|row| row.key));
         Ok((layout, inputs))
     }
 
@@ -917,7 +946,7 @@ impl AcOpfModel {
         let nb = network.bus_rows.len();
         let ng = network.gen_rows.len();
         let refs = reference_buses(case, &network)?;
-        let inputs = Inputs::new(case, &network, &refs)?;
+        let inputs = Inputs::new(case, &network, &refs, IdenticalGenerators::Tied)?;
         let admittances =
             Admittances::new(case, &network.bus_rows, &network.branch_rows, &network.ends);
 
@@ -1030,7 +1059,7 @@ impl AcOpfModel {
         let nb = network.bus_rows.len();
         let ng = network.gen_rows.len();
         let base = case.base_mva;
-        let inputs = Inputs::new(case, network, refs)?;
+        let inputs = Inputs::new(case, network, refs, options.identical_generators)?;
         self.check_patterns(case, &inputs)?;
         let Inputs {
             costs,
@@ -1041,6 +1070,8 @@ impl AcOpfModel {
             u,
             first_angle_row,
             angle_limited,
+            untied,
+            ties,
             limited,
             flow_max,
             load,
@@ -1066,6 +1097,13 @@ impl AcOpfModel {
             xmax: Some(xmax),
         };
         let refused = |error| PowerflowError::Solver { error };
+        // A mapped start carries the ties' multipliers, which a solve without them drops
+        let dropped = match options.identical_generators {
+            IdenticalGenerators::Tied => 0,
+            IdenticalGenerators::Independent => ties.len(),
+        };
+        let trimmed = start.without_ties(untied, dropped);
+        let start = trimmed.as_ref().map_or(start, OpfStart::Mapped);
         let warm = start.warm_start();
         let start = start.solver_start(&x0, &warm);
         let solution = match &options.solver {

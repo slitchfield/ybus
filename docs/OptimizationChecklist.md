@@ -1365,6 +1365,85 @@ Each solve now starts cold, rebuilding its problem and starting from the same po
 - **The warm-start section is complete.** Left for later is a shift relative to the problem
   (PR C), which both surveys' tools can measure.
 
+## Identical generators
+
+Found 2026-12-23 by the GO survey (goal 4, phase G5,
+[`GoParserChecklist.md`](GoParserChecklist.md)). That survey's hard bar requires every base
+case's DC OPF to converge, and 13 of the 240 didn't, all from bundle 1's Network 10.
+
+- **The cause: ties.**
+  - **The data:** Network 10 has 92 groups of identical in-service generators at the same bus,
+    334 units, with the same limits and piecewise costs.
+  - **Why it fails:** where the price falls inside a segment they share, any split of their
+    output costs the same. The optimum isn't unique, and the KKT matrix is singular near it.
+  - **Where MIPS stops:** on scenario 1 it reaches complementarity 1.13e-6 against a 1e-6
+    tolerance, every other condition met. Its step length then falls to 5.8e-6, and the next
+    Newton step is too large. The predictor-corrector method fails at the same point.
+- **MATPOWER 8.1 fails too.** On scenarios 1 and 3, `rundcopf` with MIPS warned "matrix
+  singular to machine precision" (rcond ≈ 1e-17) and failed. Scenario 3 converges for
+  `ybus_powerflow`, so which scenarios fail comes down to rounding.
+- **What was tried,** each on the 20 Network 10 scenarios:
+  - Perturbing the duplicates' costs by 1e-6: all converge.
+  - Merging each group into one unit: all converge, and the AC OPF of scenarios 1 and 5 does
+    too.
+  - The predictor-corrector method's inertia correction: no help, since the matrix is nearly
+    singular, not wrongly signed, and the correction never fires.
+- **Decided with the maintainer (2026-12-23):** fix it in the library, with equality rows that
+  tie each group's outputs, on by default, with an opt-out for MATPOWER's own formulation. Add a
+  quick tie analysis for failed solves, recorded by the surveys.
+- [x] **Tie identical generators** (`opf::ties`):
+  - **`identical_generators(case)`:** the groups, by bus and every OPF input: the P and Q
+    limits, the capability curve's fields, and the cost rows, startup and shutdown aside.
+  - **The rows:** `Pg_i − Pg_lead = 0` per member after the first, and `Qg_i − Qg_lead = 0` in
+    the AC OPF. They go after MATPOWER's rows, so with ties off the problem is exactly
+    MATPOWER's.
+    - **No tie where it would repeat an equality:** an output fixed by equal limits, which MIPS
+      already makes an equality, and a dispatchable load's Q, which its power factor fixes.
+  - **`IdenticalGenerators`,** a field of `DcOpfOptions` and `AcOpfOptions`: `Tied`, the
+    default, or `Independent`, MATPOWER's formulation step for step.
+  - **Warm starts:** `map_start` maps onto the layout with the ties. A solve without them drops
+    their multipliers, and a previous solve without them maps as if they were new rows. No
+    signature changes.
+  - **Kept models:** the groups are read on every solve, like the other values, so a case
+    whose groups changed isn't refused. The AC model keeps nothing that depends on A's pattern.
+    This departs from the plan, which had them refused like a pattern change: the plan's rule
+    would have refused sweeps that change one unit's cost.
+- [x] **The tie analysis,** `marginal_ties(case, pg_mw, model, mode)`: the units strictly
+  inside a linear piece of their cost and off their limits, grouped by equal marginal cost.
+  - **Grouped across the network in the DC OPF,** which is lossless, and by bus in the AC OPF,
+    whose losses price a transfer between buses. The first version grouped AC units across
+    the network too, and reported hundreds of tied units on failures that weren't ties.
+  - **It's a screen, not a proof:** a failed solve's point may be far from the optimum.
+  - **`opf_survey`** gained `--identical-generators tied|independent` and the columns
+    `identical_generators`, `tie_groups`, `tie_units` and `marginal_tie_units` (failed solves
+    only). `scripts/benchmark-opf.sh` passes `YBUS_BENCH_IDENTICAL` through.
+- **The results:**
+  - **Network 10, bundle 1:**
+    - **DC:** all 20 converge tied. `Independent` reproduces the survey's 13 failures exactly.
+    - **AC:** scenarios 1 and 5 converge tied. Scenarios 2 and 3 still fail, as MATPOWER fails
+      them, with or without ties and from a power-flow start. That's a separate cause, left
+      to the G5 survey.
+  - **The 19 MATPOWER cases with groups, up to 10k buses,** against MATPOWER's results,
+    generated locally:
+    - **The MATPOWER path:** `Independent` meets the existing local bars on all 19. case2736sp
+      is still the known exception, DC at 44 iterations to MATPOWER's 45 (above).
+    - **DC, tied:** converges on all 17 that MATPOWER converges on. Objectives are within
+      3.7e-10 (case3120sp) and prices within 1.1e-12.
+    - **AC, tied:** converges on all 10 that MATPOWER converges on. Objectives are within
+      2.8e-12, `LAM_P` within 5.0e-7 and `LAM_Q` within 2.0e-4, the last two on case3012wp,
+      whose `LAM_Q` is ill-determined (phase O1).
+    - **The bars,** in `local_cases_match_rundcopf` and `local_cases_match_runopf`, are set
+      from these measurements.
+  - **Cases still failing,** where MATPOWER fails too: the AC OPF of the eight RTE cases and
+    case_ACTIVSg10k, tied or not.
+    - **case_ACTIVSg10k:** no marginal ties.
+    - **The RTE cases:** 2 to 117 units, tied, share a price at one bus. These are units with
+      the same linear cost but different limits, a real tie that equality rows can't remove,
+      since an equal split isn't optimal for them. Whether that's why they fail isn't known:
+      they fail early, at iterations 9 to 36.
+- **Left for later:** ties between units at one bus with the same linear cost but different
+  limits (the RTE cases above), if a survey shows them causing failures.
+
 ## References
 
 Each was checked online (Crossref) on 2026-11-03, and the last on 2026-11-17.

@@ -45,6 +45,34 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   - **`GoInstance::contingency_case`** gives the case with the contingency limits, the
     emergency ratings (RATEC) and voltage limits (EVHI and EVLO), for `ac_opf_outages` and
     `dc_opf_outages`.
+- **`opf::ties`, identical generators:** in-service units at the same bus with the same limits
+  and costs.
+  - **`identical_generators`** finds their groups.
+  - **`IdenticalGenerators`,** a new field of `DcOpfOptions` and `AcOpfOptions`, chooses whether
+    the OPF ties their outputs (`Tied`, the default; see Changed) or not (`Independent`).
+  - **`marginal_ties`** is the tie analysis of a solve's point: the units inside a linear
+    piece of their cost and off their limits, grouped by equal marginal cost, across the
+    network for the DC OPF and by bus for the AC OPF (`OpfModel`). For a failed solve, it says
+    whether a tie may be the cause.
+  - The `opf_survey` example and `scripts/benchmark-opf.sh` take the option
+    (`--identical-generators`, `YBUS_BENCH_IDENTICAL`) and record the groups and a failed
+    solve's marginal ties.
+
+### Changed
+
+#### `ybus_powerflow`
+
+- **The OPF ties identical generators' outputs by default.** Units at one bus with the same
+  limits and costs are interchangeable: where their marginal cost is the price, any split of
+  their output costs the same. The optimum isn't unique, the KKT matrix becomes singular near
+  it, and MIPS can fail, as MATPOWER's does. It failed 13 of the 20 DC OPFs of bundle 1's
+  Network 10 in the GO Challenge 1 data.
+  - **The fix:** linear rows `Pg_i = Pg_lead` (and `Qg_i = Qg_lead` in the AC OPF) take the tie
+    away. All 20 now converge.
+  - **What's unchanged:** outputs, prices and objective agree with MATPOWER's within MIPS's
+    tolerance. On a case with groups, the solver's path and iteration count differ.
+  - **The opt-out:** `IdenticalGenerators::Independent` keeps MATPOWER's formulation, step for
+    step. A case without identical generators solves exactly as before.
 
 ## [0.4.2](https://github.com/slitchfield/ybus/compare/v0.4.1...v0.4.2) - 2026-12-22
 
