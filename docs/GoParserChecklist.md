@@ -1402,22 +1402,68 @@ scenarios with differences: 0
 
 </details>
 
-- [ ] **Write the survey's bar** here, in its own commit, before the survey runs:
-      - **Reading:** every scenario of both bundles reads through `from_scenario_dir`. The
-        reading times are recorded, with no limit.
-      - **The counts:** G2's counts are reproduced, and G4's revised base case bar is rerun and
-        its results recorded.
-      - **The DC OPF** of every base case converges. A miss stops the survey and is reported.
-      - **The AC OPF** of every base case: its outcome, objective and iterations are recorded.
-        Each failure is diagnosed before the survey closes. It's rerun with each of MATPOWER's
-        model differences relaxed in turn: the reactive limits widened, the ratings removed,
-        and the voltage limits widened. The relaxation that lets it solve names the binding
-        difference. A case that still fails with all three relaxed is a solver failure, to be
-        investigated.
-      - **Contingencies:** every contingency of every scenario maps to an `OpfOutage`. One per
-        scenario, the first with an event, runs on `contingency_case()` through
-        `ac_opf_outages`, warm from the base. Its outcome is recorded, and a failure is
-        diagnosed as the AC base's are.
+- [x] **Write the survey's bar** here, in its own commit, before the survey runs. Written
+      2026-12-22, from the plan's outline and the decisions above. Before writing it, one data
+      fact was counted, since it decides whether the DC OPF can run at all: no in-service line
+      or transformer in any scenario has a reactance of 0, which `dc_opf` refuses
+      (`ZeroReactance`). No OPF had been run on the data.
+
+      **The bar.** Every item runs on all 240 scenarios of both bundles, Offline and
+      Real-Time, in a release build, one solve at a time. Items 1 to 4 are hard: a miss is
+      reported to the maintainer before anything else is done, and the bar changes only with
+      them. Items 5 and 6 are recorded, and each failure in them is diagnosed before the survey
+      closes.
+      1. **Reading:** every scenario reads through `GoInstance::from_scenario_dir`. Each
+         scenario's reading time is recorded, with no limit.
+      2. **G2's counts:** each network's number of scenarios, and its sizes as the minimum and
+         maximum over them of buses, loads, fixed shunts, generators, lines, transformers,
+         switched shunts and contingencies, equal the table under "What the data holds"
+         exactly.
+      3. **G4's revised base case bar** still holds: `scripts/benchmark-go.sh` first runs
+         `tests/go_base_case_test.rs` and `tests/go_files_data_test.rs` with
+         `YBUS_REQUIRE_CASES=1`, and records that they pass.
+      4. **The DC OPF** of every base case, `dc_opf` on `GoInstance::case` with
+         `DcOpfOptions::default()` (MIPS, as MATPOWER runs it), returns `Ok` with
+         `Status::Converged`. Its objective, iterations and time are recorded.
+      5. **The AC OPF** of every base case, `ac_opf` on `GoInstance::case` with
+         `AcOpfOptions::default()` (MIPS), from MATPOWER's starting point. Recorded: its
+         outcome (converged, `MaxIterations` at MIPS's 150, `NumericalFailure`, or an error),
+         objective, iterations and time, and its objective over the DC OPF's. **A failure is
+         diagnosed** by solving again with each of these relaxations alone, then with all four:
+         - **Reactive limits:** each generator's removed, `qmin_mvar` −∞ and `qmax_mvar` +∞.
+           MIPS drops a bound at 1e10 or beyond, as MATPOWER's does, so the constraint leaves
+           the problem; nine of MATPOWER's own cases, such as `case8387pegase`, write `Inf`
+           there. This frees reactive power only at generator buses, so it shows whether
+           their reactive capability binds, not which model difference does.
+         - **Switched shunts continuous:** each in-service switched shunt becomes a generator
+           at its bus with zero cost, PG fixed at 0 and QG within its C.9 range
+           (`RawSwitchedShunt::susceptance_range_mvar`, MVAr at 1 p.u.), and its BINIT is taken
+           out of the bus's BS. This tests C.9's continuous shunts, which `Case` fixes at
+           BINIT, directly, and it's approximate: a shunt's reactive power is B·V², a
+           generator's doesn't depend on V, and the two agree at 1 p.u.
+         - **Ratings:** every `rate_a_mva` 0, which MATPOWER reads as none. Challenge 1
+           penalizes an overload, and limits a line's current rather than its MVA.
+         - **Voltage limits:** every bus's to [0.5, 1.5] p.u. Challenge 1's are hard too, so
+           this one tests the data, not a model difference.
+
+         Each relaxation that lets it converge is recorded as binding. A case that still fails
+         with all four is a solver failure: it's investigated, starting with the
+         predictor-corrector options (`AcOpfOptions::mehrotra`) on the same case, and the
+         finding is recorded. (Revised 2026-12-22, before the survey, with the maintainer: the
+         reactive limits were first widened to ±9,999 MVAr, called MATPOWER's convention for
+         none, which it isn't, and the switched shunt relaxation was added.)
+      6. **One contingency per scenario,** the first in `case.con` with an event:
+         `ac_opf_outages` on `GoInstance::contingency_case()` with that one outage,
+         `AcOpfOptions::default()` and `BatchStart::Warm`. The batch solves its own base, the
+         contingency case without the outage, cold, and starts the outage from it, or cold if
+         that base doesn't converge. Recorded: the label and element, both solves' outcomes,
+         objectives, iterations and times, and whether the outage started warm. A failure of
+         either is diagnosed as in 5, the relaxations applied to the contingency case.
+
+      **What the survey writes:** `docs/benchmarks/go-c1-reader-<date>.md` and `.csv`, one CSV
+      row per scenario with the values above, and in the Markdown the machine, the commit, the
+      bar's results item by item, each network's medians, and the diagnosis of every failure.
+      The total time and each network's are recorded, with no limit.
 - [ ] **The survey,** `ybus_powerflow/examples/go_survey.rs` run by
       `scripts/benchmark-go.sh`, as `opf_survey.rs` is by `benchmark-opf.sh`. It writes
       `docs/benchmarks/go-c1-reader-<date>.md` and `.csv`, judged by the bar above.
