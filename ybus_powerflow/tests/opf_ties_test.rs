@@ -181,9 +181,9 @@ fn tied_ac_units_split_both_outputs_equally() {
 fn fixed_outputs_and_power_factors_get_no_tie() {
     // Equal limits already fix an output, which a tie would repeat
     let mut case = ties_case();
-    for row in 0..3 {
-        case.generator[row].qmin_mvar = 10.0;
-        case.generator[row].qmax_mvar = 10.0;
+    for generator in case.generator.iter_mut().take(3) {
+        generator.qmin_mvar = 10.0;
+        generator.qmax_mvar = 10.0;
     }
     let tied = AcOpfModel::new(&case)
         .unwrap()
