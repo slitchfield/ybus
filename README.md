@@ -31,12 +31,13 @@ completed one that followed it: optimal power flow, interior-point solvers and a
 - **`./check.sh`:** runs everything the Check CI job runs, over the whole workspace: fmt,
   clippy with `-D warnings`, and the tests with no features, all features and each optional
   feature alone, plus doc tests (including the `ybus_sparse` README's example).
-  The benchmarks run once, as tests, in the first of those passes only.
+  The benchmarks run once, as tests, in the first of those passes only. It ends with the
+  Package job's dry run, below, on the working tree with its uncommitted changes.
 - **Packages:** `scripts/check-package.sh` dry-runs the publish of the four published crates,
   building each from its package as crates.io would, and fails on any warning but the accepted
   ones for the tests, examples and benches left out
   ([`docs/PublishingChecklist.md`](docs/PublishingChecklist.md), P3 and P4). The Package CI job
-  runs it.
+  runs it on what's committed, and `./check.sh` with `--allow-dirty`, on the working tree.
 - **Docs as docs.rs builds them:** `scripts/check-docsrs.sh` documents the four crates on
   nightly, with every feature and the feature labels, and fails on any warning. It needs
   `rustup toolchain install nightly`. The Docs CI job runs it, advisory, so a nightly change
