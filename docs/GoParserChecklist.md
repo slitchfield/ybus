@@ -250,6 +250,10 @@ departure is in bold.
   - **References:** every event refers to an existing element in the file's own bus order. No
     label repeats within a file. Labels are free-form tokens of letters, digits and punctuation,
     in patterns such as `LINE-n-n-n`, `L_n~n` and `GEN-n-n`, where n stands for a number.
+  - **Line shapes (counted 2026-12-22):** every line is one of `CONTINGENCY <label>`, `END`
+    and the two events, with tokens separated by runs of spaces (no tabs, no blank lines).
+    Every CKT is digits, and every unit ID one or two digits. Labels use upper case letters,
+    digits, `-`, `.`, `_` and `~`, and a few lower case `a` and `y`.
   - **12 records have no event,** all in Network 10's scenario 1 (6 per part).
   - **2 outages name a transformer that's already out of service:** the transformer from bus
     259 to bus 6855, circuit 1, in one Network 10 scenario per part.
@@ -1150,23 +1154,44 @@ generator order or onto `OpfOutage`. Errors name the file and the line, as
       every generator listed once, and 72 factors of 0, all on in-service generators, both
       per scenario and in the 36 distinct files' 17,224 records. `tests/go_fuzz_test.rs`
       fuzzes `case.inl` too.
-- [ ] **`.con`** (`case/go/con.rs`): `Contingency { label, event, line }`, where `event` is an
+- [x] **`.con`** (`case/go/contingency.rs`, since `con.rs` is a name Windows reserves, which
+      `cargo package` warns of): `Contingencies::parse` (and `from_bytes`, `from_path`)
+      reads the file into `Contingency { source_line, label, event }`, where `event` is an
       `Option<ContingencyEvent>`: `Branch { from, to, circuit }` or `Generator { bus, id }`.
-      `Contingency::to_outage(&GoKeys)` gives the matching `OpfOutage`. From G2's findings:
+      `Contingency::to_outage(&GoKeys)` gives the matching `OpfOutage` by C.12, and
+      `Contingencies::to_outages` gives them all, in file order. From G2's findings:
       - **A record can have no event** (12 in the data). `to_outage` of one gives
         `OpfOutage::default()`, an outage of nothing: the base case.
       - **An outage can name an element already out of service** (2 in the data). It's kept as
         written, and maps to the element's row like any other: `OpfOutage` already says "a row
         already out of service stays out".
-      - **A label** is any token without spaces. A repeated label in one file is an error.
-      - **Errors naming the line:** a record with two events, an unknown event line, a missing
-        `END`, and from `to_outage`, an element the keys don't have. A branch is looked up in
-        the direction written, as `GoKeys::branch_row` is.
+      - **A label** is any token without blanks. A repeated label in one file is an error.
 
-      Tests: a fixture with both events, an empty record and an outage of an element already
-      out, and each error (`tests/go_con_test.rs`). Over the data: 245,702 contingencies, of
-      which 184,506 are line outages, 23,396 transformer outages and 37,788 generator outages,
-      12 have no event and 2 name a branch already out, and every one maps to an `OpfOutage`.
+      And as read, by A.5:
+      - **Tokens are separated by blanks,** runs of them in the data, with no quotes. The
+        comma files' field rules read the bus numbers, CKT and ID, through a `Record` built
+        from the tokens. Keywords are upper case, and the event lines must be exactly
+        `OPEN BRANCH FROM BUS <I> TO BUS <J> CIRCUIT <CKT>` or `REMOVE UNIT <ID> FROM BUS <I>`.
+      - **The file ends with a final `END`** after the last record's. Lines after it are
+        ignored, as after `case.raw`'s and `case.inl`'s ends.
+      - **Errors naming the line:** a blank line, a start line other than
+        `CONTINGENCY <label>`, a repeated label, another kind of event (A.5 lists 59 keywords
+        and Challenge 1 uses 10), a second event, a bad bus number, CKT or ID, and a file that
+        ends before its final `END`. From `to_outage`, an element the keys don't have, at the
+        event's line. A branch is looked up in the direction written, as `GoKeys::branch_row`
+        is, and since 0.4.2 `to_case` refuses a branch repeated in the other direction, so no
+        other branch can answer to the reverse.
+
+      Tests: the fixture (`tests/data/go/small/case.con`) has both events, a transformer, runs
+      of blanks, a contingency with no event and an outage of a line already out; it reads
+      contingency by contingency and maps onto outages worked out by hand. CRLF, a missing
+      final newline and lines after the end read the same, and an empty file, 3 truncations and
+      15 edits are each refused at their line (`tests/go_con_test.rs`). Over the data
+      (`tests/go_files_data_test.rs`): 245,702 contingencies, of which 184,506 are line
+      outages, 23,396 transformer outages and 37,788 generator outages, 12 have no event and 2
+      name a transformer already out (no generator outage names one already out), and every
+      one maps to an `OpfOutage` of one element or none. `tests/go_fuzz_test.rs` fuzzes
+      `case.con` too.
 - [ ] **`GoInstance`** (`case/go/instance.rs`): the `RawCase`, the `Case` with `gencost` from
       `.rop`, the `GoKeys`, the participation factors and the contingencies.
       - **`from_paths(raw, rop, inl, con)`** reads the four files.

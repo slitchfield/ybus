@@ -1,7 +1,7 @@
 //! The GO Challenge 1 readers of an instance's other files on the fetched data
-//! (`scripts/fetch-go-c1.sh`), `case.rop` and `case.inl`: every scenario's costs and
-//! participation factors resolve against its `case.raw`, and the counts match what was counted
-//! with throwaway scripts (`docs/GoParserChecklist.md`, "What the data holds"), so each checks
+//! (`scripts/fetch-go-c1.sh`), `case.rop`, `case.inl` and `case.con`: every scenario's costs,
+//! participation factors and contingencies resolve against its `case.raw`, and the counts match
+//! what was counted with throwaway scripts (`docs/GoParserChecklist.md`, "What the data holds"), so each checks
 //! the other. It skips when the data isn't fetched, unless `YBUS_REQUIRE_CASES=1`, as in CI.
 
 mod common;
@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::go_c1_scenarios;
-use ybus_powerflow::case::go::{RawCase, RawCosts, RawParticipation};
+use ybus_powerflow::case::go::{Contingencies, RawCase, RawCosts, RawParticipation};
 
 /// The `case.<kind>` file `scenario` uses, for `kind` `rop` or `inl`: its own where its network
 /// folder's `inputfiles.ini` says `ROP=x` or `INL=x` (Network 10's), and the network folder's
@@ -135,4 +135,50 @@ fn every_scenario_s_participation_factors_resolve_and_match_the_counts() {
         records.iter().filter(|record| record.factor == 0.0).count(),
         72
     );
+}
+
+#[test]
+fn every_scenario_s_contingencies_map_onto_outages_and_match_the_counts() {
+    let Some(dir) = common::go_c1_dir() else {
+        return; // not fetched; the skip was reported on stderr
+    };
+    let scenarios = go_c1_scenarios(&dir);
+    assert_eq!(scenarios.len(), 240);
+
+    // Contingencies, then outages of lines, transformers and generators, contingencies with no
+    //   event, and outages of branches and of generators already out of service
+    let mut counts = [0usize; 7];
+    for scenario in &scenarios {
+        let raw = RawCase::from_path(scenario.join("case.raw")).unwrap();
+        let (case, keys) = raw.to_case().unwrap();
+        // Every scenario has its own case.con (CON=x)
+        let path = scenario.join("case.con");
+        let contingencies = Contingencies::from_path(&path)
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        let outages = contingencies
+            .to_outages(&keys)
+            .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        counts[0] += outages.len();
+        for outage in &outages {
+            match (outage.branches.as_slice(), outage.generators.as_slice()) {
+                (&[row], &[]) => {
+                    counts[if row < raw.lines.len() { 1 } else { 2 }] += 1;
+                    counts[5] += !case.branch[row].status as usize;
+                }
+                (&[], &[row]) => {
+                    counts[3] += 1;
+                    counts[6] += !case.generator[row].status as usize;
+                }
+                (&[], &[]) => counts[4] += 1,
+                other => panic!(
+                    "{}: an outage of more than one element: {other:?}",
+                    path.display()
+                ),
+            }
+        }
+    }
+    // As G2 counted: 245,702 contingencies, of 184,506 lines, 23,396 transformers and 37,788
+    //   generators; 12 with no event, all in Network 10's scenario 1; and 2 outages of a
+    //   transformer already out of service
+    assert_eq!(counts, [245_702, 184_506, 23_396, 37_788, 12, 2, 0]);
 }

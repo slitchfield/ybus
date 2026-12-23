@@ -12,15 +12,19 @@
 //! identifiers. [`RawCosts`] reads `case.rop`, and [`RawCosts::to_gencost`] resolves it through
 //! the keys into each generator's cost. [`RawParticipation`] reads `case.inl`, and
 //! [`RawParticipation::to_factors`] resolves it into each generator's participation factor.
+//! [`Contingencies`] reads `case.con`, and [`Contingency::to_outage`] maps each contingency onto
+//! the [`OpfOutage`](crate::opf::batch::OpfOutage) of its element's case row.
 
 use std::fmt;
 
+mod contingency;
 mod convert;
 mod inl;
 mod raw;
 mod rop;
 mod text;
 
+pub use contingency::{Contingencies, Contingency, ContingencyEvent};
 pub use convert::GoKeys;
 pub use inl::{RawParticipation, RawParticipationFactor};
 pub use raw::{
