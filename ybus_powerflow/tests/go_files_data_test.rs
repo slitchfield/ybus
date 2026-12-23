@@ -1,8 +1,10 @@
 //! The GO Challenge 1 readers of an instance's other files on the fetched data
 //! (`scripts/fetch-go-c1.sh`), `case.rop`, `case.inl` and `case.con`: every scenario's costs,
 //! participation factors and contingencies resolve against its `case.raw`, and the counts match
-//! what was counted with throwaway scripts (`docs/GoParserChecklist.md`, "What the data holds"), so each checks
-//! the other. It skips when the data isn't fetched, unless `YBUS_REQUIRE_CASES=1`, as in CI.
+//! what was counted with throwaway scripts (`docs/GoParserChecklist.md`, "What the data
+//! holds"), so each checks the other. Then `GoInstance::from_scenario_dir` reads every scenario
+//! whole, finding its files as `inputfiles.ini` says. It skips when the data isn't fetched,
+//! unless `YBUS_REQUIRE_CASES=1`, as in CI.
 
 mod common;
 
@@ -11,11 +13,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::go_c1_scenarios;
-use ybus_powerflow::case::go::{Contingencies, RawCase, RawCosts, RawParticipation};
+use ybus_powerflow::case::go::{Contingencies, GoInstance, RawCase, RawCosts, RawParticipation};
 
 /// The `case.<kind>` file `scenario` uses, for `kind` `rop` or `inl`: its own where its network
 /// folder's `inputfiles.ini` says `ROP=x` or `INL=x` (Network 10's), and the network folder's
-/// otherwise. `GoInstance` will follow `inputfiles.ini` itself.
+/// otherwise. It's simpler than `GoInstance::from_scenario_dir`'s reading of `inputfiles.ini`,
+/// which the last test checks against it.
 fn file_path(scenario: &Path, kind: &str) -> PathBuf {
     let network = scenario
         .parent()
@@ -181,4 +184,50 @@ fn every_scenario_s_contingencies_map_onto_outages_and_match_the_counts() {
     //   generators; 12 with no event, all in Network 10's scenario 1; and 2 outages of a
     //   transformer already out of service
     assert_eq!(counts, [245_702, 184_506, 23_396, 37_788, 12, 2, 0]);
+}
+
+#[test]
+fn every_scenario_reads_whole_through_its_inputfiles_ini() {
+    let Some(dir) = common::go_c1_dir() else {
+        return; // not fetched; the skip was reported on stderr
+    };
+    let scenarios = go_c1_scenarios(&dir);
+    assert_eq!(scenarios.len(), 240);
+
+    // Each distinct case.rop and case.inl, read once, by the path file_path picks
+    let mut costs: BTreeMap<PathBuf, RawCosts> = BTreeMap::new();
+    let mut factors: BTreeMap<PathBuf, RawParticipation> = BTreeMap::new();
+    let (mut own, mut generators, mut contingencies) = (0, 0, 0);
+    for scenario in &scenarios {
+        let instance = GoInstance::from_scenario_dir(scenario)
+            .unwrap_or_else(|err| panic!("{}: {err}", scenario.display()));
+        let rop = file_path(scenario, "rop");
+        let inl = file_path(scenario, "inl");
+        own += rop.starts_with(scenario) as usize;
+        assert_eq!(inl.starts_with(scenario), rop.starts_with(scenario));
+        let gencost = costs
+            .entry(rop.clone())
+            .or_insert_with(|| RawCosts::from_path(&rop).unwrap())
+            .to_gencost(&instance.keys)
+            .unwrap();
+        assert_eq!(instance.case.gencost.as_ref(), Some(&gencost));
+        let expected = factors
+            .entry(inl.clone())
+            .or_insert_with(|| RawParticipation::from_path(&inl).unwrap())
+            .to_factors(&instance.keys)
+            .unwrap();
+        assert_eq!(instance.participation_factors, expected);
+        assert_eq!(
+            instance.outages.len(),
+            instance.contingencies.contingencies.len()
+        );
+        instance.contingency_case().validate().unwrap();
+        generators += instance.case.generator.len();
+        contingencies += instance.outages.len();
+    }
+    // Network 10's 20 scenarios have their own case.rop and case.inl, and the other 220 share
+    //   their network's, as counted with a throwaway script; then the totals of the tests above
+    assert_eq!(own, 20);
+    assert_eq!((costs.len(), factors.len()), (36, 36));
+    assert_eq!((generators, contingencies), (88_160, 245_702));
 }
