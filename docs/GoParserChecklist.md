@@ -1429,11 +1429,15 @@ scenarios with differences: 0
          `AcOpfOptions::default()` (MIPS), from MATPOWER's starting point. Recorded: its
          outcome (converged, `MaxIterations` at MIPS's 150, `NumericalFailure`, or an error),
          objective, iterations and time, and its objective over the DC OPF's. **A failure is
-         diagnosed** by solving again with each of these relaxations alone, then with all four:
-         - **Reactive limits:** each generator's removed, `qmin_mvar` −∞ and `qmax_mvar` +∞.
-           MIPS drops a bound at 1e10 or beyond, as MATPOWER's does, so the constraint leaves
-           the problem; nine of MATPOWER's own cases, such as `case8387pegase`, write `Inf`
-           there. This frees reactive power only at generator buses, so it shows whether
+         diagnosed** by solving again with each of these relaxations alone, then with all
+         four, and with the predictor-corrector options (`AcOpfOptions::mehrotra`) on the
+         unrelaxed case:
+         - **Reactive limits:** each generator's widened to ±9,999 MVAr. Not removed: reactive
+           power costs nothing, so where a bus has two or more generators, unbounded limits
+           leave the split of its reactive power between them undetermined and the KKT system
+           singular. A finite bound keeps a barrier term on each generator's QG, which fixes
+           the split, and ±9,999 MVAr (about ±100 p.u.) leaves every generator far more than it
+           could use. This frees reactive power only at generator buses, so it shows whether
            their reactive capability binds, not which model difference does.
          - **Switched shunts continuous:** each in-service switched shunt becomes a generator
            at its bus with zero cost, PG fixed at 0 and QG within its C.9 range
@@ -1446,19 +1450,33 @@ scenarios with differences: 0
          - **Voltage limits:** every bus's to [0.5, 1.5] p.u. Challenge 1's are hard too, so
            this one tests the data, not a model difference.
 
-         Each relaxation that lets it converge is recorded as binding. A case that still fails
-         with all four is a solver failure: it's investigated, starting with the
-         predictor-corrector options (`AcOpfOptions::mehrotra`) on the same case, and the
-         finding is recorded. (Revised 2026-12-22, before the survey, with the maintainer: the
-         reactive limits were first widened to ±9,999 MVAr, called MATPOWER's convention for
-         none, which it isn't, and the switched shunt relaxation was added.)
+         Each relaxation that lets it converge alone is recorded as binding, and the all-four
+         run and the predictor-corrector's are recorded with them. The relaxations interact,
+         so all four together can fail where one alone converges, and that's recorded, not
+         counted against it. A case is a solver failure only if no run converges, neither a
+         relaxation alone, nor all four, nor the predictor-corrector: it's investigated, and
+         the finding recorded.
+
+         (Revised 2026-12-22, before the survey, with the maintainer, twice. First: the
+         reactive limits were widened to ±9,999 MVAr, called MATPOWER's convention for none,
+         which it isn't; they became −∞ and +∞, and the switched shunt relaxation was added.
+         Then, from testing the survey's code on six scenarios of bundle 1 with the diagnosis
+         forced on: on Network 03's contingency case, which converges unrelaxed, infinite
+         reactive limits failed numerically where ±9,999 MVAr converged, so the limits went
+         back to ±9,999 MVAr with the reason above; and on Network 05's Real-Time scenario 1,
+         three relaxations converged alone where all four failed, so a solver failure became
+         one where no run converges, and the predictor-corrector runs on every failure, not
+         only after all four fail.)
       6. **One contingency per scenario,** the first in `case.con` with an event:
          `ac_opf_outages` on `GoInstance::contingency_case()` with that one outage,
          `AcOpfOptions::default()` and `BatchStart::Warm`. The batch solves its own base, the
          contingency case without the outage, cold, and starts the outage from it, or cold if
          that base doesn't converge. Recorded: the label and element, both solves' outcomes,
          objectives, iterations and times, and whether the outage started warm. A failure of
-         either is diagnosed as in 5, the relaxations applied to the contingency case.
+         either is diagnosed as in 5, the relaxations applied to the contingency case. The
+         survey takes the batch's steps one at a time, through `AcOpfModel`, so that each solve
+         is timed on its own; on eight outages of Network 01 that gave bit-for-bit the
+         solutions `ac_opf_outages` gives.
 
       **What the survey writes:** `docs/benchmarks/go-c1-reader-<date>.md` and `.csv`, one CSV
       row per scenario with the values above, and in the Markdown the machine, the commit, the
