@@ -1192,24 +1192,41 @@ generator order or onto `OpfOutage`. Errors name the file and the line, as
       name a transformer already out (no generator outage names one already out), and every
       one maps to an `OpfOutage` of one element or none. `tests/go_fuzz_test.rs` fuzzes
       `case.con` too.
-- [ ] **`GoInstance`** (`case/go/instance.rs`): the `RawCase`, the `Case` with `gencost` from
-      `.rop`, the `GoKeys`, the participation factors and the contingencies.
-      - **`from_paths(raw, rop, inl, con)`** reads the four files.
+- [x] **`GoInstance`** (`case/go/instance.rs`): the `RawCase`, the `Case` with `gencost` from
+      `.rop`, the `GoKeys`, the participation factors, the contingencies and each one's
+      `OpfOutage`, all lined up by case row or file order.
+      - **`from_paths(raw, rop, inl, con)`** reads the four files through their readers, and
+        checks that they fit: costs, factors and contingencies resolve through the keys, and
+        the case with its costs validates. A file it can't read is
+        `PowerflowError::NoCaseFile`, and the rest are the readers' own errors.
       - **`from_scenario_dir`** finds them through the network folder's `inputfiles.ini`,
         whose `[INPUTS]` section maps `RAW`, `ROP`, `INL` and `CON` to `.` (the network
         folder) or `x` (the scenario folder); Network 10 has `ROP=x` and `INL=x`. Files it
-        doesn't name, such as the stray `case.raw3`, are ignored. A missing or unreadable file
-        is `PowerflowError::NoCaseFile`. A problem in `inputfiles.ini` (a missing key, or a
-        value other than `.` or `x`) is a `GoParse` naming a new `GoFile::InputFiles`, which
-        `GoFile`'s `#[non_exhaustive]` allows without a breaking release.
+        doesn't name, such as the stray `case.raw3`, are ignored. A missing `inputfiles.ini`
+        or file is `NoCaseFile`. The file is read much as Python's `configparser` reads it by
+        default: keys in any case, blanks around keys and values, blank lines, `#` and `;`
+        comments, other sections and other keys are all allowed, and `=` is the only
+        separator. A problem in it is a `GoParse` naming the new `GoFile::InputFiles`, which
+        `GoFile`'s `#[non_exhaustive]` allows without a breaking release: a line before the
+        first section or without `=`, a second `[INPUTS]`, a repeated key, a value other than
+        `.` or `x`, and a missing key or section.
       - **`contingency_case()`:** the `Case` with each branch's `rate_a` set to its `rate_c`
         (RATC), and each bus's voltage limits set to EVHI and EVLO, for outages through
         `ac_opf_outages` and `dc_opf_outages`. Ratings stay in MVA: the factor v in a line's
         current rating is for goal 3 (see "Ratings" under "The format").
 
-      Tests: fixture folders for both layouts and for each `inputfiles.ini` error, and
-      `contingency_case`'s limits (`tests/go_instance_test.rs`). Over the data:
-      `from_scenario_dir` reads every scenario of both bundles.
+      Tests (`tests/go_instance_test.rs`, 8): `from_paths` gives what the four readers give
+      one at a time, names a file it can't read, and refuses contingencies that don't fit the
+      network; `contingency_case` sets the fixture's RATC and EV limits and changes nothing
+      else. The network folders are built from the fixtures under cargo's temporary folder,
+      not committed: both layouts, with a decoy in each folder that shouldn't be read and a
+      stray `case.raw3`; an `inputfiles.ini` with CRLF, comments and the other leniencies;
+      and each error, at its line. Over the data (`tests/go_files_data_test.rs`):
+      `from_scenario_dir` reads all 240 scenarios of both bundles, 20 with their own
+      `case.rop` and `case.inl` and 220 with their network's (counted with a throwaway
+      script), with the same costs and factors as reading the files `inputfiles.ini` names
+      one at a time, 88,160 generators, 245,702 contingencies each with its outage, and each
+      `contingency_case` valid.
 - [ ] **The cross-check against GO's `data.py`,** recorded here (a docs-only commit):
       - **What's compared:** in every scenario, each generator's cost points, its
         participation factor, and the contingency list in order (labels and events), between

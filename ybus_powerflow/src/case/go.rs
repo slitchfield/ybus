@@ -14,12 +14,16 @@
 //! [`RawParticipation::to_factors`] resolves it into each generator's participation factor.
 //! [`Contingencies`] reads `case.con`, and [`Contingency::to_outage`] maps each contingency onto
 //! the [`OpfOutage`](crate::opf::batch::OpfOutage) of its element's case row.
+//!
+//! [`GoInstance`] reads the four together and checks that they fit, from their paths or from a
+//! scenario folder of the GO datasets, through its network folder's `inputfiles.ini`.
 
 use std::fmt;
 
 mod contingency;
 mod convert;
 mod inl;
+mod instance;
 mod raw;
 mod rop;
 mod text;
@@ -27,13 +31,15 @@ mod text;
 pub use contingency::{Contingencies, Contingency, ContingencyEvent};
 pub use convert::GoKeys;
 pub use inl::{RawParticipation, RawParticipationFactor};
+pub use instance::GoInstance;
 pub use raw::{
     RawBus, RawCase, RawFixedShunt, RawGenerator, RawLine, RawLoad, RawSwitchedShunt,
     RawTransformer,
 };
 pub use rop::{RawCostTable, RawCosts, RawDispatchTable, RawDispatchUnit};
 
-/// One of the four files of a GO Challenge 1 instance, as errors name it.
+/// One of the files of a GO Challenge 1 instance, as errors name it: the four that make it up,
+/// and the datasets' `inputfiles.ini`, which says where they are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum GoFile {
@@ -45,6 +51,10 @@ pub enum GoFile {
     Inl,
     /// `case.con`: the contingencies, in PSS/E's contingency description format.
     Con,
+    /// `inputfiles.ini`: in a network folder of the GO datasets, which of the four files are
+    /// each scenario's own and which the network's; see
+    /// [`GoInstance::from_scenario_dir`].
+    InputFiles,
 }
 
 impl GoFile {
@@ -55,6 +65,7 @@ impl GoFile {
             GoFile::Rop => "case.rop",
             GoFile::Inl => "case.inl",
             GoFile::Con => "case.con",
+            GoFile::InputFiles => "inputfiles.ini",
         }
     }
 }

@@ -35,6 +35,16 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   - **Strict:** anything but the two events Challenge 1 uses, a second event, a repeated label,
     a blank line, a missing final `END` and an element `case.raw` doesn't have are errors naming
     the line. Branches are looked up in the direction written.
+- **`GoInstance`, a whole GO Challenge 1 instance** (goal 4, phase G5): the network as read,
+  the `Case` with each generator's cost from `case.rop`, the `GoKeys`, the participation
+  factors, and the contingencies each with its `OpfOutage`, all checked to fit together.
+  - **`GoInstance::from_paths`** reads it from the four files' paths, and
+    **`GoInstance::from_scenario_dir`** from a scenario folder of the GO datasets, finding the
+    files through its network folder's `inputfiles.ini`, whose errors name the new
+    `GoFile::InputFiles`.
+  - **`GoInstance::contingency_case`** gives the case with the contingency limits, the
+    emergency ratings (RATEC) and voltage limits (EVHI and EVLO), for `ac_opf_outages` and
+    `dc_opf_outages`.
 
 ## [0.4.2](https://github.com/slitchfield/ybus/compare/v0.4.1...v0.4.2) - 2026-12-22
 
