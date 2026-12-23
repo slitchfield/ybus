@@ -6,6 +6,9 @@
 //!   prepared for the solver as `opf_setup` and `makeAy` prepare them.
 //! - [`dc`]: the DC optimal power flow ([`dc::dc_opf`]), as `rundcopf` computes it with MIPS.
 //! - [`ac`]: the AC optimal power flow ([`ac::ac_opf`]), as `runopf` computes it with MIPS.
+//! - [`ties`]: identical generators, whose outputs the OPF ties equal by default
+//!   ([`IdenticalGenerators`]), its one departure from MATPOWER's problem, and the tie analysis
+//!   of a failed solve.
 //!
 //! The solvers' types this module's API names are re-exported here, from their options
 //! ([`MipsOptions`], [`MehrotraOptions`], [`KktFactorization`]) to their results ([`Solution`],
@@ -23,6 +26,7 @@ pub mod dc;
 //   it isn't part of the API.
 #[doc(hidden)]
 pub mod derivatives;
+pub mod ties;
 
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -38,6 +42,8 @@ use ybus_ipm::start::Start;
 pub use ybus_ipm::start::WarmStart;
 use ybus_sparse::compressed_matrix::CsrMatrix;
 
+pub use self::ties::IdenticalGenerators;
+use self::ties::Tie;
 use crate::case::{BusType, Case};
 use crate::opf::cost::{CostVariable, OpfCosts};
 use crate::powerflow_error::PowerflowError;
@@ -83,6 +89,23 @@ impl<'a> OpfStart<'a> {
         }
     }
 
+    /// A mapped start trimmed for a problem with `rows` linear rows, when it has the `ties`
+    /// tie rows past them: `map_start` maps onto the layout with the ties, which a solve
+    /// without them (`IdenticalGenerators::Independent`) drops, last. `None` otherwise.
+    pub(crate) fn without_ties(self, rows: usize, ties: usize) -> Option<WarmStart> {
+        match self {
+            OpfStart::Mapped(mapped)
+                if ties > 0 && mapped.multipliers.mu_l.len() == rows + ties =>
+            {
+                let mut trimmed = mapped.clone();
+                trimmed.multipliers.mu_l.truncate(rows);
+                trimmed.multipliers.mu_u.truncate(rows);
+                Some(trimmed)
+            }
+            _ => None,
+        }
+    }
+
     /// A warm start's point and multipliers, copied from its previous solution
     pub(crate) fn warm_start(self) -> Option<WarmStart> {
         match self {
@@ -118,6 +141,10 @@ pub(crate) enum Key {
     Segment(usize, bool, usize),
     /// A dispatchable load's power factor
     PowerFactor(usize),
+    /// An identical generator's tie to its group's lead, of its real and (AC) reactive output,
+    /// by the member's row ([`ties`])
+    TieP(usize),
+    TieQ(usize),
 }
 
 /// An OPF problem's variables and constraints, each by its [`Key`], in the problem's order:
@@ -150,6 +177,15 @@ impl Layout {
         }
     }
 
+    /// The number of tie rows, which come last
+    pub(crate) fn tie_rows(&self) -> usize {
+        self.rows
+            .iter()
+            .rev()
+            .take_while(|key| matches!(key, Key::TieP(_) | Key::TieQ(_)))
+            .count()
+    }
+
     /// A warm start in this layout from `previous`, a solution in `from`'s: each variable and
     /// multiplier whose key `from` has takes its value there, from the final iterate's
     /// multipliers; a new variable takes its value in `cold`, this problem's cold start, and a
@@ -164,13 +200,21 @@ impl Layout {
         cold: &[f64],
     ) -> Result<WarmStart, PowerflowError> {
         let m = &previous.iterate_multipliers;
+        // `from`'s layout has its tie rows, last; a solve without them
+        //   (`IdenticalGenerators::Independent`) has none of their multipliers
+        let ties = from.tie_rows();
+        let from_rows = if ties > 0 && m.mu_l.len() + ties == from.rows.len() {
+            &from.rows[..from.rows.len() - ties]
+        } else {
+            &from.rows[..]
+        };
         let fits = previous.x.len() == from.columns.len()
             && m.lower.len() == from.columns.len()
             && m.upper.len() == from.columns.len()
             && m.eq_nonlin.len() == from.eq.len()
             && m.ineq_nonlin.len() == from.ineq.len()
-            && m.mu_l.len() == from.rows.len()
-            && m.mu_u.len() == from.rows.len();
+            && m.mu_l.len() == from_rows.len()
+            && m.mu_u.len() == from_rows.len();
         if !fits {
             return Err(PowerflowError::Solver {
                 error: InteriorPointError::Dimension {
@@ -195,8 +239,8 @@ impl Layout {
             multipliers: Multipliers {
                 eq_nonlin: take(&self.eq, &from.eq, &m.eq_nonlin, &zero),
                 ineq_nonlin: take(&self.ineq, &from.ineq, &m.ineq_nonlin, &zero),
-                mu_l: take(&self.rows, &from.rows, &m.mu_l, &zero),
-                mu_u: take(&self.rows, &from.rows, &m.mu_u, &zero),
+                mu_l: take(&self.rows, from_rows, &m.mu_l, &zero),
+                mu_u: take(&self.rows, from_rows, &m.mu_u, &zero),
                 lower: take(&self.columns, &from.columns, &m.lower, &zero),
                 upper: take(&self.columns, &from.columns, &m.upper, &zero),
             },
@@ -341,12 +385,63 @@ impl LinearRows {
         }
     }
 
+    /// The tie rows `rows` ([`tie_rows`]), each `x[member] − x[lead] = 0`.
+    fn ties(&mut self, rows: &[TieRow]) {
+        for row in rows {
+            self.push([(row.member, 1.0), (row.lead, -1.0)], 0.0, 0.0);
+        }
+    }
+
     /// The matrix with `nx` columns, and the bounds.
     fn finish(self, nx: usize) -> (CsrMatrix<f64>, Vec<f64>, Vec<f64>) {
         let a =
             CsrMatrix::from_triplets(self.l.len(), nx, self.triplets).expect("columns below nx");
         (a, self.l, self.u)
     }
+}
+
+/// One tie row: its key, and the columns of the member's and the lead's output
+pub(crate) struct TieRow {
+    key: Key,
+    member: usize,
+    lead: usize,
+}
+
+/// The rows of `ties` on `case`'s generators (internal indices into `network.gen_rows`), with
+/// real outputs starting at column `pg` and, for the AC OPF, reactive ones at `qg`: for each
+/// tie, its real output's row unless the output is fixed, then its reactive output's unless
+/// that's fixed or `free_q` says it isn't free (a dispatchable load's follows its power
+/// factor). A fixed output is already an equality, which a tie would repeat.
+pub(crate) fn tie_rows(
+    case: &Case,
+    network: &Network,
+    ties: &[Tie],
+    pg: usize,
+    qg: Option<(usize, &dyn Fn(usize) -> bool)>,
+) -> Vec<TieRow> {
+    let base = case.base_mva;
+    let mut rows = vec![];
+    for tie in ties {
+        let row = network.gen_rows[tie.member];
+        let generator = &case.generator[row];
+        if !ties::fixed(generator.pmin_mw, generator.pmax_mw, base) {
+            rows.push(TieRow {
+                key: Key::TieP(row),
+                member: pg + tie.member,
+                lead: pg + tie.lead,
+            });
+        }
+        if let Some((qg, free_q)) = qg {
+            if free_q(tie.member) && !ties::fixed(generator.qmin_mvar, generator.qmax_mvar, base) {
+                rows.push(TieRow {
+                    key: Key::TieQ(row),
+                    member: qg + tie.member,
+                    lead: qg + tie.lead,
+                });
+            }
+        }
+    }
+    rows
 }
 
 /// A multiplier of an angle difference limit, from $/rad to $/degree as MATPOWER reports it.

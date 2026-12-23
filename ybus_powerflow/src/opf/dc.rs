@@ -13,6 +13,9 @@
 //!     branches with `0 < |rate_a| < 1e10` (MATPOWER tests `rate_a ≠ 0`)
 //!   - `ang`: `makeAang`'s angle difference limits
 //!   - `ycon`: `makeAy`'s segment constraints, `mⱼ Pg − y ≤ bⱼ`
+//!   - then, not MATPOWER's: the ties of identical generators' outputs, `Pg_i − Pg_lead = 0`,
+//!     unless the options' `identical_generators` is
+//!     [`IdenticalGenerators::Independent`] (see [`crate::opf::ties`])
 //! - **Objective:** `½ Pgᵀ diag(Q) Pg + cᵀ Pg + Σ y`, from [`OpfCosts`]; the constant terms are
 //!   added to the objective afterwards, as MATPOWER's `opt_model.solve` does, so MIPS never sees
 //!   them.
@@ -37,9 +40,10 @@ use ybus_sparse::compressed_matrix::CsrMatrix;
 use crate::case::Case;
 use crate::dc::Bdc;
 use crate::opf::cost::OpfCosts;
+use crate::opf::ties::ties;
 use crate::opf::{
-    helper_start, per_degree, reference_buses, starting_point, Key, Layout, LinearRows, OpfSolver,
-    OpfStart, WarmStart,
+    helper_start, per_degree, reference_buses, starting_point, tie_rows, IdenticalGenerators, Key,
+    Layout, LinearRows, OpfSolver, OpfStart, WarmStart,
 };
 use crate::powerflow_error::PowerflowError;
 use crate::topology::{Network, Signature};
@@ -51,6 +55,9 @@ pub struct DcOpfOptions {
     /// The solver and its options. The default is MATPOWER's for the OPF: MIPS, with its
     /// defaults but `feastol` set to `opf.violation`, 5e-6.
     pub solver: OpfSolver,
+    /// Whether identical generators' outputs are tied equal ([`IdenticalGenerators::Tied`],
+    /// the default) or left as MATPOWER leaves them (see [`crate::opf::ties`])
+    pub identical_generators: IdenticalGenerators,
 }
 
 impl Default for DcOpfOptions {
@@ -59,6 +66,7 @@ impl Default for DcOpfOptions {
         mips.feastol = 5e-6;
         DcOpfOptions {
             solver: OpfSolver::Mips(mips),
+            identical_generators: IdenticalGenerators::Tied,
         }
     }
 }
@@ -82,6 +90,7 @@ impl DcOpfOptions {
         mehrotra.kkt_ordering = KktOrdering::Matched;
         DcOpfOptions {
             solver: OpfSolver::Mehrotra(mehrotra),
+            identical_generators: IdenticalGenerators::Tied,
         }
     }
 }
@@ -182,7 +191,8 @@ fn check_reactance(row: usize, branch: &crate::case::Branch) -> Result<(), Power
 ///
 /// - **Read from the case:** the loads and shunts (`pd_mw`, `gs_mw`), the generators' limits
 ///   (`pmin_mw`, `pmax_mw`), the costs, the reference angles, and the branches' flow and angle
-///   limits. Which branches are limited may change, as nothing kept depends on it.
+///   limits. Which branches are limited may change, as may which generators are identical
+///   ([`crate::opf::ties`]), as nothing kept depends on them.
 /// - **Kept from the model:** the topology and the branches' reactances, taps and shifts, which
 ///   make `Bbus`, `Bf` and the shifts' injections.
 /// - **Refused** with [`PowerflowError::TopologyMismatch`]: a changed topology, as
@@ -269,6 +279,13 @@ impl DcOpfModel {
                 .map(|(k, _, _)| Key::Angle(branch(k))),
         );
         layout.piecewise(&costs, &network.gen_rows);
+        let ties = ties(case, network, IdenticalGenerators::Tied);
+        let pg = network.bus_rows.len();
+        layout.rows.extend(
+            tie_rows(case, network, &ties, pg, None)
+                .iter()
+                .map(|row| row.key),
+        );
         let (xmin, xmax) = self.bounds(case, &refs, nx);
         let cold = self.cold_point(&xmin, &xmax, &refs, &costs);
         Ok((layout, cold))
@@ -422,6 +439,22 @@ impl DcOpfModel {
         let first_angle_row = rows.len();
         let angle_limited = rows.angle_limits(case, network, va);
         rows.piecewise(&costs, pg, None, y);
+        // The ties, or for a solve without them, how many a mapped start carries
+        let untied = rows.len();
+        let tied = tie_rows(
+            case,
+            network,
+            &ties(case, network, IdenticalGenerators::Tied),
+            pg,
+            None,
+        );
+        let dropped = match options.identical_generators {
+            IdenticalGenerators::Tied => {
+                rows.ties(&tied);
+                0
+            }
+            IdenticalGenerators::Independent => tied.len(),
+        };
         let (a, l, u) = rows.finish(nx);
 
         // The objective, without the constant terms
@@ -450,6 +483,8 @@ impl DcOpfModel {
         };
         let qp = QuadraticProblem { h, c };
         let refused = |error| PowerflowError::Solver { error };
+        let trimmed = start.without_ties(untied, dropped);
+        let start = trimmed.as_ref().map_or(start, OpfStart::Mapped);
         let warm = start.warm_start();
         let start = start.solver_start(&x0, &warm);
         let solution = match &options.solver {

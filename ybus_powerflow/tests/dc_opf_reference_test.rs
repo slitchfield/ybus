@@ -6,9 +6,13 @@ mod common;
 
 use std::path::Path;
 
-use common::reference::{committed_dir, dcopf_deviation, read_dcopf};
+use common::reference::{
+    committed_dir, dcopf_deviation, read_dcopf, relative_difference, DcOpfReference,
+};
 use ybus_powerflow::case::Case;
-use ybus_powerflow::opf::dc::dc_opf;
+use ybus_powerflow::opf::dc::{dc_opf, dc_opf_with_options, DcOpfOptions};
+use ybus_powerflow::opf::ties::identical_generators;
+use ybus_powerflow::opf::IdenticalGenerators;
 
 /// How far each quantity may be from MATPOWER's (MW, degrees, $/MWh, $/degree), as for the
 /// power flows. The largest difference measured on the committed cases is 6.9e-12 (case118's
@@ -75,11 +79,54 @@ const DEFAULT_OBJECTIVE: f64 = 1e-6;
 /// `generate_reference.m`) and still converged: MIPS's own tolerance
 const FALLBACK_OBJECTIVE: f64 = 1e-6;
 
-/// Compares one local case, returning what differs.
+/// The bars of the default solve, with identical generators tied, on a case that has them: a
+/// different problem from MATPOWER's, so a different path, which must converge wherever
+/// MATPOWER's does. Measured on the 19 local cases with groups of up to 10k buses
+/// (`docs/OptimizationChecklist.md`, "Identical generators"): objectives within 3.7e-10
+/// (case3120sp) and prices within 1.1e-12.
+const TIED_OBJECTIVE: f64 = 1e-9;
+const TIED_PRICE: f64 = 1e-8;
+
+/// Compares one local case, returning what differs: MATPOWER's formulation
+/// (`IdenticalGenerators::Independent`) step for step, then, if the case has identical
+/// generators, the default solve, which ties them, by its outcome, objective and prices.
 fn check_local(name: &str, case_path: &Path, reference_dir: &Path) -> Vec<String> {
     let case = Case::from_path(case_path).unwrap();
     let reference = read_dcopf(reference_dir, name, "dcopf").unwrap();
-    let solution = dc_opf(&case).unwrap();
+    let mut problems = check_matpower_path(name, &case, &reference);
+    if identical_generators(&case).is_empty() {
+        return problems;
+    }
+    let tied = dc_opf(&case).unwrap();
+    if reference.success && !tied.converged() {
+        problems.push(format!(
+            "{name} (tied): {:?} after {} iterations, MATPOWER converged",
+            tied.status, tied.iterations
+        ));
+    } else if reference.success {
+        let objective =
+            (tied.objective - reference.objective).abs() / reference.objective.abs().max(1.0);
+        let price = relative_difference(&tied.lam_p, &reference.lam_p);
+        eprintln!("{name} (tied): objective {objective:e}, lam_p {price:e}");
+        for (quantity, difference, bar) in [
+            ("objective", objective, TIED_OBJECTIVE),
+            ("lam_p", price, TIED_PRICE),
+        ] {
+            if difference.is_nan() || difference > bar {
+                problems.push(format!(
+                    "{name} (tied): {quantity} differs by {difference:e} (relative)"
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// Compares MATPOWER's formulation of one local case with MATPOWER's results, step for step
+fn check_matpower_path(name: &str, case: &Case, reference: &DcOpfReference) -> Vec<String> {
+    let mut options = DcOpfOptions::default();
+    options.identical_generators = IdenticalGenerators::Independent;
+    let solution = dc_opf_with_options(case, &options).unwrap();
     let mut problems = vec![];
     if solution.converged() != reference.success {
         problems.push(format!(
@@ -117,7 +164,7 @@ fn check_local(name: &str, case_path: &Path, reference_dir: &Path) -> Vec<String
             ));
         }
     }
-    for (quantity, deviation) in dcopf_deviation(&solution, &reference) {
+    for (quantity, deviation) in dcopf_deviation(&solution, reference) {
         let tolerance = match quantity {
             "objective (relative)" if reference.singular => FALLBACK_OBJECTIVE,
             "objective (relative)" => LOCAL_OBJECTIVE,

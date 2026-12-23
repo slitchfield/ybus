@@ -24,6 +24,9 @@
 #   YBUS_BENCH_LINE_SEARCH  off, monotone or adaptive (default off): the predictor-corrector
 #                       method's line search (LineSearch); MIPS ignores it. Either filter needs
 #                       LDLᵀ and turns the inertia correction on
+#   YBUS_BENCH_IDENTICAL  tied or independent (default tied, the library's): whether identical
+#                       generators' outputs are tied equal (IdenticalGenerators), or left as in
+#                       MATPOWER's own formulation, for its exact path
 #   YBUS_BENCH_TIMEOUT  the time limit per case, in seconds (default 3600)
 #   YBUS_BENCH_MEMORY   the address-space limit per case, in GiB (default 10)
 #   YBUS_BENCH_CASES    the cases to survey, separated by spaces (default: every case with costs)
@@ -60,7 +63,12 @@ case "${LINE_SEARCH}" in
     off|monotone|adaptive) ;;
     *) echo "error: YBUS_BENCH_LINE_SEARCH must be off, monotone or adaptive" >&2; exit 2 ;;
 esac
-OUT="${1:-${ROOT}/target/opf-survey-${MODEL}-${SOLVER}-${KKT}-${ORDERING}-${LINE_SEARCH}.csv}"
+IDENTICAL="${YBUS_BENCH_IDENTICAL:-tied}"
+case "${IDENTICAL}" in
+    tied|independent) ;;
+    *) echo "error: YBUS_BENCH_IDENTICAL must be tied or independent" >&2; exit 2 ;;
+esac
+OUT="${1:-${ROOT}/target/opf-survey-${MODEL}-${SOLVER}-${KKT}-${ORDERING}-${LINE_SEARCH}-${IDENTICAL}.csv}"
 TIMEOUT="${YBUS_BENCH_TIMEOUT:-3600}"
 MEMORY_GIB="${YBUS_BENCH_MEMORY:-10}"
 case "${MODEL}" in
@@ -116,7 +124,7 @@ for name in "${CASES[@]}"; do
     if line="$(/usr/bin/time -f %M -o "${LOG}/rss" timeout "${TIMEOUT}" \
         bash -c 'ulimit -v "$1" && exec "${@:2}"' _ "$((MEMORY_GIB * 1024 * 1024))" \
         "${SURVEY}" --model "${MODEL}" --solver "${SOLVER}" --kkt "${KKT}" --kkt-ordering "${ORDERING}" \
-        --line-search "${LINE_SEARCH}" \
+        --line-search "${LINE_SEARCH}" --identical-generators "${IDENTICAL}" \
         "${NORMALIZED}/${name}.m" "${REFERENCE}" \
         2> "${LOG}/err")"; then
         status=ok
