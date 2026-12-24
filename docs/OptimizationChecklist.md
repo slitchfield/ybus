@@ -1392,7 +1392,11 @@ Each solve now starts cold, rebuilding its problem and starting from the same po
   maintainer, 2026-12-23). No shift is free of regressions, so the batch and warm-start entry
   points need a strategy for a warm start that fails, such as re-solving it cold, or a shift
   relative to the problem (PR C's item above). Measure it with this record's steps: the
-  regressions at both shifts, and the GO contingencies.
+  regressions at both shifts, and the GO contingencies. **Also slow, not failing (found
+  2026-12-24 by the GO survey's rerun, [`go-c1-reader-2026-12-24.md`](benchmarks/go-c1-reader-2026-12-24.md)):**
+  GO Network 01's 60 generator outages warm-started at 1e-6 take a median 54.5 iterations,
+  up to 130 of MIPS's 150, against 31 cold and 30.5 warm at 1e-4. They're slower than cold in
+  50 of 60, so a fall-back should also cover a warm start that's converging slowly.
 - **The warm-start section is otherwise complete.** Left for later is a shift relative to the
   problem (PR C), which both surveys' tools can measure.
 

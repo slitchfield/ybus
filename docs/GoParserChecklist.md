@@ -1516,8 +1516,26 @@ scenarios with differences: 0
       row per scenario with the values above, and in the Markdown the machine, the commit, the
       bar's results item by item, each network's medians, and the diagnosis of every failure.
       The total time and each network's are recorded, with no limit.
-- [ ] **The survey,** `ybus_powerflow/examples/go_survey.rs` run by
+- [x] **The survey,** `ybus_powerflow/examples/go_survey.rs` run by
       `scripts/benchmark-go.sh`, as `opf_survey.rs` is by `benchmark-opf.sh`. It writes
-      `docs/benchmarks/go-c1-reader-<date>.md` and `.csv`, judged by the bar above.
+      `docs/benchmarks/go-c1-reader-<date>.md` and `.csv`, judged by the bar above. Rerun
+      2026-12-24 after the first run's revision:
+      [`go-c1-reader-2026-12-24.md`](benchmarks/go-c1-reader-2026-12-24.md). **The bar is
+      met:** items 1 to 4 hold on all 240 scenarios, every DC OPF converging. Items 5 and 6
+      are recorded and every failure diagnosed, with no solver failure: the AC OPF converges
+      on 198 base cases and 200 outages, and all 199 warm-started outages converge. The
+      failures:
+      - **Network 05's 39:** each converges with its reactive limits widened, or its voltage
+        limits relaxed, alone, as in the first run.
+      - **Offline Network 10's scenarios 2, 3 and 4,** among them the two the first run left
+        unexplained: its files have every switched shunt's BINIT at 0, where the Real-Time
+        files' come from a solved point, and `Case` fixes a switched shunt at its BINIT. With
+        the Real-Time file's switched shunts, each converges to its Real-Time twin's
+        objective. The same files explain why the twins' DC objectives match: they differ
+        only in values the DC OPF doesn't read.
+      - **Also found:** Network 01's warm-started generator outages take a median 54.5
+        iterations at `warm_shift` 1e-6, against 31 cold and 30.5 warm at 1e-4. They
+        converge, so it's recorded for the required warm-start fall-back
+        (`OptimizationChecklist.md`), not counted here.
 - [ ] **Close the goal:** a README section on reading GO instances, the CHANGELOG entry under
       `[Unreleased]`, and goal 4 marked done in `LongTermGoals.md`.
