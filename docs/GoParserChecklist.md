@@ -1423,15 +1423,16 @@ scenarios with differences: 0
          `tests/go_base_case_test.rs` and `tests/go_files_data_test.rs` with
          `YBUS_REQUIRE_CASES=1`, and records that they pass.
       4. **The DC OPF** of every base case, `dc_opf` on `GoInstance::case` with
-         `DcOpfOptions::default()` (MIPS, as MATPOWER runs it), returns `Ok` with
-         `Status::Converged`. Its objective, iterations and time are recorded.
+         `DcOpfOptions::default()` (MIPS, as MATPOWER runs it, with identical generators'
+         outputs tied), returns `Ok` with `Status::Converged`. Its objective, iterations and
+         time are recorded, and for a failure, the tie analysis of its point.
       5. **The AC OPF** of every base case, `ac_opf` on `GoInstance::case` with
          `AcOpfOptions::default()` (MIPS), from MATPOWER's starting point. Recorded: its
          outcome (converged, `MaxIterations` at MIPS's 150, `NumericalFailure`, or an error),
          objective, iterations and time, and its objective over the DC OPF's. **A failure is
-         diagnosed** by solving again with each of these relaxations alone, then with all
-         four, and with the predictor-corrector options (`AcOpfOptions::mehrotra`) on the
-         unrelaxed case:
+         diagnosed** by the tie analysis of its point, and by solving again with each of these
+         relaxations alone, then with all four, and with the predictor-corrector options
+         (`AcOpfOptions::mehrotra`) on the unrelaxed case:
          - **Reactive limits:** each generator's widened to ±9,999 MVAr. Not removed: reactive
            power costs nothing, so where a bus has two or more generators, unbounded limits
            leave the split of its reactive power between them undetermined and the KKT system
@@ -1473,10 +1474,43 @@ scenarios with differences: 0
          contingency case without the outage, cold, and starts the outage from it, or cold if
          that base doesn't converge. Recorded: the label and element, both solves' outcomes,
          objectives, iterations and times, and whether the outage started warm. A failure of
-         either is diagnosed as in 5, the relaxations applied to the contingency case. The
+         either is diagnosed as in 5, the relaxations applied to the contingency case. **An
+         outage that started warm and failed is also solved cold,** and that solve recorded
+         beside it: where the cold solve converges, the failure is the warm start's, not the
+         problem's. The library has no fall-back for it yet (`OptimizationChecklist.md`, "Warm
+         starts for OPF sequences"), so it's still counted as a failure. The
          survey takes the batch's steps one at a time, through `AcOpfModel`, so that each solve
          is timed on its own; on eight outages of Network 01 that gave bit-for-bit the
          solutions `ac_opf_outages` gives.
+
+      Every scenario also records its identical generators, the groups the OPFs tie and the
+      units in them (`opf::ties::identical_generators`). The tie analysis of a failed solve
+      (`opf::ties::marginal_ties`) counts the units at its point sharing a marginal cost inside
+      a linear piece of their costs, across the network for the DC OPF and at one bus for the
+      AC OPF. It's a screen, not a proof: a failed solve's point may be far from the optimum.
+
+      (Revised 2026-12-23, after the survey's first run, with the maintainer.) **The first
+      run** read all 240 scenarios and met items 1 to 3, but **missed item 4**: 13 of the 20
+      base cases of bundle 1's Network 10 failed the DC OPF numerically. Its diagnosis found
+      two library changes, each made in its own PR before the rerun:
+      - **Identical generators** (#127): Network 10 has 90 to 92 groups of identical units
+        at one bus, 329 to 334 units. Where the price falls inside a linear piece they share, their split
+        is arbitrary, the optimum isn't unique and the KKT matrix singular near it; MATPOWER's
+        MIPS fails the same way. The OPFs now tie each group's outputs by default, and all 20
+        DC OPFs converge. That fixed 17 of Network 10's 20 AC base cases too, and the tie
+        analysis was added here, to items 4 to 6.
+      - **MIPS's warm shift** (#128): every contingency failure on Networks 03 and 07, 23
+        scenarios, was the outage's warm start failing at `warm_shift` 1e-4 where its cold
+        solve converged. The default is now 1e-6, at which all 23 converge to the cold optimum.
+        The cold solve of a failed warm start was added to item 6.
+
+      The items' tests are otherwise unchanged, and item 4 stays hard. The survey reruns in
+      full on the changed library, and its record gives the first run's results beside the
+      rerun's. Still unexplained after the first run: the AC OPFs of bundle 1's offline
+      Network 10 scenarios 2 and 3, base and contingency, which fail with or without the ties,
+      as MATPOWER's do. Explained by the relaxations, as the data rather than the ties: the
+      AC base case of the same part's scenario 4, which converges without ratings, and
+      Network 05's AC failures.
 
       **What the survey writes:** `docs/benchmarks/go-c1-reader-<date>.md` and `.csv`, one CSV
       row per scenario with the values above, and in the Markdown the machine, the commit, the
