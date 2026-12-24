@@ -7,7 +7,8 @@ Its reference is the GO Competition's Challenge 1 formulation, whose data goal 4
 in detail. The later phases are coarse, and each is planned with the maintainer when its turn
 comes. Each unchecked item of a planned phase is sized to be one commit.
 
-**Decision points** are marked **(Decision)** and gathered in phase S0. None is decided yet.
+**Decision points** are marked **(Decision)**. Phase S0's are decided (2026-12-24); the rest
+are decided with the maintainer before the phase that needs each.
 
 ## Goals
 
@@ -91,28 +92,32 @@ datasets: <https://data.openei.org/files/6153/Challenge_1_Problem_Formulation.pd
 
 ## Phase S0: Decisions
 
-To be decided with the maintainer before the phase that needs each. The recommendation, where
-there is one, comes first.
+Decided with the maintainer on 2026-12-24. Each decision's
+alternative is kept with it.
 
-- [ ] **(Decision) The formulation to target.** Challenge 1's, with its soft constraints,
-      averaged contingency penalties and recourse (recommended: its data, evaluator and scoring
-      exist, so results can be judged). Or a textbook preventive SCOPF: hard limits, no recourse,
-      the base case dispatch feasible for every contingency. It's simpler, but has no reference
-      results, and with hard limits it can have no solution where Challenge 1's soft ones still
-      score.
-- [ ] **(Decision) Where it lives.** A module of `ybus_powerflow`, `scopf`, beside `opf`
-      (recommended, as `case::go` was decided). Or a crate of its own: a leaner `ybus_powerflow`,
-      but another crate to version and publish.
-- [ ] **(Decision) Keep the DC SCOPF phase (S5).** The goal's coarse plan put a DC preventive
-      SCOPF first. It's cheap, reuses LODF and the DC outage machinery, and would test the
-      screening loop before the AC phases need it. But Challenge 1 is AC throughout, so it's a
-      stepping stone, not a deliverable.
-- [ ] **(Decision) Reference results.** Whether the competition's per-scenario results (scores
-      or objectives of the entrants) were published, and where. With them, the bar can compare
-      against the best entrant's score; without them, only against `c_slack` and our own runs.
-      To be found out before phase S7's bar.
-- [ ] **(Decision) Timing.** Record times only (recommended, on this laptop), or aim at the
-      competition's limits, which it set per division (Real-Time and Offline).
+- [x] **Decide the formulation to target.** Decided: Challenge 1's, with its soft constraints,
+      averaged contingency penalties and recourse, since its data, evaluator and scoring exist
+      to judge results by. A textbook preventive SCOPF was the alternative: hard limits, no
+      recourse, the base case dispatch feasible for every contingency. It's simpler, but has no
+      reference results, and with hard limits it can have no solution where Challenge 1's soft
+      ones still score.
+- [x] **Decide where it lives.** Decided: a module of `ybus_powerflow`, `scopf`, beside `opf`,
+      sharing `Case`, the OPF models and `case::go`, as `case::go` was decided. A crate of its
+      own was the alternative: a leaner `ybus_powerflow`, but another crate to version and
+      publish.
+- [x] **Decide whether to keep the DC SCOPF phase (S5).** Decided: keep it. It's cheap, reuses
+      LODF and the DC outage machinery, tests the screening loop before the AC phase needs it,
+      and a DC SCOPF is useful on its own. Dropping it was the alternative, since Challenge 1 is
+      AC throughout, and building the screening in S6 instead.
+- [x] **Decide the reference data.** Decided: the Original Datasets that goal 4 reads, the 240
+      scenarios, scored by our port of the competition's evaluator (S2), against `c_slack` and
+      our own runs. They have no entrant scores. Evaluating against the competition's own event
+      scenarios and the entrants' scores is deferred until the SCOPF is more mature (see
+      "Later", where what's known about them is recorded).
+- [x] **Decide the timing.** Decided: times are recorded, not targeted, on this laptop. Aiming
+      at the competition's limits was the alternative. What's known of them: OEDI's description
+      says each contingency's solution had 2 s after Trial Event 1, and the base case a strict
+      wall clock limit, whose value wasn't found.
 
 ## Phase S1: Continuous switched shunts
 
@@ -188,7 +193,10 @@ competition judged it, before there's anything to judge.
 - **Cross-checked** against the competition's own `evaluation.py`, as `GoInstance` was against
   `data.py`: on our solutions, and on `c_slack`, which the competition's WorstCase code builds.
 - **(Decision)** Whether to fetch the competition's evaluation code into `testdata/`, as
-  MATPOWER is fetched, to run the cross-check in CI, or locally only, as `data.py` was.
+  MATPOWER is fetched, to run the cross-check in CI, or locally only, as `data.py` was. It's
+  public, `GOCompetition/Evaluation` (`evaluation.py`, with `data.py`) and
+  `GOCompetition/WorstCase` for `c_slack`, but neither showed a license file (2026-12-24), so
+  it can be run and fetched but not copied into the repository.
 
 ## Phase S3: Soft limits and current ratings
 
@@ -257,12 +265,27 @@ with every contingency's voltages would have about 19 million buses.
 
 ## Phase S7: The survey
 
-Coarse. Every scenario of the GO data solved and scored by S2's evaluator, under a bar written
-before it runs: feasibility, the score against `c_slack`, and against the published results if
-S0 finds them. Recorded in `docs/benchmarks/` with times, as the reader's survey was.
+Coarse. Every scenario of the Original Datasets (S0) solved and scored by S2's evaluator, under
+a bar written before it runs: feasibility, and the score against `c_slack` and our own earlier
+runs. Recorded in `docs/benchmarks/` with times, as the reader's survey was.
 
 ## Later
 
+- **The competition's event scenarios and entrant scores** (deferred in S0, 2026-12-24), once
+  the SCOPF is more mature. What's known (read 2026-12-24, from
+  <https://data.openei.org/submissions/6153>):
+  - **The scores:** `Challenge 1 Event 4 Final Scenario Results.xlsx`
+    (`C1_E4_scenario_results_20200106.xlsx`, 318 kB) gives every team's score on every Final
+    Event scenario, in two divisions (Real-Time and Offline networks), with an "ARPA-E
+    Benchmark" column and each scenario's `c_slack` ("slack score"). It covers 20 networks: 17
+    with 20 scenarios each, and Networks 40, 41 and 42 with 4. OEDI says the industry
+    networks' data isn't public, which may be those three. Trial Events 1 to 3 have results
+    files of their own.
+  - **The scenarios:** `Challenge 1 Final Event Real-Time Synthetic Scenarios.zip` (171 MB) and
+    `… Offline Synthetic Scenarios.zip` (145 MB), 340 scenarios each, 20 for each of 17
+    networks. The reader hasn't been surveyed on them: that comes first, with a fetch script
+    as `scripts/fetch-go-c1.sh` has.
+  - **Comparable scores** need S2's evaluator to agree with the competition's.
 - **Performance:** the contingency responses batched in parallel (`rayon`), and the time limits,
   if S0 decides to target them.
 - **Challenge 2's model:** discrete shunt steps and the other features that challenge adds.

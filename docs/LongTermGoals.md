@@ -63,7 +63,9 @@ credible outage.
 **Started (2026-12-24)** in [`ScopfChecklist.md`](ScopfChecklist.md), toward Challenge 1's
 formulation, with its first phase planned: continuous switched shunts. The later phases are
 coarse (an evaluator, soft limits and current ratings, the contingency response, a DC SCOPF and
-screening, the AC SCOPF and a survey), with their decision points listed and none decided yet.
+screening, the AC SCOPF and a survey), with their decision points listed. Phase S0's are
+decided: Challenge 1's formulation, a `scopf` module of `ybus_powerflow`, the DC phase kept, and
+the Original Datasets as the reference, scored by a port of the competition's evaluator.
 
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 
