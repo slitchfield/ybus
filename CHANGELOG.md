@@ -11,6 +11,22 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 ## [Unreleased]
 
+## [0.4.3](https://github.com/slitchfield/ybus/compare/v0.4.2...v0.4.3) - 2026-12-24
+
+### Other
+
+- Close goal 4, and bring the docs up to date
+- Record ties and failed warm starts in the GO survey
+- Add the GO survey: the go_survey example and scripts/benchmark-go.sh
+- Satisfy clippy 1.100's needless_range_loop in the ties test
+- Tie identical generators in the OPF, and add a tie analysis
+- Cross-check GoInstance against GO's own reader, data.py: everything agrees
+- Read a whole GO instance into GoInstance, from its paths or a scenario folder
+- Rename case/go/con.rs to contingency.rs, a name Windows allows
+- Read GO case.con files into Contingencies, and map them onto outages
+- Read GO case.inl files into RawParticipation, and resolve the factors
+- Make MIPS's default warm_shift 1e-6
+
 ### Added
 
 #### `ybus_powerflow`
