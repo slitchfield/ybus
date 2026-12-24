@@ -114,7 +114,10 @@ impl AcOpfOptions {
 /// quantity except `vg_pu`, which keeps the case's, as MATPOWER's `opf` sets them. An isolated
 /// bus keeps its voltage from the case and has no prices. Results are reported whether or not
 /// the solver converged: see [`AcOpfSolution::status`].
+///
+/// It's `#[non_exhaustive]`, so results can be added without breaking code that reads it.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct AcOpfSolution {
     /// Each bus's voltage magnitude (p.u.)
     pub vm_pu: Vec<f64>,

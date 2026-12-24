@@ -102,7 +102,10 @@ impl DcOpfOptions {
 /// quantity, as MATPOWER's `opf` sets them. An isolated bus keeps its angle from the case and
 /// has no prices. Results are reported whether or not the solver converged: see
 /// [`DcOpfSolution::status`].
+///
+/// It's `#[non_exhaustive]`, so results can be added without breaking code that reads it.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct DcOpfSolution {
     /// Each bus's voltage angle (degrees)
     pub va_deg: Vec<f64>,

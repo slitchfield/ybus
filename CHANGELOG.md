@@ -11,6 +11,23 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 ## [Unreleased]
 
+### Added
+
+#### `ybus_powerflow`
+
+- **`Case::new(base_mva)`,** an empty case to push rows into, now that `Case` can't be built
+  by struct literal outside the crate.
+
+### Changed
+
+#### `ybus_powerflow`
+
+- **Breaking: `Case`, `AcOpfSolution` and `DcOpfSolution` are `#[non_exhaustive]`** (goal 3,
+  `docs/ScopfChecklist.md` phase S1), so later fields don't break code again. Code outside the
+  crate can no longer build them by struct literal, or match them without `..`. Build a case
+  with `Case::new` and push its rows, or read one from a file. Fields are still public, and
+  reading and changing them is unaffected.
+
 ## [0.5.0](https://github.com/slitchfield/ybus/compare/v0.4.2...v0.5.0) - 2026-12-24
 
 The GO Competition Challenge 1 reader's last step (`docs/GoParserChecklist.md`, goal 4,

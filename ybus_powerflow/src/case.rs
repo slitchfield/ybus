@@ -26,7 +26,11 @@ pub mod go;
 mod matpower;
 
 /// A power system case: buses, generators, branches and optional cost data.
+///
+/// It's `#[non_exhaustive]`, so fields can be added without breaking code that uses it: read
+/// one from a file, or start from [`Case::new`] and push its rows.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Case {
     /// The system MVA base that per-unit values are relative to.
     pub base_mva: f64,
@@ -219,6 +223,42 @@ pub enum GenCost {
 }
 
 impl Case {
+    /// An empty case on a system MVA base: no buses, generators or branches, and no costs or
+    /// bus names. Push the rows, then call [`Case::validate`], which refuses a case with no
+    /// buses.
+    ///
+    /// ```
+    /// use ybus_powerflow::case::{Bus, BusType, Case};
+    ///
+    /// let mut case = Case::new(100.0);
+    /// case.bus.push(Bus {
+    ///     bus_label: 1,
+    ///     bus_type: BusType::Ref,
+    ///     pd_mw: 0.0,
+    ///     qd_mvar: 0.0,
+    ///     gs_mw: 0.0,
+    ///     bs_mvar: 0.0,
+    ///     area: 1,
+    ///     vm_pu: 1.0,
+    ///     va_deg: 0.0,
+    ///     base_kv: 230.0,
+    ///     zone: 1,
+    ///     vmax_pu: 1.1,
+    ///     vmin_pu: 0.9,
+    /// });
+    /// assert!(case.validate().is_ok());
+    /// ```
+    pub fn new(base_mva: f64) -> Case {
+        Case {
+            base_mva,
+            bus: Vec::new(),
+            generator: Vec::new(),
+            branch: Vec::new(),
+            gencost: None,
+            busnames: None,
+        }
+    }
+
     /// Reads and parses a MATPOWER case file; see [`Case::from_bytes`] for how its encoding is
     /// handled and [`Case::parse`] for what's supported.
     ///

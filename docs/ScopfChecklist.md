@@ -165,10 +165,11 @@ discrete switching for voltage control is a power flow control loop. Discrete st
 (Challenge 2) are out of scope. The DC OPF and DC power flow don't read shunts.
 
 **Items:**
-- [ ] **`#[non_exhaustive]` and `Case::new`:** `Case`, `AcOpfSolution` and `DcOpfSolution`
-      marked, and `Case::new(base_mva)` added, with the crate's own literals moved to it where
-      they're outside the defining module. Its own commit, first, so the API break is reviewed
-      apart from the feature.
+- [x] **`#[non_exhaustive]` and `Case::new`:** `Case`, `AcOpfSolution` and `DcOpfSolution`
+      marked, and `Case::new(base_mva)` added. Its own commit, first, so the API break is
+      reviewed apart from the feature. The crate's own literals (the MATPOWER and GO readers,
+      and the two OPFs' results) stay: the attribute doesn't apply inside the crate, and a
+      literal makes the compiler ask for each new field.
 - [ ] **The case model:** a `switched_shunt` list on `Case` (`SwitchedShunt`: bus, status,
       BINIT, and the range in MVAr at 1 p.u.), empty from MATPOWER files, checked by
       `Case::validate`. `to_case` fills it from `RawCase` and stops adding BINIT to `bs_mvar`.
