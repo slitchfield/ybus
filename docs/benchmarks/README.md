@@ -81,6 +81,11 @@ change. Each record names the code, the machine and the method it used.
   example (feature `rayon`). It times outage and same-network batches cold and warm, serially
   and with their `par_` forms at several thread counts, from the `YBUS_BATCH_*` variables, and
   checks every parallel result against the serial one bit for bit.
+- **GO Challenge 1 instances:** `scripts/benchmark-go.sh [<output.csv>]` first runs the GO
+  base case and file data tests with `YBUS_REQUIRE_CASES=1`. Then it runs the `go_survey`
+  example on every fetched scenario, each in its own process under a time and memory limit:
+  reading it into a `GoInstance`, its DC and AC OPFs and one contingency, and diagnosing each
+  AC failure. `YBUS_BENCH_SCENARIOS` picks scenarios for a trial run.
 - **Orderings:** `scripts/benchmark-ordering.sh [<output.csv>]` factors each case's Jacobian and
   B′ under AMD and COLAMD with the `ordering_survey` example.
 - **Every case, once:** `scripts/benchmark-dc.sh [<output.csv>]` runs the `dc_survey` example

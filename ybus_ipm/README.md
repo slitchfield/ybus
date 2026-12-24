@@ -23,15 +23,13 @@ DC and AC optimal power flows of
 
 ## Status
 
-0.1, the first release. The solvers are tested against MATPOWER's results, but the API is young:
-expect breaking changes in the 0.x releases, each one a minor version bump.
+At 0.x. The solvers are tested against MATPOWER's results, but the API is young: expect
+breaking changes in the 0.x releases, each one a minor version bump.
 
 ## Quick start
 
-```toml
-[dependencies]
-ybus_ipm = "0.1"
-ybus_sparse = "0.1"
+```sh
+cargo add ybus_ipm ybus_sparse
 ```
 
 A quadratic program: minimize `½ xᵀ H x + cᵀ x` subject to three linear constraints and

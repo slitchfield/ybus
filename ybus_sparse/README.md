@@ -22,9 +22,8 @@ on top of it.
 
 ## Quick start
 
-```toml
-[dependencies]
-ybus_sparse = "0.1"
+```sh
+cargo add ybus_sparse
 ```
 
 ```rust

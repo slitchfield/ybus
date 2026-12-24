@@ -87,6 +87,23 @@ challenge, into the case model, so its public datasets can drive goal 3.
   `Branch` gains the transformers' magnetizing admittance (a breaking change), and the reader
   is a module of `ybus_powerflow`, `case::go`.
 
+**Done (2026-12-24),** in phases G1 to G5. `GoInstance` reads a whole instance from its four
+files or a scenario folder, with each generator's cost, the participation factors, and the
+contingencies mapped onto OPF outages. [The survey](benchmarks/go-c1-reader-2026-12-24.md)
+of all 240 scenarios of the two original datasets met its bar: each reads, matches the data's
+counts and the formulation's balance equations, and solves the DC OPF. Every AC OPF failure
+was diagnosed as the data's limits, or as the `Case`'s fixed switched shunts.
+- **Found on the way:**
+  - **The OPF ties identical generators** by default (#127). MIPS failed on them, as
+    MATPOWER's does.
+  - **MIPS's default `warm_shift` became 1e-6** (#128).
+- **What's left for later:**
+  - **Continuous switched shunts,** which Challenge 1 has and the `Case` fixes at BINIT: goal
+    3's SC-ACOPF needs them.
+  - **A fall-back for failed or slow warm starts** (`OptimizationChecklist.md`, "Warm starts
+    for OPF sequences").
+  - **The out-of-scope formats** above: the later challenges' and the rest of PSS/E's.
+
 ## 5. A line search for the predictor-corrector method
 
 Give `ybus_ipm::mehrotra` a globalization: a merit function or filter line search that accepts
