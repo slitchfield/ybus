@@ -1362,8 +1362,39 @@ Each solve now starts cold, rebuilding its problem and starting from the same po
       AC at the large shifts.
     - **A model per outage** costs about 2% of a cold solve.
   - **Decided (2026-11-19):** `warm_shift`'s default wasn't revisited, so it stays at 1e-4.
-- **The warm-start section is complete.** Left for later is a shift relative to the problem
-  (PR C), which both surveys' tools can measure.
+- [x] **MIPS's default `warm_shift`: 1e-6** (decided with the maintainer, 2026-12-23).
+  - **Found by the GO survey** (goal 4, phase G5): every AC contingency failure on Networks 03
+    and 07, 23 scenarios, was a warm start failing where the cold solve converged. In a
+    recheck at 1e-4, 21 of 23 failed. At 1e-6 all 23 converge in 16–21 iterations against
+    29–41 cold, to the cold objective within 1.1e-8; at 1e-2, 11 of the first 13.
+  - **The outage survey, rerun for MIPS at 1e-4 and 1e-6** on the current code, ties included
+    ([`opf-warm-shift-2026-12-23.md`](benchmarks/opf-warm-shift-2026-12-23.md)). It stopped
+    short of case9241pegase's AC generator outages and its last 7 branch outages, over this
+    machine's time limit. On the 1,049 steps it shares with November's:
+    - **1e-4:** no regressions, 7 misses (5 of them feasibility, on case9241pegase's AC),
+      ×1.72 (DC) and ×2.89 (AC).
+    - **1e-6:** 5 regressions (case2383wp's AC 2, case3120sp's AC 1 and DC 2), 5 misses, ×2.18
+      and ×3.63.
+  - **Across every record:** about 30 regressions at 1e-4 (PR C's 3, November's outages' 6,
+    the GO networks' 21) against 9 at 1e-6 (November's 4, the rerun's 5), and 1e-6 is the faster
+    everywhere. Each shift fails on its own cases: 1e-6 on a few of case2383wp's and
+    case3120sp's outages, the same steps in both outage surveys.
+  - **Unchanged:** the predictor-corrector method's default, 1e-4, still provisional; no
+    shift has met the bar for it.
+  - **How other solvers do it:** none adapts the shift or retries a failed warm start.
+    - **Ipopt** pushes a warm start by fixed constants (`warm_start_bound_push` and the rest,
+      1e-3) and falls back only on its restoration phase, within the solve.
+    - **Knitro** chooses its initial barrier parameter for a warm start, by a rule it doesn't
+      document.
+    - **MOSEK and Gurobi** don't warm-start their interior-point methods at all.
+    - **Gondzio and Grothey's unblocking** adapts the start to the problem, in research.
+- [ ] **Follow-up, required: a fall-back for failed warm starts** (deferred by the
+  maintainer, 2026-12-23). No shift is free of regressions, so the batch and warm-start entry
+  points need a strategy for a warm start that fails, such as re-solving it cold, or a shift
+  relative to the problem (PR C's item above). Measure it with this record's steps: the
+  regressions at both shifts, and the GO contingencies.
+- **The warm-start section is otherwise complete.** Left for later is a shift relative to the
+  problem (PR C), which both surveys' tools can measure.
 
 ## Identical generators
 

@@ -74,6 +74,23 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   - **The opt-out:** `IdenticalGenerators::Independent` keeps MATPOWER's formulation, step for
     step. A case without identical generators solves exactly as before.
 
+#### `ybus_ipm`
+
+- **MIPS's default `warm_shift` is now 1e-6, from 1e-4.** A cold start is unchanged; a warm
+  start, such as `BatchStart::Warm` and `OpfStart::Warm` or `Mapped` with the default
+  options, now starts nearer the previous solution.
+  - **Why:** at 1e-4, the warm-started AC contingencies of the GO Challenge 1 data's Networks
+    03 and 07 failed in 21 of 23 scenarios, where the cold solves converged. At 1e-6 all 23
+    converge, to the cold solve's optimum within 1.1e-8, in about half the iterations. 1e-6
+    also had the fewer regressions and the larger speedups in both earlier warm-start surveys.
+  - **The trade-off:** no shift is free of failed warm starts. At 1e-6 a few outages of
+    case2383wp and case3120sp fail warm where they converge cold, 4 to 5 of about 1,100 in
+    each outage survey; at 1e-4 it was case9241pegase's AC and the GO networks. Where that
+    matters, set `warm_shift`, or re-solve a failed warm start cold. A fall-back in the
+    library is left for later (`docs/OptimizationChecklist.md`, "Warm starts for OPF
+    sequences").
+  - **The predictor-corrector method's default stays at 1e-4,** still provisional.
+
 ## [0.4.2](https://github.com/slitchfield/ybus/compare/v0.4.1...v0.4.2) - 2026-12-22
 
 The GO Competition Challenge 1 reader's fourth step (`docs/GoParserChecklist.md`, goal 4,
