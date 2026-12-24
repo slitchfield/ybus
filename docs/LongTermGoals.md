@@ -2,7 +2,7 @@
 
 Goals beyond the current roadmaps ([`PowerFlowChecklist.md`](PowerFlowChecklist.md), complete,
 and [`OptimizationChecklist.md`](OptimizationChecklist.md), whose phases O1 to O5 are complete),
-recorded 2026-11-04 with coarse plans, goal 5 on 2026-11-18, and goal 6 on 2026-11-22. Each becomes a checklist of its own, planned with the maintainer,
+recorded 2026-11-04 with coarse plans, goal 5 on 2026-11-18, goal 6 on 2026-11-22, and goal 7 on 2026-12-24. Each becomes a checklist of its own, planned with the maintainer,
 when its turn comes.
 
 ## 1. Stable foreign function interfaces: C, Python and Julia
@@ -68,6 +68,8 @@ decided: Challenge 1's formulation, a `scopf` module of `ybus_powerflow`, the DC
 the Original Datasets as the reference, scored by a port of the competition's evaluator. Phase
 S1's are too: continuous shunts by default with a `Fixed` opt-out, BINIT kept only in the
 switched shunts, and `Case` and the OPF solutions marked `#[non_exhaustive]` in the 0.6.0 break.
+S1's first survey (2026-12-24) found MIPS failing where the shunts left it degenerate, so the
+OPFs gain a fall-back to the predictor-corrector method, on by default, before it runs again.
 
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 
@@ -241,6 +243,58 @@ that the KKT factorization can run on the GPU. Recorded 2026-11-22, from phase O
     and small cases, whose transfers and launches may outweigh the factorization.
   - **WSL:** GPU runs can crash the machine, so surveys start small and commit first.
 
+## 7. A robust interior-point solver in Ipopt's style
+
+Give `ybus_ipm` a nonlinear interior-point solver built for robustness, as Ipopt is: one that
+converges from poor and warm starts and on degenerate, nonconvex problems, where MIPS and the
+predictor-corrector method each fail on some. Recorded 2026-12-24, from goal 3's phase S1, where
+MIPS failed on GO networks with many costless switched shunts that the predictor-corrector
+method solved, and S1's fall-back from MIPS to the predictor-corrector method
+(`ScopfChecklist.md`) was chosen for now.
+
+- **Why it's needed:**
+  - **Neither solver is robust alone.** MIPS has no globalization by default, and stalls on
+    flat, degenerate problems (GO Network 07's 201 shunts) or collapses from some starts
+    (Real-Time Network 10 scenario 2). The predictor-corrector method converges on more, but its
+    warm starts fail where cold ones converge (case9241pegase AC: none of 28), and it misses
+    O3's bar on 13 of 46 AC cases.
+  - **The SCOPF needs it most:** larger and more nonconvex problems, thousands of warm starts per
+    scenario, and complementarity in the contingency response (S4) that makes them degenerate.
+- **Builds on:**
+  - **Goal 5's pieces,** today options of the predictor-corrector method: Wächter and Biegler's
+    filter line search with second-order corrections and feasibility restoration, Nocedal,
+    Wächter and Waltz's adaptive barrier, and the inertia correction (Algorithm IC, #58).
+  - **The pivoted multifrontal LDLᵀ** (#57), whose inertia Ipopt's method requires.
+  - **The KKT residuals** (`kkt_residuals`), and the surveys' bars (O3's, the GO surveys').
+- **What Ipopt has beyond those,** to weigh when planned (from Wächter and Biegler, *Math.
+  Program.*, 2006, and Ipopt's options documentation):
+  - one Newton step per iteration, globalized by the filter, rather than a predictor-corrector
+    pair, with Mehrotra's probing only for LPs and QPs
+  - scaling of the objective and constraints by their gradients at the start
+  - bounds relaxed slightly (`bound_relax_factor`) and pushed into the interior (`bound_push`,
+    `bound_frac`, and the warm start's own constants)
+  - an "acceptable" termination after several iterations at a looser tolerance, the watchdog,
+    and tiny-step detection
+- **Coarse plan:**
+  - **A method of its own** in `ybus_ipm`, beside `mips` and `mehrotra`, sharing their problem
+    and constraint types and the KKT layer, so the OPFs take it as a third `OpfSolver`.
+  - **Measured** on MIPS's test problems, then the 73-case OPF survey and the GO survey, cold and
+    warm, beside MIPS and the predictor-corrector method.
+  - **Compared with Ipopt itself** on the same problems, built locally (it's EPL-2.0, with MUMPS
+    or HSL beneath), as goal 2 compares with other libraries, and not a dependency.
+  - **As a default** only by a rule written before its survey. MIPS's default stays MATPOWER's,
+    bit for bit; the `scopf` module may choose otherwise.
+- **Open questions:**
+  - **Build or bind:** an implementation of our own, or an optional binding to Ipopt as a
+    solver. A binding brings a C++ and Fortran build and a license to weigh. Our own keeps the
+    KKT layer, the LDLᵀ and goal 6's GPU path in reach.
+  - **How it relates to the predictor-corrector method:** a new method, or the
+    predictor-corrector method with its corrector turned off and goal 5's filter on.
+  - **The warm start:** interior-point warm starts are weak in general, Ipopt's included, so
+    how warm starts are judged here needs a rule of its own, as goal 5 left.
+  - **MadNLP,** a Julia solver in Ipopt's style with GPU support, as a second reference
+    alongside goal 6.
+
 ## Order
 
 Goal 4's parser and goal 3's DC SCOPF can follow the optimization roadmap's phases O3 and O4,
@@ -249,4 +303,6 @@ the API settles; goal 2 follows it. Goal 5 is independent of the others; the AC 
 benefit from it, since its problems are larger and more nonconvex than the OPF's. Goal 6 is
 independent too, but it touches the same KKT systems as goal 5's line search and the inertia
 correction, so the two are best planned with each other in view. The AC SCOPF's larger KKT
-systems are where a GPU would gain the most.
+systems are where a GPU would gain the most. Goal 7 builds on goal 5 and feeds goal 3's AC
+SCOPF; until it lands, the OPFs fall back from MIPS to the predictor-corrector method by default
+(`ScopfChecklist.md`, S1).

@@ -260,6 +260,103 @@ discrete switching for voltage control is a power flow control loop. Discrete st
       predictor-corrector stay as they were.
 - [ ] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
       CHANGELOG entry for 0.6.0.
+      - **First run (2026-12-24), `target/go-survey-s1.csv`:** items 1 to 3 met, item 4
+        missed. AC base failures fell from 42 to 12, contingency bases from 41 to 9, and
+        outages from 40 to 9, mostly Network 05's. But 4 AC bases and 1 contingency base that
+        converged before now fail: bundle 2's Offline Network 07 scenarios 1 and 18, its
+        Real-Time Network 07 scenario 1, and bundle 1's Real-Time Network 10 scenario 2 (AC
+        base and contingency base). Each converges with `Fixed` and with the predictor-corrector
+        method. None has marginal ties.
+      - **The cause: MIPS, not the model** (diagnosed 2026-12-24, by a throwaway example).
+        - **Network 07:** MIPS reaches a feasible, complementary point near the optimum, then
+          its gradient condition sticks at 4e-6 to 9e-6, above its 1e-6 tolerance, with steps
+          of about 1e-6. The 201 costless shunts leave flat directions: on the
+          predictor-corrector method's solution, 94 sit inside their ranges where the reactive
+          price is about 0, and 59 at a limit with a multiplier under 1e-3. Widening every range
+          by 1e-4 to 1 MVAr converges or stalls with no pattern, so the cause is the
+          conditioning, not a particular range. The predictor-corrector method converges in 36
+          iterations (1.2 s, against MIPS's 24 s).
+        - **Real-Time Network 10 scenario 2:** MIPS collapses at iteration 15, its feasibility
+          condition stuck at 4e-4, as the old Offline failures did. Started with the shunts at 0
+          it converges, and at BINIT or the midpoints it doesn't, so it's the path. The
+          predictor-corrector method converges in 36 iterations, its contingency base and
+          outage too.
+      - **Decided (2026-12-24): a solver fall-back** (below), with the bar unchanged, then the
+        survey run again.
+- [ ] **A solver fall-back:** when the OPF's solver ends without converging, the OPF solves
+      again with a second solver, the predictor-corrector method by default, and says which
+      produced the result. Planned 2026-12-24, from the first run above.
+
+      **Why a fall-back, and why this order.** On the 73-case OPF survey
+      ([`line-search-2026-11-22.md`](benchmarks/line-search-2026-11-22.md)) the
+      predictor-corrector method converges on every case MIPS does, and on 3 more AC and 5 more
+      DC, in a median 0.48× MIPS's time on AC and 0.59× on DC. On the GO survey it converges
+      on 6 of the 12 AC failures left, all 4 regressions among them. But it misses O3's bar on
+      13 of the 46 AC cases both converge on, mostly reactive prices (up to 9.4e-3 relative),
+      and its warm starts fail where cold ones converge (case9241pegase's AC outages: none of
+      28). So MIPS stays first, and a converged MIPS solve stays MATPOWER's, bit for bit. Making
+      the predictor-corrector method first was weighed and left to the `scopf` module, which
+      isn't bound to MATPOWER: the option takes any `OpfSolver`, so either order can be set.
+      A more robust solver in Ipopt's style is long-term goal 7.
+
+      **How others do it.** MATPOWER, pandapower and PowerModels run one solver and report its
+      failure. Gurobi's and CPLEX's concurrent methods run barrier and simplex together, and
+      take the first to finish. Knitro has a mode that runs several algorithms. A sequential
+      retry is the simplest of these, and costs nothing where the first solver converges.
+
+      **Decisions** (decided with the maintainer, 2026-12-24):
+      - [x] **Whether it's on by default.** Decided: on, as `IdenticalGenerators::Tied` and
+            `SwitchedShunts::Continuous` were, with `None` the opt-out. A solve MIPS fails
+            returns the predictor-corrector method's result instead. Converged results don't
+            change, but failures do, so the 72-case snapshot's failed cases change. Off, with
+            the default MATPOWER's, failures included, and the surveys and the `scopf` module
+            turning it on, was the alternative.
+      - [x] **The option's shape.** Decided: `fallback: Option<OpfSolver>` on `AcOpfOptions`
+            and `DcOpfOptions`, `Some` of the `mehrotra()` preset's solver by default. It takes
+            any solver, so either order can be set, and the `scopf` module can put the
+            predictor-corrector method first. An enum naming the fall-back, fixed to one order
+            and one configuration, was the alternative.
+      - [x] **How the fall-back starts.** Decided: always cold, whatever the first solve's
+            start, since the predictor-corrector method's warm starts fail where cold ones
+            converge. That also covers a warm start that fails, part of
+            `OptimizationChecklist.md`'s warm-start fall-back. The same start as the first
+            solve's was the alternative.
+      - [x] **How the solution reports it.** Decided: a field on `AcOpfSolution` and
+            `DcOpfSolution` holding the first attempt's `Solution` (its status, iterations and
+            history), `None` when no fall-back ran, with `solver` the result's own. Possible
+            without a break since the solutions are `#[non_exhaustive]` (0.6.0).
+            `solver.history`'s variant alone, which says which solver ran but drops the failed
+            attempt, was the alternative.
+
+      **Settled by the scope:** a refused problem (an `Err`) isn't retried, only a solve that
+      ends without converging (`MaxIterations` or `NumericalFailure`). The `mehrotra()` presets
+      have no fall-back (`None`), so their results stay what the earlier surveys record, and
+      the GO survey's diagnosis still reruns the predictor-corrector method alone. The batch, outage and
+      warm-start entry points get it through their options. A warm start that converges
+      slowly isn't caught: that's still `OptimizationChecklist.md`'s warm-start fall-back,
+      which this covers only for a warm start that fails.
+
+      **Items** (after the decisions):
+      - [ ] **The option** in both OPFs' options, `Default`, `mehrotra()`, and the docs.
+      - [ ] **The retry** in `AcOpfModel::solve_from` and `DcOpfModel::solve_from`, after the
+            first solve and before the results are read onto the case's tables.
+      - [ ] **The report** on both solutions.
+      - [ ] **Tests:** a solve forced to fail (MIPS with `max_it` 2) returns the fall-back's
+            converged result, and reports the first attempt; with the fall-back off, it returns
+            the failure as today; a converged solve is identical with and without it, bit for
+            bit; a refused problem isn't retried; a warm start that fails falls back as decided.
+            The MATPOWER reference tests and the 72-case snapshot, with the failed cases' changes
+            listed in the commit.
+      - [ ] **The C interface:** a setter and getter for the fall-back on both options handles,
+            and a getter for the first attempt's status, as new functions (the ABI policy).
+      - [ ] **The survey's tool:** a column per solve for the solver that produced the result,
+            and the first attempt's outcome and iterations. The diagnosis's predictor-corrector
+            rerun stays, for solves that fail both.
+      - [ ] **The CHANGELOG** for 0.6.0: Added (the option and the report), and Changed (a
+            solve MIPS fails now returns the predictor-corrector method's result by default).
+
+      Then the survey runs again, under the bar above, with the number of fall-backs recorded
+      per network.
 
 **Left out:** the C interface (FFI phase F7 can expose the list and the solution's values).
 

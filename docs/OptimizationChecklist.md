@@ -1398,6 +1398,9 @@ Each solve now starts cold, rebuilding its problem and starting from the same po
   GO Network 01's 60 generator outages warm-started at 1e-6 take a median 54.5 iterations,
   up to 130 of MIPS's 150, against 31 cold and 30.5 warm at 1e-4. They're slower than cold in
   50 of 60, so a fall-back should also cover a warm start that's converging slowly.
+  **Partly covered (planned 2026-12-24,** `ScopfChecklist.md`, S1's solver fall-back): a solve
+  that fails, warm or cold, is solved again cold by the predictor-corrector method by default.
+  A warm start that converges slowly, and a cold MIPS retry, are still this item's.
 - **The warm-start section is otherwise complete.** Left for later is a shift relative to the
   problem (PR C), which both surveys' tools can measure.
 
