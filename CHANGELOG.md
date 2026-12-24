@@ -11,21 +11,27 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 ## [Unreleased]
 
-## [0.4.3](https://github.com/slitchfield/ybus/compare/v0.4.2...v0.4.3) - 2026-12-24
+## [0.5.0](https://github.com/slitchfield/ybus/compare/v0.4.2...v0.5.0) - 2026-12-24
 
-### Other
-
-- Close goal 4, and bring the docs up to date
-- Record ties and failed warm starts in the GO survey
-- Add the GO survey: the go_survey example and scripts/benchmark-go.sh
-- Satisfy clippy 1.100's needless_range_loop in the ties test
-- Tie identical generators in the OPF, and add a tie analysis
-- Cross-check GoInstance against GO's own reader, data.py: everything agrees
-- Read a whole GO instance into GoInstance, from its paths or a scenario folder
-- Rename case/go/con.rs to contingency.rs, a name Windows allows
-- Read GO case.con files into Contingencies, and map them onto outages
-- Read GO case.inl files into RawParticipation, and resolve the factors
-- Make MIPS's default warm_shift 1e-6
+The GO Competition Challenge 1 reader's last step (`docs/GoParserChecklist.md`, goal 4,
+phase G5), which completes it: the participation factors from `case.inl`, the contingencies
+from `case.con`, and `GoInstance`, a whole instance read and checked together. Also two
+changes to the OPF's defaults, found by the survey that closed the goal.
+- **Why a minor release:** cargo-semver-checks reports the API changes as compatible, but two
+  defaults change results for the same input, which the check can't see:
+  - **The OPF ties identical generators' outputs.** On a case with identical units at one
+    bus, the solver's path and iterations differ, and solves that failed may converge. A case
+    without them solves exactly as before.
+  - **MIPS's default `warm_shift` is 1e-6,** from 1e-4, which changes every warm-started solve
+    with the default options. Cold starts are unchanged.
+- **Checked** in all 240 scenarios of the GO data:
+  - **By the tests CI runs:** each reads, and its counts match ones taken independently.
+  - **Against the competition's own reader, `data.py`,** locally: every generator's cost and
+    participation factor, and every contingency, agree.
+  - **By a survey** (`docs/benchmarks/go-c1-reader-2026-12-24.md`): every DC OPF converges, and
+    every AC OPF failure is diagnosed.
+- **`ybus_sparse` and `ybus_cuda`** are unchanged apart from their READMEs, released at the
+  shared version.
 
 ### Added
 
