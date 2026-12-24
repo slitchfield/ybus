@@ -130,9 +130,10 @@ fn main() -> Result<(), PowerflowError> {
 
 - **Strict:** a field the format doesn't allow, a record that doesn't fit the others, and a
   file without its terminator are errors naming the file and the line.
-- **What the `Case` can't hold:** Challenge 1's switched shunts are continuous. The `Case`
-  keeps each with its range (`Case::switched_shunt`), but the OPFs hold each at its initial
-  susceptance (BINIT) for now. Its limits are the base case's;
+- **Switched shunts** are kept apart (`Case::switched_shunt`), each with its range. The AC
+  OPF chooses each one's susceptance within it, as Challenge 1 does (`SwitchedShunts`, which
+  can hold each at its initial susceptance instead), while the power flows hold it there.
+- **What the `Case` can't hold:** its limits are the base case's;
   `GoInstance::contingency_case` gives the emergency ratings and voltage limits. Challenge 1's
   penalties on overloads and its participation-factor response aren't modelled, so these OPFs
   aren't its SC-ACOPF.

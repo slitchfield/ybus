@@ -6,9 +6,11 @@
 //!   prepared for the solver as `opf_setup` and `makeAy` prepare them.
 //! - [`dc`]: the DC optimal power flow ([`dc::dc_opf`]), as `rundcopf` computes it with MIPS.
 //! - [`ac`]: the AC optimal power flow ([`ac::ac_opf`]), as `runopf` computes it with MIPS.
+//!   Its switched shunts, which MATPOWER's format doesn't have, are variables by default
+//!   ([`SwitchedShunts`]).
 //! - [`ties`]: identical generators, whose outputs the OPF ties equal by default
-//!   ([`IdenticalGenerators`]), its one departure from MATPOWER's problem, and the tie analysis
-//!   of a failed solve.
+//!   ([`IdenticalGenerators`]), its one departure from MATPOWER's problem on MATPOWER's cases,
+//!   and the tie analysis of a failed solve.
 //!
 //! The solvers' types this module's API names are re-exported here, from their options
 //! ([`MipsOptions`], [`MehrotraOptions`], [`KktFactorization`]) to their results ([`Solution`],
@@ -42,6 +44,7 @@ use ybus_ipm::start::Start;
 pub use ybus_ipm::start::WarmStart;
 use ybus_sparse::compressed_matrix::CsrMatrix;
 
+pub use self::ac::SwitchedShunts;
 pub use self::ties::IdenticalGenerators;
 use self::ties::Tie;
 use crate::case::{BusType, Case};
@@ -141,6 +144,8 @@ pub(crate) enum Key {
     Segment(usize, bool, usize),
     /// A dispatchable load's power factor
     PowerFactor(usize),
+    /// A switched shunt's susceptance (AC), by its row of `Case::switched_shunt`
+    Shunt(usize),
     /// An identical generator's tie to its group's lead, of its real and (AC) reactive output,
     /// by the member's row ([`ties`])
     TieP(usize),

@@ -159,6 +159,17 @@ with V², and that's why it didn't rescue scenario 2.
       fields. Nothing outside `ybus_powerflow`'s own source builds them by struct literal: not
       its tests, examples or the C interface. Marking the solutions only, or neither, were the
       alternatives.
+- [x] **Decide how a kept model gets the option** (found while building it, and decided
+      2026-12-24). The option changes the model's structure: under `Fixed` the shunts are in
+      Ybus and there are no variables, and under `Continuous` they're out of Ybus with a
+      variable each, so the kept plans and KKT pattern differ. Decided: chosen at build, as
+      PowerModels and JuMP fix a model's structure when it's built.
+      `AcOpfModel::with_options(case, &options)` builds for the options' `switched_shunts`,
+      `AcOpfModel::new` for the default, and a solve with options that choose otherwise is
+      refused with a new `PowerflowError::OptionsMismatch`. The batches build with their
+      options. Building each mode's problem lazily on its first solve (a model holding two,
+      and `map_start` needing a mode), and `Fixed` as equal bounds in one model shape (no
+      longer today's results bit for bit) were the alternatives.
 
 **Settled by the scope above:** the power flows keep each shunt fixed at BINIT, since PSS/E's
 discrete switching for voltage control is a power flow control loop. Discrete steps
@@ -180,24 +191,37 @@ discrete switching for voltage control is a power flow control loop. Discrete st
       result: a test checks that a switched shunt stamps Ybus and B″ exactly as the same
       susceptance in `bs_mvar` does. The GO survey's shunt relaxation now takes the shunt out
       of service rather than subtracting BINIT.
-- [ ] **The option:** `SwitchedShunts`, in `AcOpfOptions`, `Default` and `mehrotra()`,
+- [x] **The option:** `SwitchedShunts`, in `AcOpfOptions`, `Default` and `mehrotra()`,
       re-exported from `opf`, reaching the batch and warm-start entry points through their
       options. `Fixed` stamps BINIT as the power flows do.
-- [ ] **The AC OPF's variables:** with `Continuous`, one susceptance per in-service shunt,
-      after the existing variables so a case without shunts keeps MATPOWER's layout bit for
-      bit, bounded by its range, and not stamped into Ybus. A cold start at BINIT, clamped into
-      the range. A layout `Key` per shunt, so `map_start` carries it across outages.
-- [ ] **The balance and its derivatives** (`opf/derivatives.rs`): the reactive balance gains
-      `b_k·Vm_i²`; the Jacobian `2·b_k·Vm_i` (by Vm) and `Vm_i²` (by b); the Hessian
-      `2·b_k·λq_i` on the Vm diagonal and `2·Vm_i·λq_i` across Vm and b. Through the kept
-      evaluation plans, their parallel form and the kept KKT patterns. Tested against finite
-      differences on a small case with shunts.
-- [ ] **The pattern and the results:** `AcOpfModel::check_patterns` takes the set of in-service
-      shunts and the option as part of the pattern. `AcOpfSolution` gains each shunt's MVAr and
-      its bound multipliers (BINIT under `Fixed`).
-- [ ] **Tests:** a hand-built case whose optimum needs a shunt inside its range; `Fixed`
-      reproducing today's results on GO cases; the MATPOWER reference cases bit for bit; a
-      warm start across an outage that keeps a shunt.
+- [x] **The AC OPF's variables:** with `Continuous`, one susceptance per in-service shunt at a
+      connected bus, after the existing variables so a case without shunts keeps MATPOWER's
+      layout bit for bit, bounded by its range, and not stamped into Ybus. A cold start at
+      BINIT, moved into the range. A layout `Key` per shunt, so `map_start` carries it across
+      outages.
+- [x] **The balance and its derivatives:** the mismatch `Qmis` gains `−b_k·Vm_i²`; its
+      Jacobian `−2·b_k·Vm_i` (by Vm) and `−Vm_i²` (by b); the Hessian `−2·b_k·λq_i` on the Vm
+      diagonal and `−2·Vm_i·λq_i` across Vm and b. (The plan had the injection's signs; the
+      mismatch's are its negatives.) In `opf/ac.rs`'s problem, not `opf/derivatives.rs`,
+      since they're per shunt rather than per bus or branch: appended after the existing
+      entries of the kept Jacobian and Hessian assemblies, which sum them into the diagonal,
+      so the planned and direct Hessians stay identical, bit for bit. Tested against finite
+      differences, and the test fails with a sign flipped.
+- [x] **The pattern and the results:** a kept model refuses a case whose switched shunts'
+      buses, statuses or number differ (`TopologyMismatch`, table `switched_shunt`), and
+      options that choose another mode (`OptionsMismatch`). `AcOpfSolution` gains each
+      shunt's MVAr (`switched_bs_mvar`, the held setting under `Fixed`) and its range's
+      multipliers (`mu_bmin`, `mu_bmax`).
+- [x] **Tests** (`tests/opf_switched_shunts_test.rs`): a hand-built case whose optimum puts a
+      shunt inside its range, below the fixed shunt's cost, with its bus's balance checked;
+      a range that binds, priced; `Fixed` reproducing the shunt folded into `bs_mvar` bit for
+      bit, with both solvers; cases without shunts identical in both modes, and the MATPOWER
+      reference tests unchanged; out-of-service and isolated shunts left out; the model's
+      option and pattern checks; a warm start across an outage that keeps a shunt. On the GO
+      data (`go_opf_data_test.rs`), bundle 1's offline Network 01, with 17 switched shunts:
+      `Fixed` exactly as the shunts folded into `bs_mvar`, as `to_case` folded them before,
+      and `Continuous` converging no costlier. These five items landed in one commit: apart,
+      each either changes nothing or doesn't build.
 - [ ] **The survey:** the GO survey's AC items rerun, under a bar written first. Expected from
       the BINIT test: Offline Network 10's scenarios 2 to 4 converge. Recorded in
       `docs/benchmarks/`, with the CHANGELOG entry for 0.6.0.

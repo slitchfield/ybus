@@ -21,11 +21,25 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   status, setting and the range it can be set to, which an OPF will be able to choose within.
   Empty for a MATPOWER case. `Case::validate` checks each one's bus. The AC power flow and AC
   OPF hold each in-service one at its setting, as part of its bus's shunt.
+- **`SwitchedShunts`, in `AcOpfOptions`** (goal 3, phase S1): with `Continuous`, the default,
+  the AC OPF makes each in-service switched shunt a variable, its susceptance chosen within its
+  range and adding `b·Vm²` to its bus's reactive power, as Challenge 1's formulation does.
+  `Fixed` holds each at its setting, as before. `AcOpfSolution` reports each one's susceptance
+  (`switched_bs_mvar`) and its range's multipliers (`mu_bmin`, `mu_bmax`). A case without
+  switched shunts, every MATPOWER case, solves exactly as before.
+- **`AcOpfModel::with_options`,** a model built for the options' `switched_shunts`, which
+  decides its structure. `AcOpfModel::new` builds for the default, and a solve with options
+  that choose otherwise is refused with the new `PowerflowError::OptionsMismatch`. A kept
+  model also refuses a case whose switched shunts' buses, statuses or number differ, with
+  `TopologyMismatch`.
 
 ### Changed
 
 #### `ybus_powerflow`
 
+- **The AC OPF's results change for GO cases with switched shunts,** which are now variables
+  by default (see `SwitchedShunts` above). `SwitchedShunts::Fixed` gives the earlier results,
+  bit for bit.
 - **Breaking: `Case`, `AcOpfSolution` and `DcOpfSolution` are `#[non_exhaustive]`** (goal 3,
   `docs/ScopfChecklist.md` phase S1), so later fields don't break code again. Code outside the
   crate can no longer build them by struct literal, or match them without `..`. Build a case

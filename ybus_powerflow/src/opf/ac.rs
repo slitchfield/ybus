@@ -5,14 +5,18 @@
 //! (isolated buses, and generators and branches that are out of service or touch one, are left
 //! out):
 //!
-//! - **Variables** `x = [Va, Vm, Pg, Qg, y]`: the connected buses' angles (rad) and voltage
+//! - **Variables** `x = [Va, Vm, Pg, Qg, y, b]`: the connected buses' angles (rad) and voltage
 //!   magnitudes (p.u.), the in-service generators' real and reactive outputs (p.u.), and one
 //!   helper variable per piecewise linear cost. Every bus of type REF has its angle fixed at the
 //!   case's by equal bounds (no `bustypes`), each magnitude is bounded by `Vmin` and `Vmax`, and
-//!   each output by its limits.
+//!   each output by its limits. Then, not MATPOWER's: `b`, the susceptance (p.u.) of each
+//!   switched shunt in service at a connected bus, bounded by its range, unless the options'
+//!   `switched_shunts` is [`SwitchedShunts::Fixed`], which holds each at its setting in Ybus,
+//!   as part of its bus's shunt. A case read from a MATPOWER file has none.
 //! - **Nonlinear equalities** `Pmis` and `Qmis`: the real and imaginary parts of the power
 //!   balance `V ∘ conj(Ybus V) − Cg (Pg + jQg) + (Pd + jQd)/baseMVA = 0`, constant-power loads
-//!   (MATPOWER's default, with no voltage-dependent loads).
+//!   (MATPOWER's default, with no voltage-dependent loads), less `j·b·Vm²` at each switched
+//!   shunt variable's bus.
 //! - **Nonlinear inequalities** `Sf` and `St`: the squared apparent power at each end of the
 //!   branches with `0 < |rate_a| < 1e10` (MATPOWER tests `rate_a ≠ 0`), at most
 //!   `(rate_a/baseMVA)²` (`opf.flow_lim = 'S'`).
@@ -35,6 +39,8 @@
 //!
 //! [`mips`]: ybus_ipm::mips::mips
 //! [`mehrotra`]: ybus_ipm::mehrotra::mehrotra
+
+use std::collections::HashMap;
 
 use ybus_ipm::kkt::KktFactorization;
 use ybus_ipm::mehrotra::{mehrotra_from, MehrotraOptions};
@@ -73,6 +79,32 @@ pub struct AcOpfOptions {
     /// Whether identical generators' outputs are tied equal ([`IdenticalGenerators::Tied`],
     /// the default) or left as MATPOWER leaves them (see [`crate::opf::ties`])
     pub identical_generators: IdenticalGenerators,
+    /// Whether the case's switched shunts are variables ([`SwitchedShunts::Continuous`], the
+    /// default) or held at their settings. It decides the model's structure, so a kept model is
+    /// built for it ([`AcOpfModel::with_options`]).
+    pub switched_shunts: SwitchedShunts,
+}
+
+/// How the AC OPF treats a case's switched shunts ([`Case::switched_shunt`]), which only cases
+/// read from PSS/E data, such as the GO Competition's, have.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SwitchedShunts {
+    /// Each in-service switched shunt at a connected bus is a variable, its susceptance `b`,
+    /// bounded by its range ([`SwitchedShunt::bmin_mvar`] and
+    /// [`bmax_mvar`](crate::case::SwitchedShunt::bmax_mvar)) and adding `b·Vm²` to its bus's reactive
+    /// injection, as the GO Competition's Challenge 1 formulation has it (its equations 37 and
+    /// 49). The default. A case without switched shunts solves exactly as with `Fixed`.
+    ///
+    /// [`SwitchedShunt::bmin_mvar`]: crate::case::SwitchedShunt::bmin_mvar
+    /// [`SwitchedShunt`]: crate::case::SwitchedShunt
+    #[default]
+    Continuous,
+    /// Each is held at its setting ([`SwitchedShunt::bs_mvar`]), as part of its bus's shunt,
+    /// as the power flows hold it and as MATPOWER's `psse2mpc` folds it into the bus's BS.
+    ///
+    /// [`SwitchedShunt::bs_mvar`]: crate::case::SwitchedShunt::bs_mvar
+    Fixed,
 }
 
 impl Default for AcOpfOptions {
@@ -83,6 +115,7 @@ impl Default for AcOpfOptions {
         AcOpfOptions {
             solver: OpfSolver::Mips(mips),
             identical_generators: IdenticalGenerators::Tied,
+            switched_shunts: SwitchedShunts::Continuous,
         }
     }
 }
@@ -103,6 +136,7 @@ impl AcOpfOptions {
         AcOpfOptions {
             solver: OpfSolver::Mehrotra(mehrotra),
             identical_generators: IdenticalGenerators::Tied,
+            switched_shunts: SwitchedShunts::Continuous,
         }
     }
 }
@@ -156,6 +190,14 @@ pub struct AcOpfSolution {
     /// The multipliers of each branch's angle difference limits ($/degree)
     pub mu_angmin: Vec<f64>,
     pub mu_angmax: Vec<f64>,
+    /// Each switched shunt's susceptance, as the MVAr it injects at 1.0 p.u. voltage: the
+    /// solution's under [`SwitchedShunts::Continuous`], and under `Fixed` the setting the
+    /// model holds. 0.0 for one out of service or at an isolated bus.
+    pub switched_bs_mvar: Vec<f64>,
+    /// The multipliers of each switched shunt's lower and upper susceptance limits
+    /// ($/MVAr-hr), 0.0 under [`SwitchedShunts::Fixed`]
+    pub mu_bmin: Vec<f64>,
+    pub mu_bmax: Vec<f64>,
     /// The total cost ($/hr)
     pub objective: f64,
     /// How the solver ended
@@ -167,8 +209,9 @@ pub struct AcOpfSolution {
     /// [`kkt_residuals`]: one measure for either
     /// solver
     pub residuals: KktResiduals,
-    /// The solver's own result, on the model's variables `[Va, Vm, Pg, Qg, y]` and
-    /// constraints, with each iteration's record
+    /// The solver's own result, on the model's variables `[Va, Vm, Pg, Qg, y, b]` (`b` the
+    /// switched shunts' susceptances, under [`SwitchedShunts::Continuous`]) and constraints,
+    /// with each iteration's record
     pub solver: Solution,
 }
 
@@ -179,12 +222,16 @@ impl AcOpfSolution {
     }
 }
 
-/// The AC OPF's objective and nonlinear constraints over `x = [Va, Vm, Pg, Qg, y]`, for MIPS.
+/// The AC OPF's objective and nonlinear constraints over `x = [Va, Vm, Pg, Qg, y, b]`, for
+/// MIPS.
 #[derive(Clone)]
 struct AcOpfProblem {
     nb: usize,
     ng: usize,
     ny: usize,
+    /// Each switched shunt variable's bus (internal), parallel to `b`: none under
+    /// `SwitchedShunts::Fixed`
+    shunt_buses: Vec<usize>,
     ybus: CsrMatrix<C64>,
     identity: CsrMatrix<C64>,
     /// The limited branches' from-end and to-end incidence (`Cf`, `Ct`) and admittance rows
@@ -242,6 +289,8 @@ impl ConstraintPlans {
         for (row, col) in [(0, 0), (0, nb), (nb, 0), (nb, nb)] {
             triplets.extend(block.iter().map(|(i, j, v)| (row + i, col + j, v)));
         }
+        // Then the switched shunts' entries, which sum into the ∂Q/∂Vm block's diagonal
+        triplets.extend(problem.shunt_jacobian().map(|(i, j)| (i, j, 1.0)));
         let (dg, dg_map) = CsrMatrix::from_triplets_mapped(2 * nb, problem.nx(), triplets)
             .expect("indices in range");
         let nl2 = problem.flow_max.len();
@@ -326,9 +375,17 @@ impl HessianPlans {
                 bus_from_to,
             }
         });
-        // widen's triplets, in its order: the costs' entries, then the voltage block's
+        // widen's triplets, in its order: the costs' entries, then the voltage block's, then
+        //   the switched shunts', which sum into the magnitudes' diagonal
         let mut triplets = problem.cost_hessian();
         triplets.extend(voltage.iter());
+        let ones = vec![1.0; problem.nb];
+        triplets.extend(
+            problem
+                .shunt_hessian(&vec![1.0; problem.nx()], &ones)
+                .into_iter()
+                .map(|(i, j, _)| (i, j, 1.0)),
+        );
         let (widened, widen) =
             CsrMatrix::from_triplets_mapped(problem.nx(), problem.nx(), triplets)
                 .expect("indices in range");
@@ -345,7 +402,53 @@ impl HessianPlans {
 
 impl AcOpfProblem {
     fn nx(&self) -> usize {
+        self.b() + self.shunt_buses.len()
+    }
+
+    /// The first switched shunt variable's column, after `y`
+    fn b(&self) -> usize {
         2 * self.nb + 2 * self.ng + self.ny
+    }
+
+    /// The switched shunts' entries in the reactive power balance, `−b·Vm²` at each one's bus:
+    /// for each, its row and columns, by its bus's magnitude and by its susceptance, in
+    /// `ConstraintPlans::new`'s order
+    fn shunt_jacobian(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let (nb, b) = (self.nb, self.b());
+        self.shunt_buses
+            .iter()
+            .enumerate()
+            .flat_map(move |(k, &i)| [(nb + i, nb + i), (nb + i, b + k)])
+    }
+
+    /// The values at `x` of `shunt_jacobian`'s entries: `−2·b·Vm` and `−Vm²`
+    fn shunt_jacobian_values<'a>(&'a self, x: &'a [f64]) -> impl Iterator<Item = f64> + 'a {
+        let (nb, b) = (self.nb, self.b());
+        self.shunt_buses
+            .iter()
+            .enumerate()
+            .flat_map(move |(k, &i)| {
+                let vm = x[nb + i];
+                [-2.0 * x[b + k] * vm, -(vm * vm)]
+            })
+    }
+
+    /// The switched shunts' entries in the Lagrangian Hessian, from `λq·(−b·Vm²)`, at `x` with
+    /// the reactive balances' multipliers `lam_q`: `−2·b·λq` on the magnitude's diagonal, and
+    /// `−2·Vm·λq` across the magnitude and the susceptance, both ways
+    fn shunt_hessian(&self, x: &[f64], lam_q: &[f64]) -> Vec<(usize, usize, f64)> {
+        let (nb, b) = (self.nb, self.b());
+        let mut entries = Vec::with_capacity(3 * self.shunt_buses.len());
+        for (k, &i) in self.shunt_buses.iter().enumerate() {
+            let (vm, cross) = (nb + i, b + k);
+            let across = -2.0 * x[vm] * lam_q[i];
+            entries.extend([
+                (vm, vm, -2.0 * x[cross] * lam_q[i]),
+                (vm, cross, across),
+                (cross, vm, across),
+            ]);
+        }
+        entries
     }
 
     fn voltages(&self, x: &[f64]) -> Vec<C64> {
@@ -373,21 +476,6 @@ impl AcOpfProblem {
             .iter()
             .enumerate()
             .flat_map(move |(k, &b)| [(b, pg + k, -1.0), (nb + b, qg + k, -1.0)])
-    }
-
-    /// Places `block` (rows × 2nb, over `[Va, Vm]`) at row offset `row` of a matrix with `rows`
-    /// rows and `nx` columns, adding `extra` entries.
-    fn widen(
-        &self,
-        rows: usize,
-        blocks: &[(&CsrMatrix<f64>, usize, usize)],
-        extra: impl IntoIterator<Item = (usize, usize, f64)>,
-    ) -> CsrMatrix<f64> {
-        let mut triplets: Vec<(usize, usize, f64)> = extra.into_iter().collect();
-        for &(block, row, col) in blocks {
-            triplets.extend(block.iter().map(|(i, j, v)| (row + i, col + j, v)));
-        }
-        CsrMatrix::from_triplets(rows, self.nx(), triplets).expect("indices in range")
     }
 
     /// `Σ ½ Q p² + c p + k` over `costs` at `p`, its gradient into `gradient` from `offset`, as
@@ -440,8 +528,9 @@ impl Problem for AcOpfProblem {
         if let Some(reactive) = &self.reactive {
             f += Self::cost(reactive, &x[qg..y], &mut gradient, qg);
         }
-        f += x[y..].iter().sum::<f64>();
-        gradient[y..].fill(1.0);
+        let b = self.b();
+        f += x[y..b].iter().sum::<f64>();
+        gradient[y..b].fill(1.0);
         (f, gradient)
     }
 
@@ -492,6 +581,11 @@ impl Problem for AcOpfProblem {
         for (k, &b) in self.gen_buses.iter().enumerate() {
             mismatch[b] -= C64::new(x[pg + k], x[qg + k]);
         }
+        let b = self.b();
+        for (k, &i) in self.shunt_buses.iter().enumerate() {
+            let vm = x[nb + i];
+            mismatch[i].im -= x[b + k] * vm * vm;
+        }
         out.g.clear();
         out.g.extend(
             mismatch
@@ -507,6 +601,7 @@ impl Problem for AcOpfProblem {
             .chain(dvm.iter().map(|s| s.re))
             .chain(dva.iter().map(|s| s.im))
             .chain(dvm.iter().map(|s| s.im))
+            .chain(self.shunt_jacobian_values(x))
             .collect();
         refill(&mut out.dg, &plans.dg, &plans.dg_map, &values);
 
@@ -549,8 +644,8 @@ impl Problem for AcOpfProblem {
         out: &mut CsrMatrix<f64>,
     ) {
         let v = self.voltages(x);
-        if !self.planned_lagrangian_hessian(&v, &multipliers, cost_mult, out) {
-            *out = self.direct_lagrangian_hessian(&v, &multipliers, cost_mult);
+        if !self.planned_lagrangian_hessian(x, &v, &multipliers, cost_mult, out) {
+            *out = self.direct_lagrangian_hessian(x, &v, &multipliers, cost_mult);
         }
     }
 }
@@ -575,12 +670,13 @@ impl AcOpfProblem {
     /// `HessianPlans`)
     fn planned_lagrangian_hessian(
         &self,
+        x: &[f64],
         v: &[C64],
         multipliers: &NonlinearMultipliers<'_>,
         cost_mult: f64,
         out: &mut CsrMatrix<f64>,
     ) -> bool {
-        self.planned_lagrangian_hessian_values(v, multipliers, cost_mult)
+        self.planned_lagrangian_hessian_values(x, v, multipliers, cost_mult)
             .map(|values| {
                 let plans = self.hessian.as_ref().expect("made with the problem");
                 refill(out, &plans.widened, &plans.widen, &values);
@@ -592,6 +688,7 @@ impl AcOpfProblem {
     /// decline
     fn planned_lagrangian_hessian_values(
         &self,
+        x: &[f64],
         v: &[C64],
         multipliers: &NonlinearMultipliers<'_>,
         cost_mult: f64,
@@ -632,6 +729,7 @@ impl AcOpfProblem {
             .into_iter()
             .map(|(_, _, q)| cost_mult * q)
             .chain(voltage.values().iter().copied())
+            .chain(self.shunt_hessian(x, lam_q).into_iter().map(|(_, _, h)| h))
             .collect();
         Some(values)
     }
@@ -639,6 +737,7 @@ impl AcOpfProblem {
     /// The Lagrangian Hessian from the derivative functions, the reference the plans replay
     fn direct_lagrangian_hessian(
         &self,
+        x: &[f64],
         v: &[C64],
         multipliers: &NonlinearMultipliers<'_>,
         cost_mult: f64,
@@ -656,11 +755,16 @@ impl AcOpfProblem {
                 .and_then(|h| h.try_add(&ht))
                 .expect("all 2nb × 2nb");
         }
-        let costs = self
+        // widen's order, the costs' entries then the voltage block's, then the switched
+        //   shunts', as the plans sum them
+        let mut triplets: Vec<(usize, usize, f64)> = self
             .cost_hessian()
             .into_iter()
-            .map(|(i, j, q)| (i, j, cost_mult * q));
-        self.widen(self.nx(), &[(&voltage, 0, 0)], costs)
+            .map(|(i, j, q)| (i, j, cost_mult * q))
+            .collect();
+        triplets.extend(voltage.iter());
+        triplets.extend(self.shunt_hessian(x, lam_q));
+        CsrMatrix::from_triplets(self.nx(), self.nx(), triplets).expect("indices in range")
     }
 }
 
@@ -690,7 +794,7 @@ pub fn ac_opf_with_options(
     case: &Case,
     options: &AcOpfOptions,
 ) -> Result<AcOpfSolution, PowerflowError> {
-    AcOpfModel::new(case)?.solve(case, options)
+    AcOpfModel::with_options(case, options)?.solve(case, options)
 }
 
 /// What an AC OPF reads from its case's values, in the order the checks run: the costs, the
@@ -717,11 +821,13 @@ struct Inputs {
 }
 
 impl Inputs {
+    /// `shunts` are the switched shunts that are variables, by case row.
     fn new(
         case: &Case,
         network: &Network,
         refs: &[usize],
         mode: IdenticalGenerators,
+        shunts: &[usize],
     ) -> Result<Inputs, PowerflowError> {
         let nb = network.bus_rows.len();
         let ng = network.gen_rows.len();
@@ -732,7 +838,8 @@ impl Inputs {
             check_capability_curve(case, row)?;
         }
         let (va, vm, pg, qg, y) = (0, nb, 2 * nb, 2 * nb + ng, 2 * nb + 2 * ng);
-        let nx = 2 * nb + 2 * ng + ny;
+        let b = y + ny;
+        let nx = b + shunts.len();
 
         // The variables' bounds
         let mut xmin = vec![f64::NEG_INFINITY; nx];
@@ -749,6 +856,10 @@ impl Inputs {
             let generator = &case.generator[row];
             (xmin[pg + k], xmax[pg + k]) = (generator.pmin_mw / base, generator.pmax_mw / base);
             (xmin[qg + k], xmax[qg + k]) = (generator.qmin_mvar / base, generator.qmax_mvar / base);
+        }
+        for (k, &row) in shunts.iter().enumerate() {
+            let shunt = &case.switched_shunt[row];
+            (xmin[b + k], xmax[b + k]) = (shunt.bmin_mvar / base, shunt.bmax_mvar / base);
         }
 
         // The linear constraints, block by block: vl, ang, ycon
@@ -819,16 +930,23 @@ impl Inputs {
 ///   coefficients and breakpoints; the buses' voltage limits (`vmin_pu`, `vmax_pu`) and the
 ///   reference angles; and the branches' flow limits (`rate_a_mva`) and angle limits. Which
 ///   generators are identical ([`crate::opf::ties`]) follows from those values on each solve.
+/// - **Read from the case,** under [`SwitchedShunts::Continuous`]: each switched shunt's range
+///   (`bmin_mvar`, `bmax_mvar`), and its setting (`bs_mvar`) for the cold start.
 /// - **Kept from the model:** the topology and the branches' electrical data (`r`, `x`, `b`,
-///   taps and shifts), which make the admittances.
+///   taps and shifts), which make the admittances, with the bus shunts and, under
+///   [`SwitchedShunts::Fixed`], the switched shunts' settings.
 /// - **Refused** with [`PowerflowError::TopologyMismatch`]: a changed topology (as
 ///   [`AcModel::solve`](crate::ac::AcModel::solve) refuses), or a change to which branches are
 ///   limited (`rate_a_mva` becoming 0 or not), which branches have angle limits, which
 ///   generators are dispatchable loads, a piecewise cost's number of points, or which
 ///   generators' quadratic cost coefficients are 0. Each of those fixes a matrix's pattern; a
-///   case that changes one needs a new model.
+///   case that changes one needs a new model. So does a switched shunt's bus or status, or the
+///   number of switched shunts.
+/// - **Built for** the options' [`switched_shunts`](AcOpfOptions::switched_shunts)
+///   ([`AcOpfModel::with_options`]): a solve with options that choose otherwise is refused
+///   with [`PowerflowError::OptionsMismatch`].
 ///
-/// [`ac_opf_with_options`] is `AcOpfModel::new(case)?.solve(case, options)`, so a model's
+/// [`ac_opf_with_options`] is `AcOpfModel::with_options(case, options)?.solve(case, options)`, so a model's
 /// solve of its own case gives the same results, bit for bit.
 pub struct AcOpfModel {
     signature: Signature,
@@ -845,12 +963,43 @@ pub struct AcOpfModel {
     /// Each piecewise cost's variable and number of segments
     piecewise: Vec<(CostVariable, usize)>,
     cost_hessian: Vec<(usize, usize)>,
+    /// The structure the model was built for
+    switched_shunts: SwitchedShunts,
+    /// Each switched shunt's bus and status, from the model's case: they fix which are
+    /// variables, or under `Fixed`, which the admittances hold
+    shunt_signature: Vec<(usize, bool)>,
+    /// The switched shunts that are variables, by case row, parallel to `b`
+    shunts: Vec<usize>,
+    /// Each switched shunt's setting that the admittances hold (MVAr), by case row: under
+    /// `Fixed`, an in-service one's at a connected bus, and 0.0 otherwise
+    fixed_mvar: Vec<f64>,
+}
+
+/// The switched shunts in service at a connected bus, by case row, with each one's bus
+/// (internal)
+fn connected_shunts(case: &Case, network: &Network) -> Vec<(usize, usize)> {
+    if case.switched_shunt.is_empty() {
+        return Vec::new();
+    }
+    let internal: HashMap<usize, usize> = network
+        .bus_rows
+        .iter()
+        .enumerate()
+        .map(|(i, &row)| (case.bus[row].bus_label, i))
+        .collect();
+    case.switched_shunt
+        .iter()
+        .enumerate()
+        .filter(|(_, shunt)| shunt.status)
+        .filter_map(|(row, shunt)| internal.get(&shunt.bus_label).map(|&i| (row, i)))
+        .collect()
 }
 
 impl AcOpfModel {
     /// `nlpopf_solver`'s starting point for `case`, with the variables' bounds and the costs
     ///   from its `Inputs`: every angle at the first reference bus's, and each magnitude midway
-    ///   between its limits, clipped to [0.5, 1.5]
+    ///   between its limits, clipped to [0.5, 1.5]. Not MATPOWER's: each switched shunt at its
+    ///   setting, moved into its range
     fn cold_point(&self, case: &Case, xmin: &[f64], xmax: &[f64], costs: &OpfCosts) -> Vec<f64> {
         let nb = self.network.bus_rows.len();
         let ng = self.network.gen_rows.len();
@@ -861,20 +1010,34 @@ impl AcOpfModel {
             let bus = &case.bus[row];
             x0[vm + i] = (bus.vmax_pu.min(1.5) + bus.vmin_pu.max(0.5)) / 2.0;
         }
+        let b = self.problem.b();
         if let Some(start) = helper_start(costs) {
-            x0[y..].fill(start);
+            x0[y..b].fill(start);
+        }
+        // Each switched shunt at its setting, the formulation's starting point (D.4), within
+        //   its range
+        for (k, &row) in self.shunts.iter().enumerate() {
+            let setting = case.switched_shunt[row].bs_mvar / case.base_mva;
+            x0[b + k] = setting.max(xmin[b + k]).min(xmax[b + k]);
         }
         x0
     }
 
     /// The problem's layout for `case` (see `opf::Layout`), and the `Inputs` it was read from:
-    ///   `[Va, Vm, Pg, Qg, y]`; the power balances `P`, then `Q`; the flow limits `Sf`, then
+    ///   `[Va, Vm, Pg, Qg, y, b]`; the power balances `P`, then `Q`; the flow limits `Sf`, then
     ///   `St`; and the rows of `A` as `Inputs::new` pushes them, power factors, angle limits,
     ///   then the piecewise costs' segments
     fn layout(&self, case: &Case) -> Result<(Layout, Inputs), PowerflowError> {
         Network::new(case, check_impedance)?;
         self.signature.check(case)?;
-        let inputs = Inputs::new(case, &self.network, &self.refs, IdenticalGenerators::Tied)?;
+        self.check_shunts(case)?;
+        let inputs = Inputs::new(
+            case,
+            &self.network,
+            &self.refs,
+            IdenticalGenerators::Tied,
+            &self.shunts,
+        )?;
         let network = &self.network;
         let buses = &network.bus_rows;
         let gens = &network.gen_rows;
@@ -902,6 +1065,9 @@ impl AcOpfModel {
             .rows
             .extend(inputs.angle_limited.iter().map(|k| Key::Angle(branch(k))));
         layout.piecewise(&inputs.costs, gens);
+        layout
+            .columns
+            .extend(self.shunts.iter().map(|&row| Key::Shunt(row)));
         layout.rows.extend(inputs.ties.iter().map(|row| row.key));
         Ok((layout, inputs))
     }
@@ -941,17 +1107,45 @@ impl AcOpfModel {
         ours.map(&theirs, previous, &cold)
     }
 
-    /// Builds the model of `case`'s network, checking the case as [`ac_opf`] does.
+    /// Builds the model of `case`'s network for the default options' structure, checking the
+    /// case as [`ac_opf`] does: [`AcOpfModel::with_options`] with [`AcOpfOptions::default`].
     ///
     /// Returns the errors [`ac_opf`] returns before solving.
     pub fn new(case: &Case) -> Result<AcOpfModel, PowerflowError> {
+        AcOpfModel::with_options(case, &AcOpfOptions::default())
+    }
+
+    /// Builds the model of `case`'s network for the structure `options` choose, checking the
+    /// case as [`ac_opf_with_options`] does. The structure is `options`'
+    /// [`switched_shunts`](AcOpfOptions::switched_shunts): whether the switched shunts are
+    /// variables. Its solves take options that choose the same, and any solver.
+    ///
+    /// Returns the errors [`ac_opf_with_options`] returns before solving.
+    pub fn with_options(case: &Case, options: &AcOpfOptions) -> Result<AcOpfModel, PowerflowError> {
         let network = Network::new(case, check_impedance)?;
         let nb = network.bus_rows.len();
         let ng = network.gen_rows.len();
         let refs = reference_buses(case, &network)?;
-        let inputs = Inputs::new(case, &network, &refs, IdenticalGenerators::Tied)?;
-        let admittances =
-            Admittances::new(case, &network.bus_rows, &network.branch_rows, &network.ends);
+        let mode = options.switched_shunts;
+        let connected = connected_shunts(case, &network);
+        let mut fixed_mvar = vec![0.0; case.switched_shunt.len()];
+        let (shunts, shunt_buses): (Vec<usize>, Vec<usize>) = match mode {
+            SwitchedShunts::Continuous => connected.iter().copied().unzip(),
+            SwitchedShunts::Fixed => {
+                for &(row, _) in &connected {
+                    fixed_mvar[row] = case.switched_shunt[row].bs_mvar;
+                }
+                (Vec::new(), Vec::new())
+            }
+        };
+        let inputs = Inputs::new(case, &network, &refs, IdenticalGenerators::Tied, &shunts)?;
+        let admittances = Admittances::new(
+            case,
+            &network.bus_rows,
+            &network.branch_rows,
+            &network.ends,
+            mode == SwitchedShunts::Fixed,
+        );
 
         // The limited branches' rows of the admittances, with their incidence
         let limited = &inputs.limited;
@@ -972,6 +1166,7 @@ impl AcOpfModel {
             nb,
             ng,
             ny: inputs.costs.piecewise.len(),
+            shunt_buses,
             identity: CsrMatrix::identity(nb),
             cf: incidence(|&(f, _)| f),
             yf: select(&admittances.yf),
@@ -1000,14 +1195,42 @@ impl AcOpfModel {
             piecewise: piecewise_shape(&inputs.costs),
             cost_hessian,
             network,
+            switched_shunts: mode,
+            shunt_signature: shunt_signature(case),
+            shunts,
+            fixed_mvar,
         })
+    }
+
+    /// Refuses `case` if a switched shunt's bus or status differs from the model's case's, or
+    /// the number of switched shunts does, naming the first such row (where one case has
+    /// fewer rows, its first missing one, as a `bus_label`)
+    fn check_shunts(&self, case: &Case) -> Result<(), PowerflowError> {
+        let found = shunt_signature(case);
+        let model = &self.shunt_signature;
+        let mismatch = |row: usize, field| {
+            Err(PowerflowError::TopologyMismatch {
+                table: "switched_shunt",
+                row: row + 1,
+                field,
+            })
+        };
+        for row in 0..model.len().max(found.len()) {
+            match (model.get(row), found.get(row)) {
+                (Some(a), Some(b)) if a == b => {}
+                (Some(a), Some(b)) if a.0 == b.0 => return mismatch(row, "status"),
+                _ => return mismatch(row, "bus_label"),
+            }
+        }
+        Ok(())
     }
 
     /// Solves the AC optimal power flow for `case`, which must be the model's case or a copy
     /// with different values (see the type's documentation), as [`ac_opf_with_options`] does.
     ///
-    /// Returns [`ac_opf_with_options`]'s errors, and `PowerflowError::CaseMismatch` or
-    /// `TopologyMismatch` for a case the model can't solve.
+    /// Returns [`ac_opf_with_options`]'s errors, `PowerflowError::CaseMismatch` or
+    /// `TopologyMismatch` for a case the model can't solve, and `OptionsMismatch` for options
+    /// whose `switched_shunts` differs from the model's.
     pub fn solve(
         &self,
         case: &Case,
@@ -1054,15 +1277,27 @@ impl AcOpfModel {
         options: &AcOpfOptions,
         start: OpfStart<'_>,
     ) -> Result<AcOpfSolution, PowerflowError> {
+        if options.switched_shunts != self.switched_shunts {
+            return Err(PowerflowError::OptionsMismatch {
+                option: "switched_shunts",
+            });
+        }
         Network::new(case, check_impedance)?;
         self.signature.check(case)?;
+        self.check_shunts(case)?;
         let network = &self.network;
         let refs = &self.refs;
         let admittances = &self.admittances;
         let nb = network.bus_rows.len();
         let ng = network.gen_rows.len();
         let base = case.base_mva;
-        let inputs = Inputs::new(case, network, refs, options.identical_generators)?;
+        let inputs = Inputs::new(
+            case,
+            network,
+            refs,
+            options.identical_generators,
+            &self.shunts,
+        )?;
         self.check_patterns(case, &inputs)?;
         let Inputs {
             costs,
@@ -1178,6 +1413,15 @@ impl AcOpfModel {
             mu_angmin[row] = per_degree(multipliers.mu_l[first_angle_row + n]);
             mu_angmax[row] = per_degree(multipliers.mu_u[first_angle_row + n]);
         }
+        let mut switched_bs_mvar = self.fixed_mvar.clone();
+        let zeros = || vec![0.0; case.switched_shunt.len()];
+        let (mut mu_bmin, mut mu_bmax) = (zeros(), zeros());
+        let b = problem.b();
+        for (k, &row) in self.shunts.iter().enumerate() {
+            switched_bs_mvar[row] = x[b + k] * base;
+            mu_bmin[row] = multipliers.lower[b + k] / base;
+            mu_bmax[row] = multipliers.upper[b + k] / base;
+        }
 
         Ok(AcOpfSolution {
             vm_pu,
@@ -1201,6 +1445,9 @@ impl AcOpfModel {
             mu_st,
             mu_angmin,
             mu_angmax,
+            switched_bs_mvar,
+            mu_bmin,
+            mu_bmax,
             objective: solution.f,
             status: solution.status,
             iterations: solution.iterations,
@@ -1292,6 +1539,14 @@ impl AcOpfModel {
     }
 }
 
+/// Each switched shunt's bus and status, which fix a model's structure
+fn shunt_signature(case: &Case) -> Vec<(usize, bool)> {
+    case.switched_shunt
+        .iter()
+        .map(|shunt| (shunt.bus_label, shunt.status))
+        .collect()
+}
+
 /// The positions of the costs' Hessian, which `cost_hessian` filters by nonzero coefficients
 fn cost_hessian_positions(problem: &AcOpfProblem) -> Vec<(usize, usize)> {
     problem
@@ -1363,4 +1618,168 @@ fn power_factor(case: &Case, row: usize) -> Result<Option<(f64, f64)>, Powerflow
     }
     let theta = qlim.atan2(pmin);
     Ok(Some((theta.sin(), -theta.cos())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::case::SwitchedShunt;
+
+    /// Four buses with a transformer, line charging, a bus shunt and two limited branches,
+    /// and costs
+    const CASE: &str = "function mpc = shunts
+mpc.version = '2';
+mpc.baseMVA = 100;
+mpc.bus = [
+1 3 0 0 0 0 1 1.02 0 135 1 1.1 0.9;
+2 1 50 20 2 5 1 0.98 -3 135 1 1.1 0.9;
+3 2 30 10 0 0 1 1.01 4 135 1 1.1 0.9;
+4 1 40 15 0 0 1 0.97 -6 135 1 1.1 0.9;
+];
+mpc.gen = [
+1 0 0 100 -100 1 100 1 200 0 0 0 0 0 0 0 0 0 0 0 0;
+3 40 0 100 -100 1 100 1 200 0 0 0 0 0 0 0 0 0 0 0 0;
+];
+mpc.branch = [
+1 2 0.01 0.1 0.02 80 0 0 0 0 1 -360 360;
+2 3 0.02 0.15 0.01 0 0 0 0.98 5 1 -360 360;
+3 4 0.015 0.12 0.03 60 0 0 0 0 1 -360 360;
+1 4 0.03 0.2 0 0 0 0 0 0 1 -360 360;
+];
+mpc.gencost = [
+2 0 0 3 0.02 20 0;
+2 0 0 3 0.03 25 0;
+];
+";
+
+    /// The case with switched shunts at buses 2 and 4, two at bus 4, and the model's problem
+    fn problem() -> AcOpfProblem {
+        let mut case = Case::parse(CASE).unwrap();
+        for (bus, bs_mvar) in [(2, 10.0), (4, -5.0), (4, 15.0)] {
+            case.switched_shunt.push(SwitchedShunt {
+                bus_label: bus,
+                status: true,
+                bs_mvar,
+                bmin_mvar: -20.0,
+                bmax_mvar: 30.0,
+            });
+        }
+        let model = AcOpfModel::new(&case).unwrap();
+        assert_eq!(model.problem.shunt_buses, [1, 3, 3]);
+        model.problem
+    }
+
+    /// A point with every voltage, output and susceptance away from 0 and 1
+    fn point(problem: &AcOpfProblem) -> Vec<f64> {
+        let (nb, b) = (problem.nb, problem.b());
+        (0..problem.nx())
+            .map(|j| match j {
+                j if j < nb => -0.05 * j as f64,
+                j if j < 2 * nb => 0.95 + 0.03 * (j - nb) as f64,
+                j if j < b => 0.3 + 0.1 * j as f64,
+                j => 0.12 - 0.07 * (j - b) as f64,
+            })
+            .collect()
+    }
+
+    fn lagrangian_gradient(problem: &AcOpfProblem, x: &[f64], lam: &[f64], mu: &[f64]) -> Vec<f64> {
+        let (_, mut gradient) = problem.objective(x);
+        let constraints = problem.constraints(x);
+        for (i, j, v) in constraints.dg.iter() {
+            gradient[j] += lam[i] * v;
+        }
+        for (i, j, v) in constraints.dh.iter() {
+            gradient[j] += mu[i] * v;
+        }
+        gradient
+    }
+
+    fn dense(m: &CsrMatrix<f64>) -> Vec<Vec<f64>> {
+        let (rows, cols) = m.shape();
+        let mut out = vec![vec![0.0; cols]; rows];
+        for (i, j, v) in m.iter() {
+            out[i][j] += v;
+        }
+        out
+    }
+
+    fn assert_close(actual: f64, expected: f64, what: &str) {
+        let scale = expected.abs().max(1.0);
+        assert!(
+            (actual - expected).abs() <= 1e-6 * scale,
+            "{what}: {actual} against the finite difference {expected}"
+        );
+    }
+
+    #[test]
+    // Each column is a finite difference of its own, indexing every row
+    #[allow(clippy::needless_range_loop)]
+    fn the_switched_shunts_derivatives_match_finite_differences() {
+        let problem = problem();
+        let x = point(&problem);
+        let (nx, h) = (problem.nx(), 1e-6);
+        let constraints = problem.constraints(&x);
+        let dg = dense(&constraints.dg);
+        let moved = |j: usize, step: f64| {
+            let mut x = x.clone();
+            x[j] += step;
+            x
+        };
+        // The balance's Jacobian, the susceptances' columns and every other
+        for j in 0..nx {
+            let (up, down) = (
+                problem.constraints(&moved(j, h)),
+                problem.constraints(&moved(j, -h)),
+            );
+            for i in 0..constraints.g.len() {
+                let fd = (up.g[i] - down.g[i]) / (2.0 * h);
+                assert_close(dg[i][j], fd, &format!("dg[{i}][{j}]"));
+            }
+        }
+        // The Lagrangian's Hessian, by the gradient's finite differences
+        let lam: Vec<f64> = (0..constraints.g.len())
+            .map(|i| 1.0 + 0.1 * i as f64)
+            .collect();
+        let mu: Vec<f64> = (0..constraints.h.len())
+            .map(|i| 0.5 + 0.2 * i as f64)
+            .collect();
+        let multipliers = NonlinearMultipliers {
+            eq: &lam,
+            ineq: &mu,
+        };
+        let hessian = dense(&problem.lagrangian_hessian(&x, multipliers, 1.0));
+        for j in 0..nx {
+            let up = lagrangian_gradient(&problem, &moved(j, h), &lam, &mu);
+            let down = lagrangian_gradient(&problem, &moved(j, -h), &lam, &mu);
+            for i in 0..nx {
+                let fd = (up[i] - down[i]) / (2.0 * h);
+                assert_close(hessian[i][j], fd, &format!("H[{i}][{j}]"));
+            }
+        }
+        // The susceptances have no cost
+        let (_, gradient) = problem.objective(&x);
+        assert!(gradient[problem.b()..].iter().all(|&g| g == 0.0));
+    }
+
+    #[test]
+    fn the_planned_hessian_matches_the_direct_one_bit_for_bit_with_switched_shunts() {
+        let problem = problem();
+        let x = point(&problem);
+        let v = problem.voltages(&x);
+        let constraints = problem.constraints(&x);
+        let lam: Vec<f64> = (0..constraints.g.len())
+            .map(|i| 0.3 - 0.07 * i as f64)
+            .collect();
+        let mu: Vec<f64> = (0..constraints.h.len())
+            .map(|i| 0.4 + 0.1 * i as f64)
+            .collect();
+        let multipliers = NonlinearMultipliers {
+            eq: &lam,
+            ineq: &mu,
+        };
+        let mut planned = CsrMatrix::from_triplets(0, 0, vec![]).unwrap();
+        assert!(problem.planned_lagrangian_hessian(&x, &v, &multipliers, 1e-4, &mut planned));
+        let direct = problem.direct_lagrangian_hessian(&x, &v, &multipliers, 1e-4);
+        assert_eq!(planned, direct);
+    }
 }
