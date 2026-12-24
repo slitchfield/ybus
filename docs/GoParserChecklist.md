@@ -5,6 +5,10 @@ of ARPA-E's Grid Optimization (GO) Competition Challenge 1, the SC-ACOPF challen
 model, so its public datasets can drive goal 3. Each unchecked item in phases G1 to G5 is sized to
 be one commit. Phase G0's decisions were made with the maintainer on 2026-11-24.
 
+**Complete (2026-12-24):** every phase is done, and the survey of all 240 scenarios met its
+bar ([`go-c1-reader-2026-12-24.md`](benchmarks/go-c1-reader-2026-12-24.md)). What's left for
+later is under goal 4 in `LongTermGoals.md`.
+
 ## Goals
 
 1. **A faithful reader of one instance:** `case.raw`, `case.rop`, `case.inl` and `case.con`,
@@ -1537,5 +1541,6 @@ scenarios with differences: 0
         iterations at `warm_shift` 1e-6, against 31 cold and 30.5 warm at 1e-4. They
         converge, so it's recorded for the required warm-start fall-back
         (`OptimizationChecklist.md`), not counted here.
-- [ ] **Close the goal:** a README section on reading GO instances, the CHANGELOG entry under
-      `[Unreleased]`, and goal 4 marked done in `LongTermGoals.md`.
+- [x] **Close the goal:** a README section on reading GO instances, the CHANGELOG entry under
+      `[Unreleased]`, and goal 4 marked done in `LongTermGoals.md`. Done 2026-12-24: the
+      section is in `ybus_powerflow`'s README, whose example the doctests compile.

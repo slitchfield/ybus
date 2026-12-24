@@ -26,7 +26,7 @@ crate itself.
 
 ## Status
 
-Experimental, at 0.1: the API will change, and each breaking change is a minor version bump.
+Experimental, at 0.x: the API will change, and each breaking change is a minor version bump.
 The GPU's results agree with the CPU's to within rounding, not bit for bit, since the GPU
 orders its arithmetic differently.
 
@@ -43,10 +43,8 @@ orders its arithmetic differently.
 
 ## Quick start
 
-```toml
-[dependencies]
-ybus_cuda = "0.1"
-ybus_sparse = "0.1"
+```sh
+cargo add ybus_cuda ybus_sparse
 ```
 
 ```rust,no_run

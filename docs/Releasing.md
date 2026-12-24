@@ -4,10 +4,10 @@ How the four published crates (`ybus_sparse`, `ybus_ipm`, `ybus_cuda` and `ybus_
 are released to crates.io. They share one version, set in `[workspace.package]` in the root
 `Cargo.toml`, and are always released together.
 
-This guide covers the first release, 0.1.0, which is published by hand with plain Cargo
-([`PublishingChecklist.md`](PublishingChecklist.md), P5). It's a first draft: correct it while
-working through it, wherever a step turns out to be wrong or missing. Once `release-plz` is set
-up, this guide also gains the routine for every release after 0.1.0.
+The first release, 0.1.0, was published by hand with plain Cargo
+([`PublishingChecklist.md`](PublishingChecklist.md), P5), and its steps are kept below for
+reference. Every release since is made by `release-plz`: see "Every release after 0.1.0".
+Correct this guide wherever a step turns out to be wrong or missing.
 
 ## The rules for every release
 
@@ -180,12 +180,14 @@ The workflow opens the release PR with a GitHub App's token, since a PR opened w
 4. **Check, as for 0.1.0 (step 6):** docs.rs's builds, the crates.io pages, and a new project
    that depends on the new version.
 
-**The first release PR is the test of this setup.** Some of release-plz's behaviour wasn't
-confirmed by its documentation:
-- **Versions:** whether it updates the version the crates inherit from `[workspace.package]`.
-- **The changelog:** where it inserts the new section in the hand-written `CHANGELOG.md`.
-- **The tokens:** whether `persist-credentials: false`, as in its quickstart, suits the App's
-  token.
+**What the release PRs showed** (0.2.0 to 0.4.2), where release-plz's documentation left it
+open:
+- **Versions:** it bumps the version in `[workspace.package]` and the matching ones in
+  `[workspace.dependencies]` together.
+- **The changelog:** it inserts its section directly under `## [Unreleased]`, above the
+  entries written there by hand. The rewrite moves those entries into the release's section and
+  leaves `[Unreleased]` empty.
+- **The tokens:** `persist-credentials: false`, as in its quickstart, works with the App's
+  token: the PRs ran CI, and the merges published, tagged and made the GitHub releases.
 
-Read that PR's diff for each before merging, and fix `release-plz.toml` if any is wrong.
-Nothing is published until it merges.
+Still read each release PR's diff before merging. Nothing is published until it merges.

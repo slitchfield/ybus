@@ -45,6 +45,13 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   - **`GoInstance::contingency_case`** gives the case with the contingency limits, the
     emergency ratings (RATEC) and voltage limits (EVHI and EVLO), for `ac_opf_outages` and
     `dc_opf_outages`.
+- **The GO Challenge 1 reader is complete** (goal 4), with a section and an example in the
+  crate's README. A survey of all 240 scenarios of the two original datasets checked it:
+  each reads, matches the data's counts and the formulation's balance equations, and solves
+  the DC OPF (`docs/benchmarks/go-c1-reader-2026-12-24.md`).
+  - **What it doesn't model:** Challenge 1's switched shunts are continuous, and the `Case`
+    fixes each at its BINIT. That's why 3 of the Offline scenarios' AC OPFs fail: those files
+    set every BINIT to 0.
 - **`opf::ties`, identical generators:** in-service units at the same bus with the same limits
   and costs.
   - **`identical_generators`** finds their groups.

@@ -30,13 +30,16 @@
 //! # Guide
 //!
 //! - [`case`]: the model of a power system (buses, generators, branches and costs), and a reader
-//!   for MATPOWER case files ([`case::Case::from_path`]).
+//!   for MATPOWER case files ([`case::Case::from_path`]). [`case::go`] reads the GO Competition's
+//!   Challenge 1 instances ([`case::go::GoInstance`]).
 //! - [`dc`]: the DC power flow ([`dc::dc_power_flow`]), as MATPOWER's `rundcpf` computes it.
 //! - [`ac`]: the AC power flow by Newton's method ([`ac::ac_power_flow`]), as MATPOWER's
 //!   `runpf` computes it with its default options.
 //! - [`opf`]: the DC and AC optimal power flows ([`opf::dc::dc_opf`], [`opf::ac::ac_opf`]), as
 //!   MATPOWER's `rundcopf` and `runopf` compute them with MIPS, or by the predictor-corrector
-//!   method; and the generator costs ([`opf::cost`]).
+//!   method; and the generator costs ([`opf::cost`]). Kept models solve many cases on one
+//!   network, warm-started from an earlier solution ([`opf::ac::AcOpfModel`],
+//!   [`opf::dc::DcOpfModel`]), and [`opf::batch`] solves a case's outages.
 //! - [`islands`]: a network's islands and bridges ([`islands::find_islands`],
 //!   [`islands::find_bridges`]), as MATPOWER's `find_islands` and `find_bridges` define them.
 //! - With the `rayon` feature, parallel batches, bit for bit the serial results: a DC study's

@@ -14,21 +14,25 @@ Power flow for electrical grids, validated against
 - **DC and AC optimal power flow** (`opf::dc::dc_opf`, `opf::ac::ac_opf`), as MATPOWER's
   `rundcopf` and `runopf` compute them with MIPS, or by a predictor-corrector method. The
   solvers are [`ybus_ipm`](https://crates.io/crates/ybus_ipm)'s.
+- **Many OPF solves on one network:** kept models warm-started from an earlier solution
+  (`opf::ac::AcOpfModel`, `opf::dc::DcOpfModel`), and batches of a case's outages
+  (`opf::batch`).
+- **GO Challenge 1 instances,** ARPA-E's security-constrained AC OPF data, read into a case
+  and its contingencies (`case::go::GoInstance`; see below).
 - **Islands and bridges** of a network (`islands::find_islands`, `islands::find_bridges`).
 
 The linear algebra is [`ybus_sparse`](https://crates.io/crates/ybus_sparse)'s.
 
 ## Status
 
-0.1, the first release. Each solver is tested against results computed by MATPOWER, on its
-own case files, but the API is young: expect breaking changes in the 0.x releases, each one a minor
-version bump.
+At 0.x. Each solver is tested against results computed by MATPOWER, on its own case files,
+but the API is young: expect breaking changes in the 0.x releases, each one a minor version
+bump.
 
 ## Quick start
 
-```toml
-[dependencies]
-ybus_powerflow = "0.1"
+```sh
+cargo add ybus_powerflow
 ```
 
 A three-bus case, written as a MATPOWER case file would be, solved by the DC and the AC power
@@ -79,6 +83,62 @@ fn main() -> Result<(), PowerflowError> {
     Ok(())
 }
 ```
+
+## Reading GO Challenge 1 instances
+
+`case::go` reads the input files of ARPA-E's Grid Optimization (GO) Competition Challenge 1,
+the security-constrained AC OPF challenge: `case.raw` (the network, PSS/E-style), `case.rop`
+(generator costs), `case.inl` (participation factors) and `case.con` (contingencies), as its
+formulation's Appendix A specifies. A `GoInstance` holds a whole instance: the network as
+read, the `Case` with each generator's cost, the participation factors, and the
+contingencies, each mapped onto an outage for the OPF batches.
+
+```rust,no_run
+use ybus_powerflow::case::go::GoInstance;
+use ybus_powerflow::opf::ac::AcOpfOptions;
+use ybus_powerflow::opf::batch::{ac_opf_outages, BatchStart};
+use ybus_powerflow::opf::dc::dc_opf;
+use ybus_powerflow::PowerflowError;
+
+fn main() -> Result<(), PowerflowError> {
+    // A scenario folder of the GO datasets, its files found through its network folder's
+    // inputfiles.ini; or GoInstance::from_paths with the four files' paths
+    let instance = GoInstance::from_scenario_dir("Network_01O-10/scenario_1")?;
+
+    // The base case, with its costs
+    let dc = dc_opf(&instance.case)?;
+    println!("DC OPF: {:?}, {:.2} $/h", dc.status, dc.objective);
+
+    // The first ten contingencies, on the case with the contingency limits, each warm-started
+    // from the base solution
+    let contingencies = instance.contingency_case();
+    let batch = ac_opf_outages(
+        &contingencies,
+        &instance.outages[..10],
+        &AcOpfOptions::default(),
+        BatchStart::Warm,
+    )?;
+    for (contingency, outage) in instance.contingencies.contingencies.iter().zip(&batch.outages) {
+        match outage {
+            Ok(solution) => println!("{}: {:?}", contingency.label, solution.status),
+            Err(error) => println!("{}: {error}", contingency.label),
+        }
+    }
+    Ok(())
+}
+```
+
+- **Strict:** a field the format doesn't allow, a record that doesn't fit the others, and a
+  file without its terminator are errors naming the file and the line.
+- **What the `Case` can't hold:** Challenge 1's switched shunts are continuous, and the `Case`
+  fixes each at its initial susceptance (BINIT). Its limits are the base case's;
+  `GoInstance::contingency_case` gives the emergency ratings and voltage limits. Challenge 1's
+  penalties on overloads and its participation-factor response aren't modelled, so these OPFs
+  aren't its SC-ACOPF.
+- **Validated** on all 240 scenarios of the two original datasets' bundles: each reads, its
+  bus power balance agrees with the formulation's equations within 1e-11 p.u., and its DC OPF
+  converges ([the survey](https://github.com/slitchfield/ybus/blob/main/docs/benchmarks/go-c1-reader-2026-12-24.md)).
+  The data is on [OEDI](https://doi.org/10.25984/2437761), under CC BY 4.0.
 
 ## Features
 

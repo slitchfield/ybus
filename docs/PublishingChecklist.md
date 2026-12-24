@@ -386,7 +386,7 @@ anything automates it. `release-plz` is set up after them.
         - **A new project** depending on `ybus_powerflow` 0.1.0 with `rayon` and `cuda`
           resolved it from crates.io and built, with no CUDA toolkit needed.
         - **The README's crate table** links each crate's crates.io and docs.rs pages.
-- [ ] `release-plz`, for every release after 0.1.0. Configured (2026-11-22):
+- [x] `release-plz`, for every release after 0.1.0. Configured (2026-11-22):
       `release-plz.toml` and the workflow, and `Releasing.md`'s routine. Decided:
       - **Testing:** the first release PR tests it, since nothing publishes until it merges.
         A local `release-plz update` run was blocked by the agent's permissions.
@@ -395,6 +395,9 @@ anything automates it. `release-plz` is set up after them.
 
       Left: the maintainer makes and installs the App (`Releasing.md`, "Once: the GitHub
       App"), and the first release PR confirms the configuration. The item is checked then.
+      **Confirmed (checked 2026-12-24):** the release PRs for 0.2.0 to 0.4.2 (#102 to #118)
+      ran CI and published, tagged and made the GitHub releases on merge. `Releasing.md`
+      records what they showed about versions, the changelog and the tokens.
       - **Its configuration:** `release-plz.toml`, with the four crates in one version group and
         the changelog's layout.
       - **A workflow with its two jobs,** in `.github/workflows/release-plz.yml`, the name
