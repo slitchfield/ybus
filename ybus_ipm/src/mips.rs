@@ -67,8 +67,9 @@ pub struct MipsOptions {
     pub z0: f64,
     /// A warm start's shift ([`Start::Warm`]): every slack and inequality multiplier starts at
     /// least this far from zero, in the solver's scaled units (the objective's times
-    /// `cost_mult`). Unused by a cold start. The default,
-    /// 1e-4, is provisional until the OPF sequences' survey measures it.
+    /// `cost_mult`). Unused by a cold start. The default, 1e-6, is the shift with the fewest
+    /// regressions and iterations in both OPF warm-start surveys, and the only one that
+    /// solves every warm-started contingency of the GO survey.
     pub warm_shift: f64,
     /// The smallest acceptable primal or dual step length (`alpha_min`)
     pub alpha_min: f64,
@@ -104,7 +105,7 @@ impl Default for MipsOptions {
             xi: 0.99995,
             sigma: 0.1,
             z0: 1.0,
-            warm_shift: 1e-4,
+            warm_shift: 1e-6,
             alpha_min: 1e-8,
             rho_min: 0.95,
             rho_max: 1.05,

@@ -129,9 +129,9 @@ pub struct MehrotraOptions {
     pub z0: f64,
     /// A warm start's shift ([`Start::Warm`]): every slack and inequality multiplier, the
     /// bounds' included, starts at least this far from zero, in the solver's scaled units
-    /// (the objective's times `cost_mult`). Unused
-    /// by a cold start. The default, 1e-4, is provisional until the OPF sequences' survey
-    /// measures it.
+    /// (the objective's times `cost_mult`). Unused by a cold start. The default, 1e-4, is
+    /// provisional: no shift met the OPF warm-start surveys' bar for this solver, which fails
+    /// on some cases at every shift tried, a different set at each.
     pub warm_shift: f64,
     /// How far inside a bound `x0` is moved, relative to the bound's magnitude (at least 1)
     pub bound_push: f64,
