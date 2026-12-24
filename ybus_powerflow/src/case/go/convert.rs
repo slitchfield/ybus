@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use super::raw::{RawCase, RawTransformer};
 use super::text;
 use super::GoFile;
-use crate::case::{Branch, Bus, Case, Gen};
+use crate::case::{Branch, Bus, Case, Gen, SwitchedShunt};
 use crate::powerflow_error::PowerflowError;
 
 fn error(line: usize, message: impl Into<String>) -> PowerflowError {
@@ -86,7 +86,11 @@ impl RawCase {
     /// **Buses.** IDE is the bus type, copied: a PV bus with no generator in service is solved
     /// as PQ, as MATPOWER does. VM and VA are copied, and NVHI and NVLO are the voltage limits.
     /// The in-service loads at a bus sum into its demand, and its in-service fixed shunts (GL,
-    /// BL) and switched shunt (BINIT, as given, even outside its range) into its shunt.
+    /// BL) into its shunt.
+    ///
+    /// **Switched shunts** are kept apart, in [`Case::switched_shunt`], in file order: the bus,
+    /// STAT, BINIT as the setting (as given, even outside its range), and C.9's range
+    /// ([`RawSwitchedShunt::susceptance_range_mvar`](super::RawSwitchedShunt::susceptance_range_mvar)).
     ///
     /// **Generators.** PG, QG, MBASE and STAT are copied, QT and QB are the reactive limits and
     /// PT and PB the real ones. The voltage setpoint is the bus's VM, since Challenge 1 doesn't
@@ -200,8 +204,9 @@ impl RawCase {
         }
 
         let mut seen = HashMap::with_capacity(self.switched_shunts.len());
+        let mut switched_shunt = Vec::with_capacity(self.switched_shunts.len());
         for shunt in &self.switched_shunts {
-            let row = row_of("a switched shunt", shunt.source_line, shunt.bus_label)?;
+            row_of("a switched shunt", shunt.source_line, shunt.bus_label)?;
             first_seen(&mut seen, shunt.bus_label, shunt.source_line).map_err(|first| {
                 error(
                     shunt.source_line,
@@ -211,9 +216,14 @@ impl RawCase {
                     ),
                 )
             })?;
-            if shunt.status {
-                bus[row].bs_mvar += shunt.binit_mvar;
-            }
+            let (bmin_mvar, bmax_mvar) = shunt.susceptance_range_mvar();
+            switched_shunt.push(SwitchedShunt {
+                bus_label: shunt.bus_label,
+                status: shunt.status,
+                bs_mvar: shunt.binit_mvar,
+                bmin_mvar,
+                bmax_mvar,
+            });
         }
 
         let mut generators = HashMap::with_capacity(self.generators.len());
@@ -360,6 +370,7 @@ impl RawCase {
             branch,
             gencost: None,
             busnames,
+            switched_shunt,
         };
         case.validate()?;
         Ok((

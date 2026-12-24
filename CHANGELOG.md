@@ -17,6 +17,10 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 - **`Case::new(base_mva)`,** an empty case to push rows into, now that `Case` can't be built
   by struct literal outside the crate.
+- **`Case::switched_shunt`, a list of `SwitchedShunt`s** (goal 3, phase S1): each with its bus,
+  status, setting and the range it can be set to, which an OPF will be able to choose within.
+  Empty for a MATPOWER case. `Case::validate` checks each one's bus. The AC power flow and AC
+  OPF hold each in-service one at its setting, as part of its bus's shunt.
 
 ### Changed
 
@@ -27,6 +31,11 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   crate can no longer build them by struct literal, or match them without `..`. Build a case
   with `Case::new` and push its rows, or read one from a file. Fields are still public, and
   reading and changing them is unaffected.
+- **Breaking: a GO case's switched shunts are no longer in `Bus::bs_mvar`.**
+  `RawCase::to_case` puts each in `Case::switched_shunt` instead, with BINIT as its setting, and
+  `bs_mvar` holds the fixed shunts only. Power flow and OPF results are unchanged, bit for bit:
+  the admittances add each in-service switched shunt's setting where `bs_mvar` held it. Code
+  that reads a GO case's `bs_mvar` for the bus's whole shunt needs to add the switched shunts.
 
 ## [0.5.0](https://github.com/slitchfield/ybus/compare/v0.4.2...v0.5.0) - 2026-12-24
 

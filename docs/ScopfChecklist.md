@@ -170,13 +170,16 @@ discrete switching for voltage control is a power flow control loop. Discrete st
       reviewed apart from the feature. The crate's own literals (the MATPOWER and GO readers,
       and the two OPFs' results) stay: the attribute doesn't apply inside the crate, and a
       literal makes the compiler ask for each new field.
-- [ ] **The case model:** a `switched_shunt` list on `Case` (`SwitchedShunt`: bus, status,
+- [x] **The case model:** a `switched_shunt` list on `Case` (`SwitchedShunt`: bus, status,
       BINIT, and the range in MVAr at 1 p.u.), empty from MATPOWER files, checked by
       `Case::validate`. `to_case` fills it from `RawCase` and stops adding BINIT to `bs_mvar`.
-- [ ] **The admittances:** the AC bus stamps and fast-decoupled B″ add each in-service switched
+- [x] **The admittances:** the AC bus stamps and fast-decoupled B″ add each in-service switched
       shunt's BINIT, so every power flow's results on GO cases are unchanged. The GO tests and
       the `psse2mpc` comparison (`go_matpower_test.rs`, whose known difference 2 changes) move
-      to the new home.
+      to the new home. Done with the case model, in one commit, so that no commit changes a
+      result: a test checks that a switched shunt stamps Ybus and B″ exactly as the same
+      susceptance in `bs_mvar` does. The GO survey's shunt relaxation now takes the shunt out
+      of service rather than subtracting BINIT.
 - [ ] **The option:** `SwitchedShunts`, in `AcOpfOptions`, `Default` and `mehrotra()`,
       re-exported from `opf`, reaching the batch and warm-start entry points through their
       options. `Fixed` stamps BINIT as the power flows do.

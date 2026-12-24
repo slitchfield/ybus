@@ -118,17 +118,22 @@ fn relaxed(case: &Case, instance: &GoInstance, relaxations: &[Relaxation]) -> Ca
                 }
             }
             Relaxation::Shunts => {
-                for shunt in instance.raw.switched_shunts.iter().filter(|s| s.status) {
+                for index in 0..case.switched_shunt.len() {
+                    let shunt = case.switched_shunt[index].clone();
+                    if !shunt.status {
+                        continue;
+                    }
+                    // the generator below stands in for it
+                    case.switched_shunt[index].status = false;
                     let row = instance
                         .keys
                         .bus_row(shunt.bus_label)
                         .expect("to_case checked every switched shunt's bus");
-                    case.bus[row].bs_mvar -= shunt.binit_mvar;
-                    let (qmin_mvar, qmax_mvar) = shunt.susceptance_range_mvar();
+                    let (qmin_mvar, qmax_mvar) = (shunt.bmin_mvar, shunt.bmax_mvar);
                     case.generator.push(Gen {
                         bus_label: shunt.bus_label,
                         pg_mw: 0.0,
-                        qg_mvar: shunt.binit_mvar.clamp(qmin_mvar, qmax_mvar),
+                        qg_mvar: shunt.bs_mvar.clamp(qmin_mvar, qmax_mvar),
                         qmax_mvar,
                         qmin_mvar,
                         vg_pu: case.bus[row].vm_pu,

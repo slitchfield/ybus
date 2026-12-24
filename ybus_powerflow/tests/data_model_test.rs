@@ -2,7 +2,7 @@
 
 mod common;
 use ybus_powerflow::case::go::GoFile;
-use ybus_powerflow::case::{Branch, BusType, Case, GenCost};
+use ybus_powerflow::case::{Branch, BusType, Case, GenCost, SwitchedShunt};
 use ybus_powerflow::powerflow_error::PowerflowError;
 
 use std::path::{Path, PathBuf};
@@ -476,6 +476,31 @@ fn validate_catches_edits() {
             table: "branch",
             row: 2,
             label: 3
+        })
+    );
+
+    // A switched shunt must be at a bus that exists too
+    let mut case = Tiny::default().parse().unwrap();
+    assert!(case.switched_shunt.is_empty(), "MATPOWER files have none");
+    let shunt = SwitchedShunt {
+        bus_label: 2,
+        status: true,
+        bs_mvar: 10.0,
+        bmin_mvar: 0.0,
+        bmax_mvar: 20.0,
+    };
+    case.switched_shunt.push(shunt.clone());
+    assert_eq!(case.validate(), Ok(()));
+    case.switched_shunt.push(SwitchedShunt {
+        bus_label: 7,
+        ..shunt
+    });
+    assert_eq!(
+        case.validate(),
+        Err(PowerflowError::UnknownBus {
+            table: "switched_shunt",
+            row: 2,
+            label: 7
         })
     );
 }
