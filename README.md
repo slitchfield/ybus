@@ -108,6 +108,8 @@ completed one that followed it: optimal power flow, interior-point solvers and a
   of every scenario.
 - [`docs/LineSearchChecklist.md`](docs/LineSearchChecklist.md) is the completed roadmap for
   goal 5: a filter line search for the predictor-corrector method.
+- [`docs/ScopfChecklist.md`](docs/ScopfChecklist.md) is the roadmap for goal 3, started: a
+  security-constrained OPF toward the GO Competition's Challenge 1 formulation.
 - [`docs/PublishingChecklist.md`](docs/PublishingChecklist.md) is the roadmap to a first release
   of the Rust crates on crates.io, as the `ybus_` family, with a comparison of release tools.
 - [`docs/BaseFunctionalityChecklist.md`](docs/BaseFunctionalityChecklist.md) is the completed

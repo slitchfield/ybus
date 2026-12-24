@@ -1,4 +1,9 @@
-on: [push, pull_request]
+# Each PR runs once, on pull_request; a push runs only on main, to keep main green after a merge.
+#   (Running on every push too ran each PR's jobs twice.)
+on:
+  push:
+    branches: [main]
+  pull_request:
 
 name: CI
 
