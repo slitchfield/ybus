@@ -60,6 +60,11 @@ credible outage.
   Competition's Challenge 1 formulation is a natural reference), and how the KKT systems scale,
   which phase O4's work on the KKT solve feeds.
 
+**Started (2026-12-24)** in [`ScopfChecklist.md`](ScopfChecklist.md), toward Challenge 1's
+formulation, with its first phase planned: continuous switched shunts. The later phases are
+coarse (an evaluator, soft limits and current ratings, the contingency response, a DC SCOPF and
+screening, the AC SCOPF and a survey), with their decision points listed and none decided yet.
+
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 
 Read the input files of ARPA-E's Grid Optimization (GO) Competition Challenge 1, the SC-ACOPF
