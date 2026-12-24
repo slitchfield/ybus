@@ -222,9 +222,44 @@ discrete switching for voltage control is a power flow control loop. Discrete st
       `Fixed` exactly as the shunts folded into `bs_mvar`, as `to_case` folded them before,
       and `Continuous` converging no costlier. These five items landed in one commit: apart,
       each either changes nothing or doesn't build.
-- [ ] **The survey:** the GO survey's AC items rerun, under a bar written first. Expected from
-      the BINIT test: Offline Network 10's scenarios 2 to 4 converge. Recorded in
-      `docs/benchmarks/`, with the CHANGELOG entry for 0.6.0.
+- [x] **Write the survey's bar,** before the survey runs. Written 2026-12-24 with the
+      maintainer, after a trial on bundle 1's Offline Network 10 scenarios 2 to 4, which all
+      converged (AC base 568,190, 552,616 and 577,186, each just below its Real-Time twin's,
+      whose shunts are held inside their ranges; contingency bases and warm outages too; DC
+      unchanged).
+
+      **The bar.** `scripts/benchmark-go.sh` on all 240 scenarios, as the reader's survey ran
+      ([`go-c1-reader-2026-12-24.md`](benchmarks/go-c1-reader-2026-12-24.md)), with the AC
+      OPF's new default, `SwitchedShunts::Continuous`, and compared with that survey's rerun
+      (`go-c1-reader-2026-12-24.csv`). `Fixed` reproduces that run's results bit for bit, so
+      it stands for `Fixed`. Items 1 to 4 are hard: a miss goes to the maintainer before
+      anything else is done, and the bar changes only with them. Items 5 to 7 are recorded,
+      and each failure in them is diagnosed.
+      1. **The reader's survey's items 1 to 4 still hold** (`GoParserChecklist.md`, G5):
+         every scenario reads, G2's counts, G4's base case bar, and every base case's DC OPF
+         converges.
+      2. **The DC OPF is unchanged:** every scenario's DC objective and iterations equal the
+         earlier record's, since the DC OPF doesn't read shunts.
+      3. **The fix:** bundle 1's Offline Network 10 scenarios 2 to 4 converge, the AC base
+         and the contingency base.
+      4. **No regressions:** no AC base or contingency base that converged in the earlier
+         record fails.
+      5. **The outcomes,** iterations and times of the AC base, the contingency base and the
+         outage, against the earlier record. Network 05's failures are expected to stay; any
+         that change are recorded.
+      6. **The objectives,** where both runs converge, against the earlier record. A higher
+         one is expected only where a shunt's BINIT lies outside its range, which `Fixed`
+         holds and `Continuous` can't reach; each is listed and checked against that.
+      7. **The shunts:** each scenario's number of switched shunt variables, and how many end
+         at a limit of their range.
+
+      **The survey's diagnosis changes with it:** the "switched shunts continuous"
+      relaxation, a zero-cost generator per shunt, is redundant now. A failed solve is solved
+      again with `SwitchedShunts::Fixed` instead, which tells a failure the variables caused
+      from one they didn't. The other relaxations, all of them together, and the
+      predictor-corrector stay as they were.
+- [ ] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
+      CHANGELOG entry for 0.6.0.
 
 **Left out:** the C interface (FFI phase F7 can expose the list and the solution's values).
 
