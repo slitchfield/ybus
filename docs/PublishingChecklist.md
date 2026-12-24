@@ -226,7 +226,7 @@ and the root README notes the renames once.
         -D warnings`, with `DOCS_RS=1`, builds all four with nothing to fix, `ybus_cuda`
         included, since CUDA is loaded at run time. The generated pages label every gated
         item. The nightly was rustc 1.102.0-nightly (2026-11-12). P4's advisory Docs job
-        repeats this check on every push.
+        repeats this check on every PR and every push to `main`.
 - [x] A front page for each crate: crate-level docs with a short example that runs as a doc
       test, and for `ybus_powerflow` and `ybus_ipm` a guide to their modules.
       - **Each front page** has an example, then a guide. `ybus_sparse` also lists its

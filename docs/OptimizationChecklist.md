@@ -304,11 +304,12 @@ with legacy results generated locally to explain differences.
         3. **Parsing:** 25–48% of a single DC or fast-decoupled run.
       - **Smaller follow-ups:** the sorting in `solve_round`, allocation in the Newton loop, and
         reusing AMD's ordering.
-- [ ] **The CPU.** Parallelism within one solve (refills, mismatches and flows with rayon), SIMD
+- [x] **The CPU.** Parallelism within one solve (refills, mismatches and flows with rayon), SIMD
       in the hot kernels, cache-friendlier layouts, and level-scheduled or supernodal triangular
       solves if the profiles point there. Each measured against the current records, with the
       results unchanged or within an agreed bar. **The untried parts moved to phase O5**
-      (2026-11-17): rayon within one solve, SIMD, layouts and the triangular solves.
+      (2026-11-17): rayon within one solve, SIMD, layouts and the triangular solves. Checked
+      2026-12-24: phase O5, which took them over, is complete.
       - [x] **N-1 outages without per-outage allocation** (target 1;
         [`dc-contingency-allocation-2026-11-04.md`](benchmarks/dc-contingency-allocation-2026-11-04.md)):
         - **Changes:** reachability from a bridge forest built once per model, instead of an
@@ -925,10 +926,10 @@ with legacy results generated locally to explain differences.
         - **COLAMD on LU** fills 2–3× more than either, and stays MIPS's, for MATPOWER parity.
         - **UMFPACK-like strategies weren't pursued:** the multifrontal LDLᵀ already plays their
           part.
-- [ ] **Parallel and GPU.** Batched OPF solves with rayon, and a GPU KKT factorization if phase
+- [x] **Parallel and GPU.** Batched OPF solves with rayon, and a GPU KKT factorization if phase
       O2's spike supports one; warm starts across related problems, such as outage sequences.
       Recorded. **Moved to phase O5** (rayon, SIMD and GPU), with O2's untried "The CPU" ideas:
-      see "Phase O5" below.
+      see "Phase O5" below. Checked 2026-12-24: phase O5 is complete.
 
 **Phase O4 is complete** (PRs #53–#62 and #79–#81, and this one, 2026-11-17). Its open item,
 "Parallel and GPU", continues in O5.
