@@ -65,7 +65,9 @@ formulation, with its first phase planned: continuous switched shunts. The later
 coarse (an evaluator, soft limits and current ratings, the contingency response, a DC SCOPF and
 screening, the AC SCOPF and a survey), with their decision points listed. Phase S0's are
 decided: Challenge 1's formulation, a `scopf` module of `ybus_powerflow`, the DC phase kept, and
-the Original Datasets as the reference, scored by a port of the competition's evaluator.
+the Original Datasets as the reference, scored by a port of the competition's evaluator. Phase
+S1's are too: continuous shunts by default with a `Fixed` opt-out, BINIT kept only in the
+switched shunts, and `Case` and the OPF solutions marked `#[non_exhaustive]` in the 0.6.0 break.
 
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 

@@ -7,8 +7,8 @@ Its reference is the GO Competition's Challenge 1 formulation, whose data goal 4
 in detail. The later phases are coarse, and each is planned with the maintainer when its turn
 comes. Each unchecked item of a planned phase is sized to be one commit.
 
-**Decision points** are marked **(Decision)**. Phase S0's are decided (2026-12-24); the rest
-are decided with the maintainer before the phase that needs each.
+**Decision points** are marked **(Decision)**. Phase S0's and S1's are decided (2026-12-24);
+the rest are decided with the maintainer before the phase that needs each.
 
 ## Goals
 
@@ -137,47 +137,66 @@ switched shunt's conductance is 0. (Read from its source, `src/core/variable.jl`
 continuous" relaxation used a zero-cost generator instead, whose reactive output doesn't scale
 with V², and that's why it didn't rescue scenario 2.
 
-**Decisions:**
-- [ ] **(Decision) On by default, or an option.** Always on: only GO cases have switched shunts,
-      so no MATPOWER result changes. Or an option, `SwitchedShunts::{Continuous, Fixed}`, with
-      `Fixed` keeping today's behaviour, which is `psse2mpc`'s, for comparing with MATPOWER.
-- [ ] **(Decision) Where BINIT lives.**
-      - **(a) In `bus.bs_mvar` as now,** with the OPF subtracting it where a variable replaces
-        it. The power flows and every current result stay unchanged, but the value is in two
-        places.
-      - **(b) Only in the switched shunts,** with the admittance matrix adding it. Cleaner, but
-        every routine that builds the admittance matrix changes, and so does what a GO case's
-        `bs_mvar` holds.
-- [ ] **(Decision) The API break.** `Case` and `AcOpfSolution` aren't `#[non_exhaustive]`, so
-      adding a field breaks code that builds them by struct literal: a minor release (0.6.0).
-      Whether to mark them `#[non_exhaustive]` in the same release, so later fields don't break
-      again.
+**Decisions** (decided with the maintainer, 2026-12-24):
+- [x] **Decide whether it's on by default.** Decided: an option,
+      `#[non_exhaustive] pub enum SwitchedShunts { Continuous, Fixed }`, a field of
+      `AcOpfOptions`, with `Continuous` the default, as `IdenticalGenerators` was (#127).
+      Only GO cases have switched shunts, so no MATPOWER result changes. `Fixed` keeps today's
+      behaviour, which is `psse2mpc`'s, for comparing with MATPOWER. Always on, with no option,
+      and fixed by default, with `Continuous` asked for, were the alternatives.
+- [x] **Decide where BINIT lives.** Decided: only in the switched shunts, one source of truth,
+      as PowerModels and pandapower keep shunts apart from buses, and as PSS/E stores them.
+      The two places that stamp bus shunts, the AC bus stamps (`ac.rs`, shared by the AC power
+      flow and AC OPF) and fast-decoupled B″, add each in-service shunt's BINIT. A GO case's
+      `bs_mvar` then holds its fixed shunts only, so the GO tests and the `psse2mpc` comparison
+      change with it. The alternative was to keep BINIT in `bs_mvar` too, with the OPF
+      subtracting it: no current result changes, but the value would live twice, and editing a
+      shunt's BINIT wouldn't reach the power flow.
+- [x] **Decide on `#[non_exhaustive]`.** Decided: mark `Case`, `AcOpfSolution` and
+      `DcOpfSolution` `#[non_exhaustive]` in the same release (0.6.0), so later fields don't
+      break again, and add `Case::new(base_mva)` so a case can still be built from scratch: new,
+      then push the rows, the pattern the Rust API guidelines give for structs with public
+      fields. Nothing outside `ybus_powerflow`'s own source builds them by struct literal: not
+      its tests, examples or the C interface. Marking the solutions only, or neither, were the
+      alternatives.
 
 **Settled by the scope above:** the power flows keep each shunt fixed at BINIT, since PSS/E's
 discrete switching for voltage control is a power flow control loop. Discrete steps
 (Challenge 2) are out of scope. The DC OPF and DC power flow don't read shunts.
 
 **Items:**
-- [ ] **The case model:** a `switched_shunt` list on `Case` (bus, status, BINIT, and the range
-      in MVAr at 1 p.u.), empty from MATPOWER files, checked by `Case::validate`. `to_case`
-      fills it from `RawCase`, as the BINIT decision says.
-- [ ] **The AC OPF's variables:** one susceptance per in-service shunt, after the existing
-      variables so a case without shunts keeps MATPOWER's layout bit for bit, bounded by its
-      range. A cold start at BINIT, clamped into the range. A layout `Key` per shunt, so
-      `map_start` carries it across outages.
+- [ ] **`#[non_exhaustive]` and `Case::new`:** `Case`, `AcOpfSolution` and `DcOpfSolution`
+      marked, and `Case::new(base_mva)` added, with the crate's own literals moved to it where
+      they're outside the defining module. Its own commit, first, so the API break is reviewed
+      apart from the feature.
+- [ ] **The case model:** a `switched_shunt` list on `Case` (`SwitchedShunt`: bus, status,
+      BINIT, and the range in MVAr at 1 p.u.), empty from MATPOWER files, checked by
+      `Case::validate`. `to_case` fills it from `RawCase` and stops adding BINIT to `bs_mvar`.
+- [ ] **The admittances:** the AC bus stamps and fast-decoupled B″ add each in-service switched
+      shunt's BINIT, so every power flow's results on GO cases are unchanged. The GO tests and
+      the `psse2mpc` comparison (`go_matpower_test.rs`, whose known difference 2 changes) move
+      to the new home.
+- [ ] **The option:** `SwitchedShunts`, in `AcOpfOptions`, `Default` and `mehrotra()`,
+      re-exported from `opf`, reaching the batch and warm-start entry points through their
+      options. `Fixed` stamps BINIT as the power flows do.
+- [ ] **The AC OPF's variables:** with `Continuous`, one susceptance per in-service shunt,
+      after the existing variables so a case without shunts keeps MATPOWER's layout bit for
+      bit, bounded by its range, and not stamped into Ybus. A cold start at BINIT, clamped into
+      the range. A layout `Key` per shunt, so `map_start` carries it across outages.
 - [ ] **The balance and its derivatives** (`opf/derivatives.rs`): the reactive balance gains
       `b_k·Vm_i²`; the Jacobian `2·b_k·Vm_i` (by Vm) and `Vm_i²` (by b); the Hessian
       `2·b_k·λq_i` on the Vm diagonal and `2·Vm_i·λq_i` across Vm and b. Through the kept
       evaluation plans, their parallel form and the kept KKT patterns. Tested against finite
       differences on a small case with shunts.
 - [ ] **The pattern and the results:** `AcOpfModel::check_patterns` takes the set of in-service
-      shunts as part of the pattern. `AcOpfSolution` gains each shunt's MVAr and its bound
-      multipliers.
-- [ ] **Tests:** a hand-built case whose optimum needs a shunt inside its range; the MATPOWER
-      reference cases bit for bit; a warm start across an outage that keeps a shunt.
+      shunts and the option as part of the pattern. `AcOpfSolution` gains each shunt's MVAr and
+      its bound multipliers (BINIT under `Fixed`).
+- [ ] **Tests:** a hand-built case whose optimum needs a shunt inside its range; `Fixed`
+      reproducing today's results on GO cases; the MATPOWER reference cases bit for bit; a
+      warm start across an outage that keeps a shunt.
 - [ ] **The survey:** the GO survey's AC items rerun, under a bar written first. Expected from
       the BINIT test: Offline Network 10's scenarios 2 to 4 converge. Recorded in
-      `docs/benchmarks/`, with the CHANGELOG entry.
+      `docs/benchmarks/`, with the CHANGELOG entry for 0.6.0.
 
 **Left out:** the C interface (FFI phase F7 can expose the list and the solution's values).
 
