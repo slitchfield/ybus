@@ -19,7 +19,12 @@
 //!    warm from the base mapped onto it if the base converged, and cold otherwise. These are
 //!    `ac_opf_outages`'s steps with `BatchStart::Warm`, taken one at a time through
 //!    `AcOpfModel` so that each solve is timed on its own. If either fails, the pair is solved
-//!    again with each relaxation of the contingency case, as in 3.
+//!    again with each relaxation of the contingency case, as in 3. An outage that started warm
+//!    and failed is also solved cold, which tells a failed warm start from a failed problem.
+//!
+//! The OPFs tie identical generators' outputs, the library's default; the scenario's groups of
+//! them are recorded, and each failed solve's point gets the tie analysis
+//! (`ybus_powerflow::opf::ties`).
 //!
 //! Each solve runs once, timed from building its model to its solution.
 
@@ -34,15 +39,20 @@ use ybus_powerflow::case::{Case, Gen, GenCost};
 use ybus_powerflow::opf::ac::{AcOpfModel, AcOpfOptions, AcOpfSolution};
 use ybus_powerflow::opf::batch::OpfOutage;
 use ybus_powerflow::opf::dc::{dc_opf_with_options, DcOpfOptions};
-use ybus_powerflow::opf::{OpfStart, Status};
+use ybus_powerflow::opf::ties::{identical_generators, marginal_ties, OpfModel};
+use ybus_powerflow::opf::{IdenticalGenerators, OpfStart, Status};
 
 /// The columns.
 ///
 /// - **The scenario:** `bundle` (1 or 2), `part` (`offline` or `real-time`), `network` (such
 ///   as `01`) and `scenario` (its number), from its path; then its sizes, record counts as G2's
-///   table gives them, in service or not, and `read_ms`.
+///   table gives them, in service or not, and `read_ms`; then its identical generators, as
+///   groups (`tie_groups`) and the units in them (`tie_units`), which the OPFs tie.
 /// - **Each solve:** `_outcome` (`converged`, `max iterations`, `numerical failure`, or
-///   `error: ` and the error), `_objective` ($/h; empty for an error), `_iterations` and `_ms`.
+///   `error: ` and the error), `_objective` ($/h; empty for an error), `_iterations` and `_ms`;
+///   and for the DC OPF, the AC OPF, and the contingency's two solves, `_marginal_tie_units`,
+///   the tie analysis of a failed solve's point (`marginal_ties`, by network for DC and by
+///   bus for AC), empty where it converged or returned an error.
 /// - `ac_dc_ratio`: the AC objective over the DC one, where both converged.
 /// - **The AC diagnosis,** empty where the AC OPF converged: the outcome with reactive limits
 ///   removed (`ac_reactive`), switched shunts continuous (`ac_shunts`), ratings removed
@@ -51,19 +61,24 @@ use ybus_powerflow::opf::{OpfStart, Status};
 ///   none of those converged.
 /// - **The contingency:** its `ctg_label` and `ctg_element` (`branch <from>-<to>-<circuit>` or
 ///   `generator <bus>-<id>`), its base's solve (`ctg_base_`), whether the outage started warm
-///   (`ctg_warm`), and the outage's solve (`ctg_`).
+///   (`ctg_warm`), and the outage's solve (`ctg_`); then, where the outage started warm and
+///   failed, the outage solved cold (`ctg_cold_`), and otherwise empty columns.
 /// - **The contingency's diagnosis,** empty where both converged: each relaxation's outcomes,
 ///   as `<base outcome> / <outage outcome>`, then `ctg_mehrotra` and `ctg_solver_failure` as
 ///   for the base case, a run converging when both its solves do.
 const HEADER: &str = "bundle,part,network,scenario,buses,loads,fixed_shunts,generators,lines,\
-                      transformers,switched_shunts,contingencies,read_ms,\
-                      dc_outcome,dc_objective,dc_iterations,dc_ms,\
-                      ac_outcome,ac_objective,ac_iterations,ac_ms,ac_dc_ratio,\
+                      transformers,switched_shunts,contingencies,read_ms,tie_groups,tie_units,\
+                      dc_outcome,dc_objective,dc_iterations,dc_ms,dc_marginal_tie_units,\
+                      ac_outcome,ac_objective,ac_iterations,ac_ms,ac_marginal_tie_units,\
+                      ac_dc_ratio,\
                       ac_reactive,ac_shunts,ac_ratings,ac_voltage,ac_all,ac_mehrotra,\
                       ac_solver_failure,\
                       ctg_label,ctg_element,\
                       ctg_base_outcome,ctg_base_objective,ctg_base_iterations,ctg_base_ms,\
+                      ctg_base_marginal_tie_units,\
                       ctg_warm,ctg_outcome,ctg_objective,ctg_iterations,ctg_ms,\
+                      ctg_marginal_tie_units,\
+                      ctg_cold_outcome,ctg_cold_objective,ctg_cold_iterations,ctg_cold_ms,\
                       ctg_reactive,ctg_shunts,ctg_ratings,ctg_voltage,ctg_all,ctg_mehrotra,\
                       ctg_solver_failure";
 
@@ -164,6 +179,8 @@ struct Solve {
     objective: Option<f64>,
     iterations: Option<usize>,
     ms: f64,
+    /// The tie analysis's units at a failed solve's point
+    marginal_tie_units: Option<usize>,
 }
 
 impl Solve {
@@ -175,18 +192,36 @@ impl Solve {
                 objective: Some(*objective),
                 iterations: Some(*iterations),
                 ms,
+                marginal_tie_units: None,
             },
             Err(err) => Solve {
                 outcome: format!("error: {}", csv_text(&err.to_string())),
                 objective: None,
                 iterations: None,
                 ms,
+                marginal_tie_units: None,
             },
         }
     }
 
     fn converged(&self) -> bool {
         self.outcome == "converged"
+    }
+
+    /// With the tie analysis of `pg_mw`, the solve's outputs on `case`, if it failed
+    fn with_ties(mut self, case: &Case, pg_mw: Option<&[f64]>, model: OpfModel) -> Solve {
+        if let (false, Some(pg_mw)) = (self.converged(), pg_mw) {
+            self.marginal_tie_units = marginal_ties(case, pg_mw, model, IdenticalGenerators::Tied)
+                .ok()
+                .map(|ties| ties.units);
+        }
+        self
+    }
+
+    /// The tie analysis's column
+    fn ties_column(&self) -> String {
+        self.marginal_tie_units
+            .map_or(String::new(), |units| units.to_string())
     }
 
     fn columns(&self) -> String {
@@ -221,37 +256,76 @@ fn summary(solution: &AcOpfSolution) -> (Status, f64, usize) {
 fn ac(case: &Case, options: &AcOpfOptions) -> Solve {
     let start = Instant::now();
     let result = AcOpfModel::new(case).and_then(|model| model.solve(case, options));
-    Solve::new(&result.map(|s| summary(&s)), start)
+    Solve::new(&result.as_ref().map(summary), start).with_ties(
+        case,
+        result.as_ref().ok().map(|s| s.pg_mw.as_slice()),
+        OpfModel::Ac,
+    )
 }
 
 /// A contingency on `case`: its base, cold, then `outage` on its own model, warm from the base
 /// if the base converged, as `ac_opf_outages` with `BatchStart::Warm` solves it. Returns the
-/// base's solve, whether the outage started warm, and the outage's solve.
+/// base's solve, whether the outage started warm, and the outage's solve, with each failed
+/// solve's tie analysis.
 fn contingency(case: &Case, outage: &OpfOutage, options: &AcOpfOptions) -> (Solve, bool, Solve) {
     let start = Instant::now();
     let base = AcOpfModel::new(case).and_then(|model| {
         let solution = model.solve(case, options)?;
         Ok((model, solution))
     });
-    let base_solve = Solve::new(&base.as_ref().map(|(_, s)| summary(s)), start);
+    let base_solve = Solve::new(&base.as_ref().map(|(_, s)| summary(s)), start).with_ties(
+        case,
+        base.as_ref().ok().map(|(_, s)| s.pg_mw.as_slice()),
+        OpfModel::Ac,
+    );
     let previous = base
         .as_ref()
         .ok()
         .filter(|(_, solution)| solution.converged());
     let warm = previous.is_some();
     let start = Instant::now();
-    let result = outage.apply(case).and_then(|changed| {
-        let own = AcOpfModel::new(&changed)?;
-        match previous {
-            Some((model, solution)) => {
-                let mapped = own.map_start(&changed, model, case, &solution.solver)?;
-                own.solve_from(&changed, options, OpfStart::Mapped(&mapped))
-            }
-            None => own.solve(&changed, options),
-        }
-    });
-    let outage_solve = Solve::new(&result.map(|s| summary(&s)), start);
+    let changed = outage.apply(case);
+    let result = changed
+        .as_ref()
+        .map_err(ToString::to_string)
+        .and_then(|changed| {
+            let solve = || {
+                let own = AcOpfModel::new(changed)?;
+                match previous {
+                    Some((model, solution)) => {
+                        let mapped = own.map_start(changed, model, case, &solution.solver)?;
+                        own.solve_from(changed, options, OpfStart::Mapped(&mapped))
+                    }
+                    None => own.solve(changed, options),
+                }
+            };
+            solve().map_err(|err| err.to_string())
+        });
+    let outage_solve = Solve::new(&result.as_ref().map(summary), start);
+    let outage_solve = match &changed {
+        Ok(changed) => outage_solve.with_ties(
+            changed,
+            result.as_ref().ok().map(|s| s.pg_mw.as_slice()),
+            OpfModel::Ac,
+        ),
+        Err(_) => outage_solve,
+    };
     (base_solve, warm, outage_solve)
+}
+
+/// `outage` on `case` solved cold, timed from applying it
+fn cold_outage(case: &Case, outage: &OpfOutage, options: &AcOpfOptions) -> Solve {
+    let start = Instant::now();
+    let changed = outage.apply(case);
+    let result = changed
+        .as_ref()
+        .map_err(ToString::to_string)
+        .and_then(|changed| {
+            AcOpfModel::new(changed)
+                .and_then(|model| model.solve(changed, options))
+                .map_err(|err| err.to_string())
+        });
+    Solve::new(&result.as_ref().map(summary), start)
 }
 
 /// The diagnosis columns: `solve` run on `case` with each relaxation alone, then all four, then
@@ -334,17 +408,31 @@ fn run(scenario: &Path, data: &Path) -> Result<String, String> {
         instance.contingencies.contingencies.len().to_string(),
         format!("{read_ms:.1}"),
     ];
+    let groups = identical_generators(&instance.case);
+    row.push(groups.len().to_string());
+    row.push(groups.iter().map(Vec::len).sum::<usize>().to_string());
 
     // The base case: DC, then AC, diagnosed if it fails
     let case = &instance.case;
     let start = Instant::now();
-    let dc_result = dc_opf_with_options(case, &DcOpfOptions::default())
-        .map(|s| (s.status, s.objective, s.iterations));
-    let dc = Solve::new(&dc_result, start);
+    let dc_result = dc_opf_with_options(case, &DcOpfOptions::default());
+    let dc = Solve::new(
+        &dc_result
+            .as_ref()
+            .map(|s| (s.status, s.objective, s.iterations)),
+        start,
+    )
+    .with_ties(
+        case,
+        dc_result.as_ref().ok().map(|s| s.pg_mw.as_slice()),
+        OpfModel::Dc,
+    );
     row.push(dc.columns());
+    row.push(dc.ties_column());
     let options = AcOpfOptions::default();
     let ac_solve = ac(case, &options);
     row.push(ac_solve.columns());
+    row.push(ac_solve.ties_column());
     row.push(
         match (
             ac_solve.converged() && dc.converged(),
@@ -388,8 +476,15 @@ fn run(scenario: &Path, data: &Path) -> Result<String, String> {
     row.push(csv_text(label));
     row.push(element);
     row.push(base.columns());
+    row.push(base.ties_column());
     row.push(warm.to_string());
     row.push(solve.columns());
+    row.push(solve.ties_column());
+    row.push(if warm && !solve.converged() {
+        cold_outage(&contingency_case, outage, &options).columns()
+    } else {
+        ",,,".to_string()
+    });
     row.push(diagnosis(
         failed,
         &contingency_case,
