@@ -1145,10 +1145,42 @@ and the slacks can't be tested end to end without the reports.
         violation, every slack is under 1e-10 and the OPF's penalty 2.6e-4 $/h. The
         evaluator's is 0.028 $/h, all of it the balance residual it measures (1.8e-7 p.u.),
         within that residual's price at the first block at every bus, 4.6 $/h.
-- [ ] **The survey's bar,** written before it runs, then **the survey:** every scenario's AC
-      OPF with Challenge 1's options, its base case scored by S2's evaluator and its baseline
-      against S2's. Network 05's 6 failures, the base case penalties, the balance residual and
-      the times are recorded. Recorded in `docs/benchmarks/`, with the CHANGELOG entry.
+- [x] **The survey's bar,** written before it runs. Written 2026-12-25 with the maintainer,
+      after item 8's finding that soft limits make MIPS fail on GO data (deferred to goal 7),
+      and a trial on Network 01 scenario 1.
+
+      **The bar.** `scripts/benchmark-scopf.sh` on all 240 scenarios, as S2's: each scenario in
+      its own process, `scopf_evaluate --no-files --soft`, limited to 3600 s and 10 GiB, the
+      fall-back on. It scores three solutions on every contingency: `c_slack`; the baseline, the
+      AC OPF's defaults (now with current ratings) carried over; and the soft baseline, the same
+      with `base_case_soft_limits()`. Items 1 and 2 are hard: a miss goes to the maintainer
+      before anything else is done, and the bar changes only with them. Items 3 to 6 are
+      recorded, and each failure in them is diagnosed.
+      1. **Every scenario is scored:** all three solutions, every contingency, all 240
+         scenarios, within the limits. An AC OPF that returns an error leaves its solution
+         scored as `c_slack`, the competition's rule, and is diagnosed under item 3 or 4.
+      2. **The checks still hold:** the script first runs `go_evaluation_data_test` and
+         `go_opf_data_test` (with item 8's soft check) with `YBUS_REQUIRE_CASES=1`, and stops
+         if either fails.
+      3. **The baseline against S2's:** the AC OPF's status, iterations and fall-backs, and its
+         score. Each base case penalty over $1/h put down to its cause: no current-rating ones
+         are expected (S2 had 121, up to 26.8 MVA), the balance residuals as before, and
+         anything else is diagnosed. Network 05's 6 failures are followed up (scenario 2's
+         hard OPF now converges).
+      4. **The soft baseline,** per scenario: how it solved (MIPS converged, MIPS failed and
+         the fall-back converged, or both failed), its iterations and time, the OPF's penalty
+         against the evaluator's base case penalty (a gap put down to the balance residual,
+         or diagnosed), and its score against the baseline's and `c_slack`'s. Failures are
+         expected, since their fix is goal 7's: they're counted and categorised, not fixed.
+      5. **The balance residual:** each converged OPF's largest base case imbalance, in both
+         baselines, as S2 measured it.
+      6. **Times and peak memory,** recorded, not targeted.
+
+      No hard item judges the baseline's quality: a "converged" MIPS can exceed a flow limit
+      by its scaled feasibility residual (Network 03's kind), so the current ratings' effect
+      is recorded under item 3, not required.
+- [ ] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
+      CHANGELOG entry.
 
 ## Phase S4: The contingency response
 

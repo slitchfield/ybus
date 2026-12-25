@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Surveys the SCOPF's evaluator over every GO Challenge 1 scenario of the fetched bundles
-#   (docs/ScopfChecklist.md, phase S2, judged by the bar written there before it ran): scores each
-#   scenario's c_slack solution and its baseline, the AC OPF's base case carried over, on every
-#   contingency. Each scenario runs in its own process (ybus_powerflow's scopf_evaluate example)
+#   (docs/ScopfChecklist.md, phases S2 and S3, each judged by the bar written there before it
+#   ran): scores each scenario's c_slack solution and its baselines, the AC OPF's base case
+#   carried over, on every contingency: with the AC OPF's defaults, and (S3) with Challenge 1's
+#   soft limits. Each scenario runs in its own process (ybus_powerflow's scopf_evaluate example)
 #   under a time limit and an address-space limit, so a scenario that fails is recorded as such
 #   instead of stopping the survey.
 #
 # Usage: scripts/benchmark-scopf.sh [<output.csv>]
-#   First runs the evaluator's data test with YBUS_REQUIRE_CASES=1 (the bar's item 3), and stops
-#   if it fails. Then writes two CSV lines per scenario, c_slack's and the baseline's, in path
-#   order, to <output.csv> (default target/scopf-survey.csv) and to stdout as it goes, with each
+#   First runs the evaluator's and the OPF's data tests with YBUS_REQUIRE_CASES=1, and stops if
+#   either fails. Then writes three CSV lines per scenario, c_slack's, the baseline's and the
+#   soft baseline's, in path order, to <output.csv> (default target/scopf-survey.csv) and to stdout as it goes, with each
 #   process's status and peak memory. Each solution's detail file, the base case's and each
 #   contingency's penalty and largest violations, goes below target/scopf-survey-details/. Needs
 #   GNU time (/usr/bin/time) and the data (scripts/fetch-go-c1.sh, or GO_C1_DIR naming an
@@ -19,8 +20,9 @@
 #   YBUS_BENCH_MEMORY     the address-space limit per scenario, in GiB (default 10)
 #   YBUS_BENCH_SCENARIOS  a pattern the scenario paths below the data folder must match, as
 #                         grep -E reads it (default: every scenario), for a trial run
-#   YBUS_BENCH_SKIP_TESTS set to 1 to skip the test, for a trial run only: the survey's record
-#                         needs it
+#   YBUS_BENCH_SKIP_TESTS set to 1 to skip the tests, for a trial run only: the survey's record
+#                         needs them
+#   YBUS_BENCH_SOFT       set to 0 to leave out the soft baseline, as S2's survey had it
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,15 +40,19 @@ if [[ ! -x /usr/bin/time ]]; then
     exit 1
 fi
 
-# The bar's item 3: the port still scores c_slack as evaluation.py did
+# The port still scores c_slack as evaluation.py did, and the OPF's data checks hold
 if [[ "${YBUS_BENCH_SKIP_TESTS:-}" == 1 ]]; then
-    echo "warning: skipping the evaluator's data test (YBUS_BENCH_SKIP_TESTS=1); not for the survey's record" >&2
+    echo "warning: skipping the data tests (YBUS_BENCH_SKIP_TESTS=1); not for the survey's record" >&2
 else
-    echo "Running the evaluator's data test (YBUS_REQUIRE_CASES=1)" >&2
+    echo "Running the evaluator's and the OPF's data tests (YBUS_REQUIRE_CASES=1)" >&2
     GO_C1_DIR="${DATA}" YBUS_REQUIRE_CASES=1 cargo test --release --quiet \
         --manifest-path "${ROOT}/Cargo.toml" -p ybus_powerflow \
-        --test go_evaluation_data_test >&2
-    echo "The evaluator's data test passes" >&2
+        --test go_evaluation_data_test --test go_opf_data_test >&2
+    echo "The data tests pass" >&2
+fi
+SOFT=(--soft)
+if [[ "${YBUS_BENCH_SOFT:-1}" == 0 ]]; then
+    SOFT=()
 fi
 
 cargo build --release --quiet --manifest-path "${ROOT}/Cargo.toml" -p ybus_powerflow \
@@ -74,7 +80,8 @@ for scenario in "${SCENARIOS[@]}"; do
     # exec replaces the shell, so the limits and GNU time's measurement apply to the evaluation
     if lines="$(/usr/bin/time -f %M -o "${LOG}/rss" timeout "${TIMEOUT}" \
         bash -c 'ulimit -v "$1" && exec "${@:2}"' _ "$((MEMORY_GIB * 1024 * 1024))" \
-        "${EVALUATE}" "${scenario}" "${DETAILS}/${scenario}" --no-files 2> "${LOG}/err")"; then
+        "${EVALUATE}" "${scenario}" "${DETAILS}/${scenario}" --no-files "${SOFT[@]}" \
+        2> "${LOG}/err")"; then
         status=ok
     else
         code=$?
