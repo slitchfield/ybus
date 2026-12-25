@@ -85,6 +85,21 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   per MVA of rating. A kept `AcOpfModel` refuses a case whose current-rated branches differ
   from its own.
 
+- **Soft limits in the AC OPF, `soft_limits` in `AcOpfOptions`** (goal 3, phase S3): each
+  bus's real and reactive balance and each branch's flow limit may be violated at a price, a
+  `Penalty` of blocks, each with its size and price, as the GO Competition's Challenge 1 prices
+  them. Each kind is set separately, and all are hard by default, so the OPF is unchanged
+  unless one is set. A soft constraint has a slack per block and direction, so the objective's
+  penalty is the formulation's exactly. A branch's two ends share its slack, which is added to
+  its rating: `|S| ≤ R + s`, or `R·Vm + s` for a current rating. The solution reports each bus's
+  `p_imbalance_mw` and `q_imbalance_mvar`, each branch's `overload_mva`, and the `penalty`,
+  which `objective` includes. A kept `AcOpfModel` is built for each kind's number of blocks,
+  and reads their sizes and prices on each solve. On case30 with twice its load, past what its
+  generators can make, the hard OPF fails; with soft limits at Challenge 1's prices, the
+  predictor-corrector fall-back converges, supplying 61 MW from outside the network.
+- **`PowerflowError::InvalidPenalty`,** for a `Penalty` that isn't convex, or that has no
+  blocks, a size that isn't positive, or a price that's negative or not finite.
+
 ### Changed
 
 #### `ybus_powerflow`
@@ -112,6 +127,9 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   `bs_mvar` holds the fixed shunts only. Power flow and OPF results are unchanged, bit for bit:
   the admittances add each in-service switched shunt's setting where `bs_mvar` held it. Code
   that reads a GO case's `bs_mvar` for the bus's whole shunt needs to add the switched shunts.
+- **Breaking: `AcOpfOptions` is no longer `Copy`,** since its `soft_limits` hold their blocks
+  in a `Vec` (goal 3, phase S3). Clone it where it was copied. `AcOpfSolution` has new fields,
+  which its `#[non_exhaustive]` allows.
 - **Breaking: `Branch` has a new field, `rating_kind`** (goal 3, phase S3): a `RatingKind`
   that says whether the branch's ratings limit its apparent power (`ApparentPower`, the
   default) or its current (`Current`, `|S| ≤ R·Vm` at each end). Code that builds a `Branch`

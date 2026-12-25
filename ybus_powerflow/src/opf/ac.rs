@@ -5,24 +5,28 @@
 //! (isolated buses, and generators and branches that are out of service or touch one, are left
 //! out):
 //!
-//! - **Variables** `x = [Va, Vm, Pg, Qg, y, b]`: the connected buses' angles (rad) and voltage
+//! - **Variables** `x = [Va, Vm, Pg, Qg, y, b, s]`: the connected buses' angles (rad) and voltage
 //!   magnitudes (p.u.), the in-service generators' real and reactive outputs (p.u.), and one
 //!   helper variable per piecewise linear cost. Every bus of type REF has its angle fixed at the
 //!   case's by equal bounds (no `bustypes`), each magnitude is bounded by `Vmin` and `Vmax`, and
 //!   each output by its limits. Then, not MATPOWER's: `b`, the susceptance (p.u.) of each
 //!   switched shunt in service at a connected bus, bounded by its range, unless the options'
 //!   `switched_shunts` is [`SwitchedShunts::Fixed`], which holds each at its setting in Ybus,
-//!   as part of its bus's shunt. A case read from a MATPOWER file has none.
+//!   as part of its bus's shunt. A case read from a MATPOWER file has none. Then `s`, the soft
+//!   limits' slacks, none by default: one per block of each soft limit's [`Penalty`] and, for a
+//!   balance, per direction, each between 0 and its block's size ([`SoftLimits`]).
 //! - **Nonlinear equalities** `Pmis` and `Qmis`: the real and imaginary parts of the power
 //!   balance `V ∘ conj(Ybus V) − Cg (Pg + jQg) + (Pd + jQd)/baseMVA = 0`, constant-power loads
 //!   (MATPOWER's default, with no voltage-dependent loads), less `j·b·Vm²` at each switched
-//!   shunt variable's bus.
+//!   shunt variable's bus. Under a soft balance, plus each bus's surplus slacks less its
+//!   shortfall slacks.
 //! - **Nonlinear inequalities** `Sf` and `St`: the squared apparent power at each end of the
 //!   branches with `0 < |rate_a| < 1e10` (MATPOWER tests `rate_a ≠ 0`), at most
 //!   `(rate_a/baseMVA)²` (`opf.flow_lim = 'S'`). Not MATPOWER's: a branch rated by current
 //!   ([`RatingKind::Current`]) has `|S|² ≤ (rate_a/baseMVA)²·Vm²` at each end instead, at that
 //!   end's voltage magnitude, the same limit as MATPOWER's `opf.flow_lim = 'I'`, `|I| ≤ rate_a`,
-//!   which MATPOWER applies to every branch or none.
+//!   which MATPOWER applies to every branch or none. Under soft flow limits, each branch's
+//!   slacks' sum `σ` is added to its rating at both ends, `|S|² ≤ (R + σ)²` or `(R·Vm + σ)²`.
 //! - **Linear constraints,** in `opf_setup`'s order: `vl`, `makeAvl`'s constant power factor of
 //!   each dispatchable load (a generator with `Pmin < 0 = Pmax` and a nonzero reactive limit),
 //!   `ang`, `makeAang`'s angle difference limits, and `ycon`, `makeAy`'s segment constraints.
@@ -31,7 +35,8 @@
 //!   `Qg_i − Qg_lead = 0`, unless the options' `identical_generators` is
 //!   [`IdenticalGenerators::Independent`] (see [`crate::opf::ties`]).
 //! - **Objective:** the polynomial costs of `Pg` and `Qg` from [`OpfCosts`], constant terms
-//!   included as `opt_model`'s `nlp_costfcn` includes them, plus `Σ y`.
+//!   included as `opt_model`'s `nlp_costfcn` includes them, plus `Σ y`, plus each soft limit
+//!   slack at its block's price.
 //!
 //! It is solved by [`mips`] from `nlpopf_solver`'s starting point, with MATPOWER's MIPS options
 //! for the AC OPF (`feastol` = `opf.violation` = 5e-6, `cost_mult` = 1e-4, the rest MIPS's
@@ -73,7 +78,7 @@ use crate::topology::{Network, Signature};
 type C64 = Complex<f64>;
 
 /// The AC optimal power flow's options.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct AcOpfOptions {
     /// The solver and its options. The default is MATPOWER's for the AC OPF: MIPS, with its
@@ -94,6 +99,107 @@ pub struct AcOpfOptions {
     /// (`docs/ScopfChecklist.md`, phase S1). The solution keeps the first attempt
     /// ([`AcOpfSolution::first_attempt`]). `mehrotra()` sets `None`.
     pub fallback: Option<OpfSolver>,
+    /// Which limits may be violated at a price, and their prices ([`SoftLimits`]). None by
+    /// default. They decide the model's structure, so a kept model is built for them
+    /// ([`AcOpfModel::with_options`]), though each solve reads their sizes and prices.
+    pub soft_limits: SoftLimits,
+}
+
+/// Which of the AC OPF's limits are soft: each may be violated, at its [`Penalty`]'s price,
+/// which the objective adds to the generation cost. A limit without one is hard, the default
+/// for all of them, as MATPOWER's are.
+///
+/// They follow the GO Competition's Challenge 1 formulation, which prices each bus's real and
+/// reactive imbalance and each branch's overload by the same blocks (its Table 50), and
+/// MATPOWER's `toggle_softlims`, which softens each kind of limit separately with a slack of its
+/// own. Each soft constraint has one bounded slack per block and direction, with that block's
+/// price, so the objective's penalty is the formulation's, exactly.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct SoftLimits {
+    /// Each connected bus's real power balance, priced by its imbalance either way (MW).
+    pub p_balance: Option<Penalty>,
+    /// Each connected bus's reactive power balance, priced by its imbalance (MVAr).
+    pub q_balance: Option<Penalty>,
+    /// Each limited branch's flow limit, priced by its overload (MVA): the larger of its two
+    /// ends', `|S| − R` under an apparent power rating and `|S| − R·Vm` under a current rating
+    /// ([`RatingKind`]). Its two ends share the slack, `|S|² ≤ (R + s)²` or `(R·Vm + s)²`, as
+    /// in MATPOWER's soft flow limits and the GO Competition's Challenge 2 formulation.
+    pub flow: Option<Penalty>,
+}
+
+/// A soft limit's price: blocks of violation, each with its size and price, filled in order.
+/// The penalty is convex: prices never fall from one block to the next, so filling the cheapest
+/// first is what the OPF does. A violation past the last block's end is infeasible, unless the
+/// last block is unbounded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Penalty {
+    blocks: Vec<PenaltyBlock>,
+}
+
+/// One block of a [`Penalty`]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PenaltyBlock {
+    /// How much violation it holds: MW, MVAr or MVA, as the limit is measured. Infinite for an
+    /// unbounded last block.
+    pub size: f64,
+    /// Its price per unit of violation, in the costs' units: $/h per MW, MVAr or MVA.
+    pub price: f64,
+}
+
+impl Penalty {
+    /// The penalty of `blocks`, each a `(size, price)`, in order (see [`PenaltyBlock`]).
+    ///
+    /// Returns [`PowerflowError::InvalidPenalty`] for no blocks, a size that isn't positive,
+    /// an infinite size before the last block, a price that's negative or not finite, or a
+    /// price below the one before it.
+    pub fn new(blocks: impl IntoIterator<Item = (f64, f64)>) -> Result<Penalty, PowerflowError> {
+        let blocks: Vec<PenaltyBlock> = blocks
+            .into_iter()
+            .map(|(size, price)| PenaltyBlock { size, price })
+            .collect();
+        let invalid = |reason| Err(PowerflowError::InvalidPenalty { reason });
+        if blocks.is_empty() {
+            return invalid("it has no blocks");
+        }
+        for (j, block) in blocks.iter().enumerate() {
+            if block.size.is_nan() || block.size <= 0.0 {
+                return invalid("a block's size isn't positive");
+            }
+            if block.size == f64::INFINITY && j + 1 < blocks.len() {
+                return invalid("a block before the last is unbounded");
+            }
+            if !block.price.is_finite() || block.price < 0.0 {
+                return invalid("a block's price is negative or not finite");
+            }
+            if j > 0 && block.price < blocks[j - 1].price {
+                return invalid("a block's price is below the one before it");
+            }
+        }
+        Ok(Penalty { blocks })
+    }
+
+    /// Its blocks, in order
+    pub fn blocks(&self) -> &[PenaltyBlock] {
+        &self.blocks
+    }
+
+    /// The penalty of a violation of `amount` (MW, MVAr or MVA; its magnitude if negative):
+    /// each block's price times as much of it as the block holds, in order. Infinite past a
+    /// bounded last block's end.
+    pub fn cost(&self, amount: f64) -> f64 {
+        let mut left = amount.abs();
+        let mut cost = 0.0;
+        for block in &self.blocks {
+            let taken = left.min(block.size);
+            cost += block.price * taken;
+            left -= taken;
+            if left <= 0.0 {
+                return cost;
+            }
+        }
+        f64::INFINITY
+    }
 }
 
 /// How the AC OPF treats a case's switched shunts ([`Case::switched_shunt`]), which only cases
@@ -128,6 +234,7 @@ impl Default for AcOpfOptions {
             identical_generators: IdenticalGenerators::Tied,
             switched_shunts: SwitchedShunts::Continuous,
             fallback: Some(AcOpfOptions::mehrotra().solver),
+            soft_limits: SoftLimits::default(),
         }
     }
 }
@@ -150,6 +257,7 @@ impl AcOpfOptions {
             identical_generators: IdenticalGenerators::Tied,
             switched_shunts: SwitchedShunts::Continuous,
             fallback: None,
+            soft_limits: SoftLimits::default(),
         }
     }
 }
@@ -212,7 +320,21 @@ pub struct AcOpfSolution {
     /// ($/MVAr-hr), 0.0 under [`SwitchedShunts::Fixed`]
     pub mu_bmin: Vec<f64>,
     pub mu_bmax: Vec<f64>,
-    /// The total cost ($/hr)
+    /// Each bus's real power imbalance under a soft real balance ([`SoftLimits::p_balance`]),
+    /// its injection less its withdrawal (MW): the slacks' surplus less their shortfall. 0.0
+    /// while the balance is hard, and at an isolated bus.
+    pub p_imbalance_mw: Vec<f64>,
+    /// Each bus's reactive power imbalance under a soft reactive balance (MVAr), as
+    /// `p_imbalance_mw`
+    pub q_imbalance_mvar: Vec<f64>,
+    /// Each branch's overload under soft flow limits ([`SoftLimits::flow`]), its slack (MVA): at
+    /// least the larger of its two ends' overloads, and equal to it at an optimum. 0.0 for a
+    /// branch without a flow limit, and while the limits are hard.
+    pub overload_mva: Vec<f64>,
+    /// The soft limits' penalty, each slack at its block's price ($/hr), which `objective`
+    /// includes. 0.0 while every limit is hard.
+    pub penalty: f64,
+    /// The total cost ($/hr): the generation's and the soft limits' `penalty`
     pub objective: f64,
     /// How the solver ended
     pub status: Status,
@@ -223,8 +345,9 @@ pub struct AcOpfSolution {
     /// [`kkt_residuals`]: one measure for either
     /// solver
     pub residuals: KktResiduals,
-    /// The solver's own result, on the model's variables `[Va, Vm, Pg, Qg, y, b]` (`b` the
-    /// switched shunts' susceptances, under [`SwitchedShunts::Continuous`]) and constraints,
+    /// The solver's own result, on the model's variables `[Va, Vm, Pg, Qg, y, b, s]` (`b` the
+    /// switched shunts' susceptances, under [`SwitchedShunts::Continuous`], and `s` the soft
+    /// limits' slacks) and constraints,
     /// with each iteration's record. `status`, `iterations` and the results above are this
     /// solver's: the fall-back's, when one ran.
     pub solver: Solution,
@@ -240,8 +363,8 @@ impl AcOpfSolution {
     }
 }
 
-/// The AC OPF's objective and nonlinear constraints over `x = [Va, Vm, Pg, Qg, y, b]`, for
-/// MIPS.
+/// The AC OPF's objective and nonlinear constraints over `x = [Va, Vm, Pg, Qg, y, b, s]`, for
+/// MIPS, where `s` are the soft limits' slacks (see `SoftPrices`).
 #[derive(Clone)]
 struct AcOpfProblem {
     nb: usize,
@@ -263,6 +386,8 @@ struct AcOpfProblem {
     /// its index among the limited branches and its from and to buses (internal). Their
     /// limits are `|S|² − R²·Vm² ≤ 0` at each end, the others' `|S|² − R² ≤ 0`
     current: Vec<CurrentLimit>,
+    /// The soft limits' prices, which fix their slacks' columns
+    soft: SoftPrices,
     /// Each connected bus's constant-power load (p.u.)
     load: Vec<C64>,
     /// Each in-service generator's bus
@@ -275,6 +400,63 @@ struct AcOpfProblem {
     hessian: Option<HessianPlans>,
 }
 
+/// The soft limits' blocks' prices ($/h per p.u.), by kind, each empty where the kind is hard.
+/// Their slacks are the columns after the switched shunts', each bounded by its block's size:
+/// - each bus's real balance's, its surplus's blocks then its shortfall's (`2·nb·p.len()`);
+/// - then each bus's reactive balance's (`2·nb·q.len()`);
+/// - then each limited branch's flow limit's (`nl·flow.len()`).
+///
+/// A bus's surplus, `σ⁺`, is injection over withdrawal, as the GO Competition's Challenge 1
+/// formulation writes its balance, `Σ gen − load − flows = σ⁺ − σ⁻`.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SoftPrices {
+    p: Vec<f64>,
+    q: Vec<f64>,
+    flow: Vec<f64>,
+}
+
+impl SoftPrices {
+    /// `soft`'s prices per p.u. at base `base`
+    fn new(soft: &SoftLimits, base: f64) -> Self {
+        let prices = |penalty: &Option<Penalty>| {
+            penalty.as_ref().map_or_else(Vec::new, |penalty| {
+                penalty.blocks.iter().map(|b| b.price * base).collect()
+            })
+        };
+        SoftPrices {
+            p: prices(&soft.p_balance),
+            q: prices(&soft.q_balance),
+            flow: prices(&soft.flow),
+        }
+    }
+
+    /// How many slacks there are, for `nb` buses and `nl` limited branches
+    fn count(&self, nb: usize, nl: usize) -> usize {
+        2 * nb * (self.p.len() + self.q.len()) + nl * self.flow.len()
+    }
+}
+
+/// Each soft limit's blocks' bounds (p.u.), in `SoftPrices`' column order, for `nb` buses and
+/// `nl` limited branches at base `base`
+fn slack_bounds(soft: &SoftLimits, nb: usize, nl: usize, base: f64) -> Vec<f64> {
+    let sizes = |penalty: &Option<Penalty>, times: usize| {
+        let sizes: Vec<f64> = penalty.as_ref().map_or_else(Vec::new, |penalty| {
+            penalty.blocks.iter().map(|b| b.size / base).collect()
+        });
+        (0..times).flat_map(move |_| sizes.clone())
+    };
+    sizes(&soft.p_balance, 2 * nb)
+        .chain(sizes(&soft.q_balance, 2 * nb))
+        .chain(sizes(&soft.flow, nl))
+        .collect()
+}
+
+/// The structure soft limits give a model: each kind's number of blocks
+fn soft_shape(soft: &SoftLimits) -> [usize; 3] {
+    [&soft.p_balance, &soft.q_balance, &soft.flow]
+        .map(|penalty| penalty.as_ref().map_or(0, |penalty| penalty.blocks.len()))
+}
+
 /// A limited branch rated by current (see `AcOpfProblem::current`)
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CurrentLimit {
@@ -283,6 +465,17 @@ struct CurrentLimit {
     n: usize,
     from: usize,
     to: usize,
+}
+
+/// The soft flow limits' terms at a point (see `AcOpfProblem::soft_flows`), by limited branch
+struct SoftFlows {
+    sigma: Vec<f64>,
+    /// `R`, the rating in p.u.
+    rating: Vec<f64>,
+    wf: Vec<f64>,
+    wt: Vec<f64>,
+    rf: Vec<f64>,
+    rt: Vec<f64>,
 }
 
 /// The plans of `AcOpfProblem::constraints`, which compute the constraints and their Jacobians
@@ -323,6 +516,8 @@ impl ConstraintPlans {
         }
         // Then the switched shunts' entries, which sum into the ∂Q/∂Vm block's diagonal
         triplets.extend(problem.shunt_jacobian().map(|(i, j)| (i, j, 1.0)));
+        // Then the balance slacks', which are constant
+        triplets.extend(problem.balance_jacobian());
         let (dg, dg_map) = CsrMatrix::from_triplets_mapped(2 * nb, problem.nx(), triplets)
             .expect("indices in range");
         let nl2 = problem.flow_max.len();
@@ -339,6 +534,8 @@ impl ConstraintPlans {
         // Then the current limits' entries, `−2·R²·Vm` by each end's own magnitude, which sum
         //   into the magnitudes' pattern
         triplets.extend(problem.current_jacobian().map(|(i, j)| (i, j, 1.0)));
+        // Then the soft flow limits' entries
+        triplets.extend(problem.soft_flow_jacobian().map(|(i, j)| (i, j, 1.0)));
         let (dh, dh_map) = CsrMatrix::from_triplets_mapped(2 * nl2, problem.nx(), triplets)
             .expect("indices in range");
         ConstraintPlans {
@@ -424,6 +621,11 @@ impl HessianPlans {
         );
         let ones = vec![1.0; 2 * problem.flow_max.len()];
         triplets.extend(problem.current_hessian(&ones).map(|(i, j, _)| (i, j, 1.0)));
+        triplets.extend(
+            problem
+                .soft_flow_hessian(&ones)
+                .map(|(i, j, _)| (i, j, 1.0)),
+        );
         let (widened, widen) =
             CsrMatrix::from_triplets_mapped(problem.nx(), problem.nx(), triplets)
                 .expect("indices in range");
@@ -440,7 +642,177 @@ impl HessianPlans {
 
 impl AcOpfProblem {
     fn nx(&self) -> usize {
+        self.slack() + self.soft.count(self.nb, self.flow_max.len())
+    }
+
+    /// The first soft limit slack's column, after the switched shunts' (see `SoftPrices`)
+    fn slack(&self) -> usize {
         self.b() + self.shunt_buses.len()
+    }
+
+    /// The first flow limit slack's column
+    fn flow_slack(&self) -> usize {
+        self.slack() + 2 * self.nb * (self.soft.p.len() + self.soft.q.len())
+    }
+
+    /// Each slack's column and price, in column order
+    fn slack_prices(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        fn repeat(prices: &[f64], times: usize) -> impl Iterator<Item = f64> + '_ {
+            (0..times).flat_map(move |_| prices.iter().copied())
+        }
+        let nb = self.nb;
+        repeat(&self.soft.p, 2 * nb)
+            .chain(repeat(&self.soft.q, 2 * nb))
+            .chain(repeat(&self.soft.flow, self.flow_max.len()))
+            .enumerate()
+            .map(|(j, price)| (self.slack() + j, price))
+    }
+
+    /// Each bus's net balance slack at `x`, surplus less shortfall, for one kind of balance:
+    /// its first slack column `first` and number of blocks `blocks`
+    fn net_slack(&self, x: &[f64], first: usize, blocks: usize) -> Vec<f64> {
+        (0..self.nb)
+            .map(|i| {
+                let start = first + 2 * blocks * i;
+                let surplus: f64 = x[start..start + blocks].iter().sum();
+                let shortfall: f64 = x[start + blocks..start + 2 * blocks].iter().sum();
+                surplus - shortfall
+            })
+            .collect()
+    }
+
+    /// The balance slacks' entries in the power balance's Jacobian, which are constant: `+1`
+    /// for a surplus's block and `−1` for a shortfall's, in each bus's real balance, then its
+    /// reactive balance
+    fn balance_jacobian(&self) -> impl Iterator<Item = (usize, usize, f64)> + '_ {
+        let nb = self.nb;
+        let kinds = [(0, self.slack(), self.soft.p.len())];
+        let q = (
+            nb,
+            self.slack() + 2 * nb * self.soft.p.len(),
+            self.soft.q.len(),
+        );
+        kinds
+            .into_iter()
+            .chain([q])
+            .flat_map(move |(row, first, blocks)| {
+                (0..nb).flat_map(move |i| {
+                    let start = first + 2 * blocks * i;
+                    (0..2 * blocks).map(move |j| {
+                        let sign = if j < blocks { 1.0 } else { -1.0 };
+                        (row + i, start + j, sign)
+                    })
+                })
+            })
+    }
+
+    /// The soft flow limits' terms at `x`, `None` while they're hard: each limited branch's
+    /// total slack `σ`, and its from and to ends' ratings `r` in p.u., `R` or under a current
+    /// rating `R·Vm`, with the magnitudes `w` that multiply `R` (1 or `Vm`)
+    fn soft_flows(&self, x: &[f64]) -> Option<SoftFlows> {
+        let blocks = self.soft.flow.len();
+        if blocks == 0 {
+            return None;
+        }
+        let first = self.flow_slack();
+        let nl = self.flow_max.len();
+        let sigma = (0..nl)
+            .map(|n| x[first + blocks * n..first + blocks * (n + 1)].iter().sum())
+            .collect();
+        let rating: Vec<f64> = self.flow_max.iter().map(|max| max.sqrt()).collect();
+        let (mut wf, mut wt) = (vec![1.0; nl], vec![1.0; nl]);
+        for c in &self.current {
+            (wf[c.n], wt[c.n]) = (x[self.nb + c.from], x[self.nb + c.to]);
+        }
+        let rf = rating.iter().zip(&wf).map(|(r, w)| r * w).collect();
+        let rt = rating.iter().zip(&wt).map(|(r, w)| r * w).collect();
+        Some(SoftFlows {
+            sigma,
+            rating,
+            wf,
+            wt,
+            rf,
+            rt,
+        })
+    }
+
+    /// The soft flow limits' entries in the flow limits' Jacobian, from `−(r + σ)²` at each
+    /// end: for each limited branch, each block's from-end and to-end rows; then for each
+    /// current-rated branch, the `−2·R·σ` its slack adds by each end's own magnitude
+    fn soft_flow_jacobian(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let (nb, nl, blocks) = (self.nb, self.flow_max.len(), self.soft.flow.len());
+        let first = self.flow_slack();
+        let slacks = (0..nl).flat_map(move |n| {
+            (0..blocks).flat_map(move |j| {
+                [
+                    (n, first + blocks * n + j),
+                    (nl + n, first + blocks * n + j),
+                ]
+            })
+        });
+        let magnitudes = self
+            .current
+            .iter()
+            .filter(move |_| blocks > 0)
+            .flat_map(move |c| [(c.n, nb + c.from), (nl + c.n, nb + c.to)]);
+        slacks.chain(magnitudes)
+    }
+
+    /// The values at `x` of `soft_flow_jacobian`'s entries: `−2·(r + σ)` by each slack, and
+    /// `−2·R·σ` by a current-rated end's magnitude
+    fn soft_flow_jacobian_values(&self, x: &[f64]) -> Vec<f64> {
+        let Some(soft) = self.soft_flows(x) else {
+            return Vec::new();
+        };
+        let blocks = self.soft.flow.len();
+        let mut values = Vec::with_capacity(2 * blocks * soft.sigma.len() + 2 * self.current.len());
+        for n in 0..soft.sigma.len() {
+            let (from, to) = (
+                -2.0 * (soft.rf[n] + soft.sigma[n]),
+                -2.0 * (soft.rt[n] + soft.sigma[n]),
+            );
+            for _ in 0..blocks {
+                values.extend([from, to]);
+            }
+        }
+        for c in &self.current {
+            let across = -2.0 * soft.rating[c.n] * soft.sigma[c.n];
+            values.extend([across, across]);
+        }
+        values
+    }
+
+    /// The soft flow limits' entries in the Lagrangian Hessian, with the flow limits'
+    /// multipliers `mu` (the from ends', then the to ends'): `−2·(μf + μt)` across each
+    /// branch's slacks, every pair of its blocks; then for a current-rated end, `−2·R·μ`
+    /// across its magnitude and each of its slacks, both ways
+    fn soft_flow_hessian<'a>(
+        &'a self,
+        mu: &'a [f64],
+    ) -> impl Iterator<Item = (usize, usize, f64)> + 'a {
+        let (nb, nl, blocks) = (self.nb, self.flow_max.len(), self.soft.flow.len());
+        let first = self.flow_slack();
+        let slacks = (0..nl).flat_map(move |n| {
+            let value = -2.0 * (mu[n] + mu[nl + n]);
+            let start = first + blocks * n;
+            (0..blocks).flat_map(move |j| (0..blocks).map(move |k| (start + j, start + k, value)))
+        });
+        let magnitudes = self
+            .current
+            .iter()
+            .filter(move |_| blocks > 0)
+            .flat_map(move |c| {
+                let rating = self.flow_max[c.n].sqrt();
+                let start = first + blocks * c.n;
+                let ends = [
+                    (nb + c.from, -2.0 * rating * mu[c.n]),
+                    (nb + c.to, -2.0 * rating * mu[nl + c.n]),
+                ];
+                ends.into_iter().flat_map(move |(vm, value)| {
+                    (0..blocks).flat_map(move |j| [(vm, start + j, value), (start + j, vm, value)])
+                })
+            });
+        slacks.chain(magnitudes)
     }
 
     /// The first switched shunt variable's column, after `y`
@@ -606,6 +978,11 @@ impl Problem for AcOpfProblem {
         let b = self.b();
         f += x[y..b].iter().sum::<f64>();
         gradient[y..b].fill(1.0);
+        // The soft limits' penalties, each slack at its block's price
+        for (column, price) in self.slack_prices() {
+            f += price * x[column];
+            gradient[column] = price;
+        }
         (f, gradient)
     }
 
@@ -661,6 +1038,20 @@ impl Problem for AcOpfProblem {
             let vm = x[nb + i];
             mismatch[i].im -= x[b + k] * vm * vm;
         }
+        // The balance slacks: the mismatch, withdrawal less injection, plus the surplus less
+        //   the shortfall
+        let (kp, kq) = (self.soft.p.len(), self.soft.q.len());
+        if kp > 0 {
+            for (m, s) in mismatch.iter_mut().zip(self.net_slack(x, self.slack(), kp)) {
+                m.re += s;
+            }
+        }
+        if kq > 0 {
+            let first = self.slack() + 2 * nb * kp;
+            for (m, s) in mismatch.iter_mut().zip(self.net_slack(x, first, kq)) {
+                m.im += s;
+            }
+        }
         out.g.clear();
         out.g.extend(
             mismatch
@@ -677,6 +1068,7 @@ impl Problem for AcOpfProblem {
             .chain(dva.iter().map(|s| s.im))
             .chain(dvm.iter().map(|s| s.im))
             .chain(self.shunt_jacobian_values(x))
+            .chain(self.balance_jacobian().map(|(_, _, v)| v))
             .collect();
         refill(&mut out.dg, &plans.dg, &plans.dg_map, &values);
 
@@ -698,10 +1090,19 @@ impl Problem for AcOpfProblem {
                     out.h[c.n] = af[c.n] - max * (vf * vf);
                     out.h[nl2 + c.n] = at[c.n] - max * (vt * vt);
                 }
+                // A soft limit's is (r + σ)², its ends sharing its slack
+                if let Some(soft) = self.soft_flows(x) {
+                    for n in 0..nl2 {
+                        let sigma = soft.sigma[n];
+                        out.h[n] = af[n] - (soft.rf[n] + sigma).powi(2);
+                        out.h[nl2 + n] = at[n] - (soft.rt[n] + sigma).powi(2);
+                    }
+                }
                 // widen's assembly: the from ends' rows, then the to ends', then the current
-                //   limits' entries
+                //   limits' entries, then the soft limits'
                 let values: Vec<f64> = (daf.values().iter().chain(dat.values()).copied())
                     .chain(self.current_jacobian_values(x))
+                    .chain(self.soft_flow_jacobian_values(x))
                     .collect();
                 refill(&mut out.dh, &plans.dh, &plans.dh_map, &values);
             }
@@ -817,6 +1218,7 @@ impl AcOpfProblem {
             .chain(voltage.values().iter().copied())
             .chain(self.shunt_hessian(x, lam_q).into_iter().map(|(_, _, h)| h))
             .chain(self.current_hessian(multipliers.ineq).map(|(_, _, h)| h))
+            .chain(self.soft_flow_hessian(multipliers.ineq).map(|(_, _, h)| h))
             .collect();
         Some(values)
     }
@@ -852,6 +1254,7 @@ impl AcOpfProblem {
         triplets.extend(voltage.iter());
         triplets.extend(self.shunt_hessian(x, lam_q));
         triplets.extend(self.current_hessian(multipliers.ineq));
+        triplets.extend(self.soft_flow_hessian(multipliers.ineq));
         CsrMatrix::from_triplets(self.nx(), self.nx(), triplets).expect("indices in range")
     }
 }
@@ -911,13 +1314,15 @@ struct Inputs {
 }
 
 impl Inputs {
-    /// `shunts` are the switched shunts that are variables, by case row.
+    /// `shunts` are the switched shunts that are variables, by case row, and `soft` the soft
+    /// limits, whose slacks follow them.
     fn new(
         case: &Case,
         network: &Network,
         refs: &[usize],
         mode: IdenticalGenerators,
         shunts: &[usize],
+        soft: &SoftLimits,
     ) -> Result<Inputs, PowerflowError> {
         let nb = network.bus_rows.len();
         let ng = network.gen_rows.len();
@@ -929,7 +1334,15 @@ impl Inputs {
         }
         let (va, vm, pg, qg, y) = (0, nb, 2 * nb, 2 * nb + ng, 2 * nb + 2 * ng);
         let b = y + ny;
-        let nx = b + shunts.len();
+        let limited: Vec<usize> = (0..network.branch_rows.len())
+            .filter(|&k| {
+                let rate = case.branch[network.branch_rows[k]].rate_a_mva;
+                rate != 0.0 && rate < 1e10
+            })
+            .collect();
+        let slacks = slack_bounds(soft, nb, limited.len(), base);
+        let s = b + shunts.len();
+        let nx = s + slacks.len();
 
         // The variables' bounds
         let mut xmin = vec![f64::NEG_INFINITY; nx];
@@ -951,6 +1364,8 @@ impl Inputs {
             let shunt = &case.switched_shunt[row];
             (xmin[b + k], xmax[b + k]) = (shunt.bmin_mvar / base, shunt.bmax_mvar / base);
         }
+        xmin[s..].fill(0.0);
+        xmax[s..].copy_from_slice(&slacks);
 
         // The linear constraints, block by block: vl, ang, ycon
         let mut rows = LinearRows::default();
@@ -973,12 +1388,6 @@ impl Inputs {
         }
         let (a, l, u) = rows.finish(nx);
 
-        let limited: Vec<usize> = (0..network.branch_rows.len())
-            .filter(|&k| {
-                let rate = case.branch[network.branch_rows[k]].rate_a_mva;
-                rate != 0.0 && rate < 1e10
-            })
-            .collect();
         let flow_max = limited
             .iter()
             .map(|&k| (case.branch[network.branch_rows[k]].rate_a_mva / base).powi(2))
@@ -1039,9 +1448,11 @@ impl Inputs {
 ///   generators' quadratic cost coefficients are 0. Each of those fixes a matrix's pattern; a
 ///   case that changes one needs a new model. So does a switched shunt's bus or status, or the
 ///   number of switched shunts.
-/// - **Built for** the options' [`switched_shunts`](AcOpfOptions::switched_shunts)
+/// - **Built for** the options' [`switched_shunts`](AcOpfOptions::switched_shunts), and which
+///   [`soft_limits`](AcOpfOptions::soft_limits) are soft with how many blocks each
 ///   ([`AcOpfModel::with_options`]): a solve with options that choose otherwise is refused
-///   with [`PowerflowError::OptionsMismatch`].
+///   with [`PowerflowError::OptionsMismatch`]. The blocks' sizes and prices are read from
+///   each solve's options.
 ///
 /// [`ac_opf_with_options`] is `AcOpfModel::with_options(case, options)?.solve(case, options)`, so a model's
 /// solve of its own case gives the same results, bit for bit.
@@ -1062,6 +1473,8 @@ pub struct AcOpfModel {
     cost_hessian: Vec<(usize, usize)>,
     /// The structure the model was built for
     switched_shunts: SwitchedShunts,
+    /// The soft limits the model was built for, whose number of blocks fixes its structure
+    soft_limits: SoftLimits,
     /// Each switched shunt's bus and status, from the model's case: they fix which are
     /// variables, or under `Fixed`, which the admittances hold
     shunt_signature: Vec<(usize, bool)>,
@@ -1117,6 +1530,10 @@ impl AcOpfModel {
             let setting = case.switched_shunt[row].bs_mvar / case.base_mva;
             x0[b + k] = setting.max(xmin[b + k]).min(xmax[b + k]);
         }
+        // Not MATPOWER's either: each soft limit's slacks at 0, the limit met, as a solve with
+        //   it hard starts
+        let s = self.problem.slack();
+        x0[s..].fill(0.0);
         x0
     }
 
@@ -1134,6 +1551,7 @@ impl AcOpfModel {
             &self.refs,
             IdenticalGenerators::Tied,
             &self.shunts,
+            &self.soft_limits,
         )?;
         let network = &self.network;
         let buses = &network.bus_rows;
@@ -1165,6 +1583,21 @@ impl AcOpfModel {
         layout
             .columns
             .extend(self.shunts.iter().map(|&row| Key::Shunt(row)));
+        let [kp, kq, kf] = soft_shape(&self.soft_limits);
+        for (active, blocks) in [(true, kp), (false, kq)] {
+            for &row in buses {
+                for surplus in [true, false] {
+                    layout
+                        .columns
+                        .extend((0..blocks).map(|j| Key::BalanceSlack(row, active, surplus, j)));
+                }
+            }
+        }
+        for k in &inputs.limited {
+            layout
+                .columns
+                .extend((0..kf).map(|j| Key::FlowSlack(branch(k), j)));
+        }
         layout.rows.extend(inputs.ties.iter().map(|row| row.key));
         Ok((layout, inputs))
     }
@@ -1214,8 +1647,10 @@ impl AcOpfModel {
 
     /// Builds the model of `case`'s network for the structure `options` choose, checking the
     /// case as [`ac_opf_with_options`] does. The structure is `options`'
-    /// [`switched_shunts`](AcOpfOptions::switched_shunts): whether the switched shunts are
-    /// variables. Its solves take options that choose the same, and any solver.
+    /// [`switched_shunts`](AcOpfOptions::switched_shunts), whether the switched shunts are
+    /// variables, and its [`soft_limits`](AcOpfOptions::soft_limits)' number of blocks of
+    /// each kind, which fix the slacks. Its solves take options that choose the same, and any
+    /// solver.
     ///
     /// Returns the errors [`ac_opf_with_options`] returns before solving.
     pub fn with_options(case: &Case, options: &AcOpfOptions) -> Result<AcOpfModel, PowerflowError> {
@@ -1235,7 +1670,14 @@ impl AcOpfModel {
                 (Vec::new(), Vec::new())
             }
         };
-        let inputs = Inputs::new(case, &network, &refs, IdenticalGenerators::Tied, &shunts)?;
+        let inputs = Inputs::new(
+            case,
+            &network,
+            &refs,
+            IdenticalGenerators::Tied,
+            &shunts,
+            &options.soft_limits,
+        )?;
         let admittances = Admittances::new(
             case,
             &network.bus_rows,
@@ -1278,6 +1720,7 @@ impl AcOpfModel {
                     CurrentLimit { n, from, to }
                 })
                 .collect(),
+            soft: SoftPrices::new(&options.soft_limits, case.base_mva),
             load: inputs.load.clone(),
             gen_buses: network.gen_buses.clone(),
             active: inputs.costs.active.clone(),
@@ -1301,6 +1744,7 @@ impl AcOpfModel {
             cost_hessian,
             network,
             switched_shunts: mode,
+            soft_limits: options.soft_limits.clone(),
             shunt_signature: shunt_signature(case),
             shunts,
             fixed_mvar,
@@ -1335,7 +1779,8 @@ impl AcOpfModel {
     ///
     /// Returns [`ac_opf_with_options`]'s errors, `PowerflowError::CaseMismatch` or
     /// `TopologyMismatch` for a case the model can't solve, and `OptionsMismatch` for options
-    /// whose `switched_shunts` differs from the model's.
+    /// whose `switched_shunts` differs from the model's, or whose `soft_limits` have a
+    /// different number of blocks of any kind.
     pub fn solve(
         &self,
         case: &Case,
@@ -1387,6 +1832,11 @@ impl AcOpfModel {
                 option: "switched_shunts",
             });
         }
+        if soft_shape(&options.soft_limits) != soft_shape(&self.soft_limits) {
+            return Err(PowerflowError::OptionsMismatch {
+                option: "soft_limits",
+            });
+        }
         Network::new(case, check_impedance)?;
         self.signature.check(case)?;
         self.check_shunts(case)?;
@@ -1402,6 +1852,7 @@ impl AcOpfModel {
             refs,
             options.identical_generators,
             &self.shunts,
+            &options.soft_limits,
         )?;
         self.check_patterns(case, &inputs)?;
         let Inputs {
@@ -1425,6 +1876,7 @@ impl AcOpfModel {
         problem.load = load;
         problem.active = costs.active.clone();
         problem.reactive = costs.reactive.clone();
+        problem.soft = SoftPrices::new(&options.soft_limits, base);
         if cost_hessian_positions(&problem) != self.cost_hessian {
             return Err(self.cost_mismatch(&problem));
         }
@@ -1526,6 +1978,16 @@ impl AcOpfModel {
             mu_sf[row] *= vf * vf;
             mu_st[row] *= vt * vt;
         }
+        // A soft limit's, |S|² ≤ (R·w + σ)², is 2 μ w (R·w + σ) per MVA
+        if let Some(soft) = problem.soft_flows(x) {
+            for (n, &k) in limited.iter().enumerate() {
+                let row = network.branch_rows[k];
+                let sigma = soft.sigma[n];
+                let (mf, mt) = (multipliers.ineq_nonlin[n], multipliers.ineq_nonlin[nl2 + n]);
+                mu_sf[row] = 2.0 * mf * soft.wf[n] * (soft.rf[n] + sigma) / base;
+                mu_st[row] = 2.0 * mt * soft.wt[n] * (soft.rt[n] + sigma) / base;
+            }
+        }
         for (n, &k) in angle_limited.iter().enumerate() {
             let row = network.branch_rows[k];
             mu_angmin[row] = per_degree(multipliers.mu_l[first_angle_row + n]);
@@ -1540,6 +2002,32 @@ impl AcOpfModel {
             mu_bmin[row] = multipliers.lower[b + k] / base;
             mu_bmax[row] = multipliers.upper[b + k] / base;
         }
+        // The soft limits' slacks, and their penalty
+        let (kp, kq) = (problem.soft.p.len(), problem.soft.q.len());
+        let mut p_imbalance_mw = vec![0.0; nbus];
+        let mut q_imbalance_mvar = vec![0.0; nbus];
+        let s = problem.slack();
+        let balances = [
+            (kp, s, &mut p_imbalance_mw),
+            (kq, s + 2 * nb * kp, &mut q_imbalance_mvar),
+        ];
+        for (blocks, first, imbalance) in balances {
+            if blocks > 0 {
+                for (i, net) in problem.net_slack(x, first, blocks).into_iter().enumerate() {
+                    imbalance[network.bus_rows[i]] = net * base;
+                }
+            }
+        }
+        let mut overload_mva = vec![0.0; nl];
+        if let Some(soft) = problem.soft_flows(x) {
+            for (n, &k) in limited.iter().enumerate() {
+                overload_mva[network.branch_rows[k]] = soft.sigma[n] * base;
+            }
+        }
+        let penalty = problem
+            .slack_prices()
+            .map(|(column, price)| price * x[column])
+            .sum();
 
         Ok(AcOpfSolution {
             vm_pu,
@@ -1566,6 +2054,10 @@ impl AcOpfModel {
             switched_bs_mvar,
             mu_bmin,
             mu_bmax,
+            p_imbalance_mw,
+            q_imbalance_mvar,
+            overload_mva,
+            penalty,
             objective: solution.f,
             status: solution.status,
             iterations: solution.iterations,
@@ -2029,5 +2521,219 @@ mpc.gencost = [
         assert!(problem.planned_lagrangian_hessian(&x, &v, &multipliers, 1e-4, &mut planned));
         let direct = problem.direct_lagrangian_hessian(&x, &v, &multipliers, 1e-4);
         assert_eq!(planned, direct);
+    }
+
+    /// `current_problem()`'s case with every kind of limit soft: three blocks of real balance,
+    /// two of reactive and three of flow, the last unbounded. The prices are small, so that
+    /// the gradient's finite differences don't lose the Hessian to cancellation.
+    fn soft_problem() -> AcOpfProblem {
+        let mut case = Case::parse(CASE).unwrap();
+        case.branch[0].rating_kind = RatingKind::Current;
+        for (bus, bs_mvar) in [(2, 10.0), (4, -5.0), (4, 15.0)] {
+            case.switched_shunt.push(SwitchedShunt {
+                bus_label: bus,
+                status: true,
+                bs_mvar,
+                bmin_mvar: -20.0,
+                bmax_mvar: 30.0,
+            });
+        }
+        let options = AcOpfOptions {
+            soft_limits: soft_limits(),
+            ..AcOpfOptions::default()
+        };
+        AcOpfModel::with_options(&case, &options).unwrap().problem
+    }
+
+    fn soft_limits() -> SoftLimits {
+        let blocks = [(2.0, 1.0), (50.0, 5.0), (f64::INFINITY, 20.0)];
+        SoftLimits {
+            p_balance: Some(Penalty::new(blocks).unwrap()),
+            q_balance: Some(Penalty::new([(3.0, 2.0), (f64::INFINITY, 4.0)]).unwrap()),
+            flow: Some(Penalty::new(blocks).unwrap()),
+        }
+    }
+
+    /// `point()`, with each slack small and positive
+    fn soft_point(problem: &AcOpfProblem) -> Vec<f64> {
+        let mut x = point(problem);
+        let s = problem.slack();
+        for (j, x) in x[s..].iter_mut().enumerate() {
+            *x = 0.01 + 0.003 * j as f64;
+        }
+        x
+    }
+
+    #[test]
+    fn the_soft_limits_have_a_slack_per_block_and_direction() {
+        let problem = soft_problem();
+        let hard = current_problem();
+        let (nb, nl) = (problem.nb, problem.flow_max.len());
+        assert_eq!(problem.slack(), hard.nx());
+        assert_eq!(problem.nx(), hard.nx() + 2 * nb * (3 + 2) + nl * 3);
+        // In per unit at base 100: prices times it, sizes divided by it
+        assert_eq!(problem.soft.p, [100.0, 500.0, 2000.0]);
+        assert_eq!(problem.soft.q, [200.0, 400.0]);
+        let bounds = slack_bounds(&soft_limits(), nb, nl, 100.0);
+        assert_eq!(bounds.len(), problem.nx() - problem.slack());
+        assert_eq!(
+            bounds[..8],
+            [
+                0.02,
+                0.5,
+                f64::INFINITY,
+                0.02,
+                0.5,
+                f64::INFINITY,
+                0.02,
+                0.5
+            ]
+        );
+    }
+
+    #[test]
+    fn the_soft_limits_add_their_slacks_and_penalties() {
+        let problem = soft_problem();
+        let hard = current_problem();
+        let x = soft_point(&problem);
+        let s = problem.slack();
+        let (nb, nl) = (problem.nb, problem.flow_max.len());
+        let (f, gradient) = problem.objective(&x);
+        let (f_hard, _) = hard.objective(&x[..s]);
+        let penalty: f64 = problem.slack_prices().map(|(j, price)| price * x[j]).sum();
+        assert_close(f, f_hard + penalty, "the objective");
+        for (j, price) in problem.slack_prices() {
+            assert_eq!(gradient[j], price);
+        }
+
+        // Each balance: the hard one's mismatch plus the surplus less the shortfall
+        let (soft, hard) = (problem.constraints(&x), hard.constraints(&x[..s]));
+        let sum = |from: usize, n: usize| x[from..from + n].iter().sum::<f64>();
+        for i in 0..nb {
+            let p = s + 6 * i;
+            let q = s + 6 * nb + 4 * i;
+            assert_close(soft.g[i], hard.g[i] + sum(p, 3) - sum(p + 3, 3), "P");
+            assert_close(
+                soft.g[nb + i],
+                hard.g[nb + i] + sum(q, 2) - sum(q + 2, 2),
+                "Q",
+            );
+        }
+        // Each flow limit: |S|² − (r + σ)², its ends sharing σ. Branch 1–2 (limited row 0)
+        //   is current-rated, r = R·Vm, and branch 3–4 (row 1) apparent power, r = R
+        let v = problem.voltages(&x);
+        let flows = problem.flow_slack();
+        for (n, rating, ends) in [(0, 0.8, Some((0, 1))), (1, 0.6, None)] {
+            let sigma = sum(flows + 3 * n, 3);
+            let (wf, wt) = ends.map_or((1.0, 1.0), |(f, t)| (v[f].norm(), v[t].norm()));
+            for (row, w) in [(n, wf), (nl + n, wt)] {
+                let s2 = hard.h[row] + (rating * w).powi(2);
+                assert_close(
+                    soft.h[row],
+                    s2 - (rating * w + sigma).powi(2),
+                    "a flow limit",
+                );
+            }
+        }
+    }
+
+    #[test]
+    // Each column is a finite difference of its own, indexing every row
+    #[allow(clippy::needless_range_loop)]
+    fn the_soft_limits_derivatives_match_finite_differences() {
+        let problem = soft_problem();
+        let x = soft_point(&problem);
+        let (nx, h) = (problem.nx(), 1e-6);
+        let constraints = problem.constraints(&x);
+        let (dg, dh) = (dense(&constraints.dg), dense(&constraints.dh));
+        let moved = |j: usize, step: f64| {
+            let mut x = x.clone();
+            x[j] += step;
+            x
+        };
+        for j in 0..nx {
+            let (up, down) = (
+                problem.constraints(&moved(j, h)),
+                problem.constraints(&moved(j, -h)),
+            );
+            for i in 0..constraints.g.len() {
+                let fd = (up.g[i] - down.g[i]) / (2.0 * h);
+                assert_close(dg[i][j], fd, &format!("dg[{i}][{j}]"));
+            }
+            for i in 0..constraints.h.len() {
+                let fd = (up.h[i] - down.h[i]) / (2.0 * h);
+                assert_close(dh[i][j], fd, &format!("dh[{i}][{j}]"));
+            }
+        }
+        let lam: Vec<f64> = (0..constraints.g.len())
+            .map(|i| 1.0 + 0.1 * i as f64)
+            .collect();
+        let mu: Vec<f64> = (0..constraints.h.len())
+            .map(|i| 0.5 + 0.2 * i as f64)
+            .collect();
+        let multipliers = NonlinearMultipliers {
+            eq: &lam,
+            ineq: &mu,
+        };
+        let hessian = dense(&problem.lagrangian_hessian(&x, multipliers, 1.0));
+        for j in 0..nx {
+            let up = lagrangian_gradient(&problem, &moved(j, h), &lam, &mu);
+            let down = lagrangian_gradient(&problem, &moved(j, -h), &lam, &mu);
+            for i in 0..nx {
+                let fd = (up[i] - down[i]) / (2.0 * h);
+                assert_close(hessian[i][j], fd, &format!("H[{i}][{j}]"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_planned_hessian_matches_the_direct_one_bit_for_bit_with_soft_limits() {
+        let problem = soft_problem();
+        let x = soft_point(&problem);
+        let v = problem.voltages(&x);
+        let constraints = problem.constraints(&x);
+        let lam: Vec<f64> = (0..constraints.g.len())
+            .map(|i| 0.3 - 0.07 * i as f64)
+            .collect();
+        let mu: Vec<f64> = (0..constraints.h.len())
+            .map(|i| 0.4 + 0.1 * i as f64)
+            .collect();
+        let multipliers = NonlinearMultipliers {
+            eq: &lam,
+            ineq: &mu,
+        };
+        let mut planned = CsrMatrix::from_triplets(0, 0, vec![]).unwrap();
+        assert!(problem.planned_lagrangian_hessian(&x, &v, &multipliers, 1e-4, &mut planned));
+        let direct = problem.direct_lagrangian_hessian(&x, &v, &multipliers, 1e-4);
+        assert_eq!(planned, direct);
+    }
+
+    #[test]
+    fn a_penalty_is_checked_and_costs_its_blocks_in_order() {
+        let penalty = Penalty::new([(2.0, 1000.0), (50.0, 5000.0), (f64::INFINITY, 1e6)]).unwrap();
+        assert_eq!(penalty.cost(0.0), 0.0);
+        assert_eq!(penalty.cost(-1.5), 1500.0);
+        assert_eq!(penalty.cost(10.0), 2000.0 + 8.0 * 5000.0);
+        assert_eq!(penalty.cost(60.0), 2000.0 + 250_000.0 + 8e6);
+        let bounded = Penalty::new([(2.0, 1.0)]).unwrap();
+        assert_eq!(bounded.cost(2.0), 2.0);
+        assert_eq!(bounded.cost(2.5), f64::INFINITY);
+        for blocks in [
+            vec![],
+            vec![(0.0, 1.0)],
+            vec![(f64::NAN, 1.0)],
+            vec![(f64::INFINITY, 1.0), (1.0, 2.0)],
+            vec![(1.0, -1.0)],
+            vec![(1.0, f64::INFINITY)],
+            vec![(1.0, 2.0), (1.0, 1.0)],
+        ] {
+            assert!(
+                matches!(
+                    Penalty::new(blocks.clone()),
+                    Err(PowerflowError::InvalidPenalty { .. })
+                ),
+                "{blocks:?}"
+            );
+        }
     }
 }

@@ -128,9 +128,10 @@ pub enum PowerflowError {
     },
     /// A model was asked to solve with options that change its structure from the options it
     /// was built for, such as the AC OPF's
-    /// [`SwitchedShunts`](crate::opf::SwitchedShunts). Build a model with the options instead.
+    /// [`SwitchedShunts`](crate::opf::SwitchedShunts) or the number of blocks of its
+    /// [`SoftLimits`](crate::opf::SoftLimits). Build a model with the options instead.
     OptionsMismatch {
-        /// The option that differs (`switched_shunts`).
+        /// The option that differs (`switched_shunts` or `soft_limits`).
         option: &'static str,
     },
     /// A solution file couldn't be written ([`crate::scopf::solution_files`]): the file
@@ -188,6 +189,13 @@ pub enum PowerflowError {
     /// A PTDF slack can't be used: a slack bus that isn't connected, or weights of the wrong
     /// length, summing to zero, or on a bus that isn't connected.
     InvalidSlack {
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// A soft limit's [`Penalty`](crate::opf::ac::Penalty) can't be used: no blocks, a size
+    /// that isn't positive, an unbounded block before the last, a price that's negative or
+    /// not finite, or prices that fall from one block to the next.
+    InvalidPenalty {
         /// What is wrong with it.
         reason: &'static str,
     },
@@ -353,6 +361,9 @@ impl fmt::Display for PowerflowError {
                 )
             }
             PowerflowError::InvalidSlack { reason } => write!(f, "invalid PTDF slack: {reason}"),
+            PowerflowError::InvalidPenalty { reason } => {
+                write!(f, "invalid soft limit penalty: {reason}")
+            }
             PowerflowError::NoConvergence {
                 iterations,
                 mismatch_pu,

@@ -151,8 +151,9 @@ impl GoInstance {
     /// [`dc_opf_outages`](crate::opf::batch::dc_opf_outages), to apply them.
     ///
     /// The ratings stay in MVA, as `Case`'s are. Challenge 1 limits a line's current, at R·v
-    /// at each end, which is R MVA only at 1 p.u.; an SCOPF scoring lines as it does has to
-    /// apply the factor v itself.
+    /// at each end, so its lines are rated by current
+    /// ([`RatingKind::Current`](crate::case::RatingKind::Current)), which the AC OPF limits
+    /// so.
     pub fn contingency_case(&self) -> Case {
         let mut case = self.case.clone();
         for branch in &mut case.branch {
