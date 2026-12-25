@@ -73,6 +73,10 @@ OPFs gained a fall-back to the predictor-corrector method, on by default. With i
 met its bar ([`scopf-s1-shunts-2026-12-24.md`](benchmarks/scopf-s1-shunts-2026-12-24.md)): the
 AC base case fails on 6 of the 240 scenarios, all Network 05's, against 42 before, and phase S1
 is complete.
+Phase S2's decisions are made too. The evaluator follows the competition's `evaluation.py`,
+which is cross-checked locally and never committed; only its reference numbers are committed.
+S2 evaluates `c_slack`'s solution and a baseline that carries the base case over to each
+contingency.
 
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 
