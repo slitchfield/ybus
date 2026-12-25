@@ -11,6 +11,28 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/slitchfield/ybus/compare/v0.5.0...v0.6.0) - 2026-12-25
+
+### Other
+
+- Write S3's survey bar, and add the soft baseline to its script
+- Defer the soft limits' robustness to goal 7, and check the data
+- Add soft limits to the AC OPF, priced in Challenge 1's blocks
+- Limit current-rated branches by current in the AC OPF
+- Give each branch a rating kind: apparent power or current
+- Write the evaluator survey's bar, and its script
+- Cross-check the evaluator against evaluation.py
+- Carry a base case over to the contingencies, for the baseline
+- Build the c_slack solution and score with it
+- Port the competition's evaluator
+- Read and write the SCOPF's solution files
+- Add the SCOPF's solution types
+- Fall back from MIPS to the predictor-corrector method in the OPFs
+- Rework the GO survey's diagnosis for continuous switched shunts
+- Make switched shunts AC OPF variables, with a Fixed opt-out
+- Keep switched shunts in a list of their own on Case
+- Mark Case and the OPF solutions non_exhaustive, and add Case::new
+
 ### Added
 
 #### `ybus_powerflow`
