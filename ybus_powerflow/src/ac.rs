@@ -13,6 +13,7 @@
 //! follow MATPOWER Technical Note 2's formulas (what its `dSbus_dV` computes); the source of
 //! those two wasn't consulted.
 
+use std::borrow::Cow;
 use std::f64::consts::PI;
 
 use ybus_sparse::compressed_matrix::{
@@ -417,8 +418,8 @@ impl Default for AcOptions {
 /// Each generator's output is its scheduled `pg_mw` plus its weight times one unknown, `Δ`
 /// (MW per unit of weight), which the power flow solves for beside the voltages. The weights
 /// aren't normalized, as pandapower's `slack_weight`s aren't, so with GO Challenge 1's
-/// participation factors `Δ` is the formulation's `Δ_k` (equation 86, without its projection
-/// onto the generators' limits).
+/// participation factors `Δ` is the formulation's `Δ_k`, and with `real_power_limits` each
+/// output is its equation 86: `max(pmin, min(pmax, pg + α·Δ))`.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct DistributedSlack {
@@ -426,12 +427,21 @@ pub struct DistributedSlack {
     /// or at a bus that isn't connected, takes no part, whatever its weight; at least one that
     /// is in service must have a positive weight.
     pub weights: Vec<f64>,
+    /// Whether each weighted generator's output is held within its real power limits,
+    /// `pmin_mw` and `pmax_mw`. One whose share would take it past a limit is held at it, and
+    /// takes no more of the slack. `false` by default, as pandapower's `enforce_p_lims`.
+    /// Unweighted generators keep their schedules either way.
+    pub real_power_limits: bool,
 }
 
 impl DistributedSlack {
-    /// A slack spread over the generators by `weights`, one per case generator row.
+    /// A slack spread over the generators by `weights`, one per case generator row, without
+    /// real power limits.
     pub fn new(weights: Vec<f64>) -> DistributedSlack {
-        DistributedSlack { weights }
+        DistributedSlack {
+            weights,
+            real_power_limits: false,
+        }
     }
 }
 
@@ -481,8 +491,12 @@ pub struct AcSolution {
     /// B″. 0 when no iteration was needed.
     pub full_factorizations: usize,
     /// With a [`DistributedSlack`], `Δ`: each generator's output is its scheduled output plus
-    /// its weight times `Δ` (MW per unit of weight). `None` with the reference bus's slack.
+    /// its weight times `Δ` (MW per unit of weight), unless it's held at a real power limit.
+    /// `None` with the reference bus's slack.
     pub delta_mw: Option<f64>,
+    /// With a [`DistributedSlack`]'s `real_power_limits`, the case generator rows held at a
+    /// real power limit at the solution, in row order. Empty otherwise.
+    pub real_limited_generators: Vec<usize>,
 }
 
 /// The unknowns of a power flow: the PV buses, the PQ buses, and both, in MATPOWER's order,
@@ -571,11 +585,22 @@ impl AcModel {
     /// `pg_mw` in the solution is its scheduled output plus its weight times `Δ`, which the
     /// solution reports as `delta_mw`.
     ///
+    /// With `slack.real_power_limits`, after each solve every weighted generator is held at
+    /// the limit its output `pg + w·Δ` passes, if any, with its weight left out, and let go
+    /// again once its output is back within its limits; the flow is solved again, from the last
+    /// voltages and `Δ`, until no generator changes. Each output is then
+    /// `max(pmin, min(pmax, pg + w·Δ))`, GO Challenge 1's projection (equation 86). The
+    /// iterations are summed over every solve.
+    ///
     /// Returns the errors [`AcModel::solve`] does, and `PowerflowError::InvalidSlack` if
     /// `slack` doesn't have one weight per generator, if a weight is negative or not finite,
-    /// if no generator in service has a positive weight, if the network has more than one
-    /// island (each would need its own `Δ`), or if `options` asks for a method other than
-    /// Newton's or for reactive limits to be enforced, which this solve doesn't do.
+    /// if no generator in service has a positive weight, if a weighted generator's `pmin_mw`
+    /// is above its `pmax_mw` with limits held, if the network has more than one island (each
+    /// would need its own `Δ`), or if `options` asks for a method other than Newton's or for
+    /// reactive limits to be enforced, which this solve doesn't do. With limits held, returns
+    /// `RealPowerLimitsInfeasible` if every weighted generator ends up held, and
+    /// `SwitchingDidNotSettle` if generators are still being held or let go after twice as
+    /// many solves as there are weighted generators, and two more.
     pub fn solve_distributed(
         &self,
         case: &Case,
@@ -604,6 +629,19 @@ impl AcModel {
         if weights.iter().all(|&weight| weight == 0.0) {
             return invalid("no generator in service has a positive weight");
         }
+        let weighted: Vec<usize> = topology
+            .gen_rows
+            .iter()
+            .copied()
+            .filter(|&row| slack.weights[row] > 0.0)
+            .collect();
+        if slack.real_power_limits
+            && weighted
+                .iter()
+                .any(|&row| case.generator[row].pmin_mw > case.generator[row].pmax_mw)
+        {
+            return invalid("a weighted generator's pmin_mw is above its pmax_mw");
+        }
         if self.island_count() > 1 {
             return invalid("the network has more than one island");
         }
@@ -612,21 +650,94 @@ impl AcModel {
         let mut roles = topology.roles();
         let others: Vec<usize> = roles.ref_buses.drain(1..).collect();
         roles.pv_buses.splice(0..0, others);
-        let v = self.start(case, &roles);
-        let mut unknowns = Unknowns::from(&roles);
-        unknowns.slack = Some(SlackUnknown {
-            reference: roles.ref_buses[0],
-            weights,
-        });
-        let sbus = self.sbus_pu(case);
-        let solved = self.newton(case, v, &sbus, &unknowns, *options)?;
-        let mut result = self.results(case, &roles, &solved);
-        let delta_mw = solved.delta * self.base_mva;
-        for &row in &topology.gen_rows {
-            result.pg_mw[row] = case.generator[row].pg_mw + slack.weights[row] * delta_mw;
+
+        // Each round solves with the held generators at their limits and out of the weights;
+        //   without limits, or with none reached, there's one round
+        let mut held: Vec<Option<f64>> = vec![None; case.generator.len()];
+        let mut working = Cow::Borrowed(case);
+        let mut v = self.start(case, &roles);
+        let (mut delta, mut iterations, mut factorizations) = (0.0, 0, 0);
+        let max_rounds = 2 * weighted.len() + 2;
+        for round in 1.. {
+            let mut weights = vec![0.0; topology.bus_rows.len()];
+            for (&row, &bus) in topology.gen_rows.iter().zip(&topology.gen_buses) {
+                if held[row].is_none() {
+                    weights[bus] += slack.weights[row];
+                }
+            }
+            if weights.iter().all(|&weight| weight == 0.0) {
+                return Err(PowerflowError::RealPowerLimitsInfeasible {
+                    generators: weighted.len(),
+                });
+            }
+            let mut unknowns = Unknowns::from(&roles);
+            unknowns.slack = Some(SlackUnknown {
+                reference: roles.ref_buses[0],
+                weights,
+            });
+            let sbus = self.sbus_pu(&working);
+            let solved = match self.newton(&working, v, delta, &sbus, &unknowns, *options) {
+                Ok(solved) => solved,
+                Err(PowerflowError::NoConvergence {
+                    iterations: last,
+                    mismatch_pu,
+                }) => {
+                    return Err(PowerflowError::NoConvergence {
+                        iterations: iterations + last,
+                        mismatch_pu,
+                    })
+                }
+                Err(err) => return Err(err),
+            };
+            iterations += solved.iterations;
+            factorizations += solved.full_factorizations;
+            delta = solved.delta;
+            let delta_mw = delta * self.base_mva;
+
+            // Each weighted generator's projection: held at the limit its output passes, if any
+            let mut changed = false;
+            if slack.real_power_limits {
+                for &row in &weighted {
+                    let generator = &case.generator[row];
+                    let output = generator.pg_mw + slack.weights[row] * delta_mw;
+                    let limit = if output > generator.pmax_mw {
+                        Some(generator.pmax_mw)
+                    } else if output < generator.pmin_mw {
+                        Some(generator.pmin_mw)
+                    } else {
+                        None
+                    };
+                    if limit != held[row] {
+                        held[row] = limit;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                let mut result = self.results(&working, &roles, &solved);
+                for &row in &topology.gen_rows {
+                    result.pg_mw[row] = match held[row] {
+                        Some(limit) => limit,
+                        None => case.generator[row].pg_mw + slack.weights[row] * delta_mw,
+                    };
+                }
+                result.iterations = iterations;
+                result.full_factorizations = factorizations;
+                result.delta_mw = Some(delta_mw);
+                result.real_limited_generators =
+                    (0..held.len()).filter(|&row| held[row].is_some()).collect();
+                return Ok(result);
+            }
+            if round == max_rounds {
+                return Err(PowerflowError::SwitchingDidNotSettle { rounds: round });
+            }
+            let schedule = working.to_mut();
+            for &row in &weighted {
+                schedule.generator[row].pg_mw = held[row].unwrap_or(case.generator[row].pg_mw);
+            }
+            v = solved.v;
         }
-        result.delta_mw = Some(delta_mw);
-        Ok(result)
+        unreachable!("the rounds end by returning")
     }
 
     /// How many islands the connected buses form through the in-service branches.
@@ -885,7 +996,7 @@ impl AcModel {
                 Some(superset) => {
                     self.newton_superset(case, v, &sbus, &unknowns, options, superset)
                 }
-                None => self.newton(case, v, &sbus, &unknowns, options),
+                None => self.newton(case, v, 0.0, &sbus, &unknowns, options),
             },
             AcMethod::FastDecoupledXb => {
                 self.fast_decoupled(case, v, &sbus, &unknowns, options, true)
@@ -896,11 +1007,12 @@ impl AcModel {
         }
     }
 
-    /// `newtonpf`, from the starting voltages `v`.
+    /// `newtonpf`, from the starting voltages `v`, and with a distributed slack, from `delta`.
     fn newton(
         &self,
         case: &Case,
         mut v: Vec<Complex<f64>>,
+        mut delta: f64,
         sbus: &[Complex<f64>],
         unknowns: &Unknowns,
         options: AcOptions,
@@ -909,7 +1021,6 @@ impl AcModel {
         let (npv, npq) = (unknowns.pv.len(), unknowns.pq.len());
         let mut vm: Vec<f64> = v.iter().map(|value| value.norm()).collect();
         let mut va: Vec<f64> = v.iter().map(|value| value.arg()).collect();
-        let mut delta = 0.0;
         let (mut f, mut norm_f) = self.mismatch(&v, delta, sbus, unknowns);
         let mut iterations = 0;
         let mut full_factorizations = 0;
@@ -1419,6 +1530,7 @@ impl AcModel {
             limited_generators: vec![],
             full_factorizations,
             delta_mw: None,
+            real_limited_generators: vec![],
         }
     }
 }

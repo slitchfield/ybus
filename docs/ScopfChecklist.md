@@ -1301,11 +1301,31 @@ MATPOWER's `enforce_q_lims`, only switches a bus from PV to PQ, never back.
         and each refusal. Five mutations (the column's sign, the mismatch's sign, the
         reference row's magnitude entries, the outputs' report, the extra reference made PQ)
         are each caught.
-- [ ] **Real power limits in the distributed slack:** a generator whose output passes a limit
+- [x] **Real power limits in the distributed slack:** a generator whose output passes a limit
       is held at it and drops out of the weights, and the flow solved again, until none
       passes, so the outputs are (86)'s projection. If every weighted generator is held, the
       solve reports it as an error. Tested against `contingency_real_power` at the solution's
       `Δ`.
+      - **Done:** `DistributedSlack::real_power_limits`, off by default, as pandapower's
+        `enforce_p_lims`. After each solve, each weighted generator's state is set from its
+        projection: held at `pmax` if `pg + w·Δ` is above it, at `pmin` if below, and free
+        otherwise. So a held generator is let go when `Δ` falls back, as
+        PowerModelsSecurityConstrained's loop releases one, and one with `pmin = pmax` can't
+        flip between them. While held, its output is its limit and its weight is left out. The
+        next solve starts from the last voltages and `Δ`. The first round is item 1's solve,
+        so a case that reaches no limit gives item 1's result exactly.
+      - **Errors:** `RealPowerLimitsInfeasible` when every weighted generator is held, and
+        `SwitchingDidNotSettle` after twice as many rounds as weighted generators, and two
+        more (item 3's switching can share it). A weighted generator with `pmin > pmax` is
+        refused as `InvalidSlack`. Unweighted generators keep their schedules, limits or not.
+      - **Tests** (each output checked as `max(pmin, min(pmax, pg + w·Δ))` within 1e-12
+        relative, every bus balancing): held at an upper limit, the reference's generator
+        taking the rest; held at a lower limit, under a surplus; held and then let go, where
+        a third generator raised to its lower limit makes `Δ` fall back; every weighted
+        generator held; inverted limits. Five mutations (never letting go, held generators
+        keeping their weight, held ones not at their limit, the share reported for a held
+        one, no lower limit) are each caught. `contingency_real_power`, which needs a GO
+        instance, checks the same projection in item 4's tests.
 - [ ] **Two-way voltage control:** a new `ReactiveLimits` variant (the enum is
       `#[non_exhaustive]`). A PV bus whose generators reach a limit becomes PQ, as now. A PQ
       bus switched that way becomes PV again when its generators' output comes back inside

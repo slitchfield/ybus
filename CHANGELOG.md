@@ -116,6 +116,13 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   the solution reports as `delta_mw`. With GO Challenge 1's participation factors as the
   weights, `Δ` is the formulation's `Δ_k`. Newton's method only, with reactive limits ignored,
   on a network of one island; the other cases are refused as `InvalidSlack`.
+  - **Real power limits,** with `real_power_limits` (off by default, as pandapower's
+    `enforce_p_lims`): a weighted generator whose share would take it past a limit is held
+    at it, and let go once it's back within, solving again until none changes, so each
+    output is Challenge 1's projection, `max(pmin, min(pmax, pg + α·Δ))` (equation 86). The
+    solution lists the held generators in `real_limited_generators`. New errors:
+    `RealPowerLimitsInfeasible`, when every weighted generator is held, and
+    `SwitchingDidNotSettle`, when the holding doesn't settle.
 
 ### Changed
 

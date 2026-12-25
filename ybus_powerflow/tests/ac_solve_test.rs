@@ -748,3 +748,134 @@ fn a_distributed_slack_refuses_what_it_cannot_use() {
         "the network has more than one island"
     );
 }
+
+/// A slack with `weights` that holds the generators within their real power limits.
+fn limited(weights: Vec<f64>) -> DistributedSlack {
+    let mut slack = DistributedSlack::new(weights);
+    slack.real_power_limits = true;
+    slack
+}
+
+/// Each weighted generator's output is GO Challenge 1's projection of its share,
+/// `max(pmin, min(pmax, pg + w·Δ))`, and every bus balances.
+fn assert_projected(case: &Case, slack: &DistributedSlack, solution: &AcSolution) {
+    assert_physical(case, solution);
+    let delta = solution.delta_mw.unwrap();
+    for (row, generator) in case.generator.iter().enumerate() {
+        let weight = slack.weights[row];
+        let projected = (generator.pg_mw + weight * delta)
+            .min(generator.pmax_mw)
+            .max(generator.pmin_mw);
+        let want = if weight > 0.0 {
+            projected
+        } else {
+            generator.pg_mw
+        };
+        assert!(
+            (solution.pg_mw[row] - want).abs() <= 1e-12 * want.abs().max(1.0),
+            "generator row {row}: {} against {want}",
+            solution.pg_mw[row]
+        );
+    }
+}
+
+#[test]
+fn a_distributed_slack_holds_a_generator_at_its_upper_limit() {
+    let mut case = network();
+    case.generator[1].pmax_mw = 60.0;
+    // Without limits, the second generator's share takes it past 60 MW
+    let free = ac_power_flow_distributed(
+        &case,
+        &AcOptions::default(),
+        &DistributedSlack::new(vec![1.0, 3.0]),
+    )
+    .unwrap();
+    assert!(free.pg_mw[1] > 60.0);
+    assert!(free.real_limited_generators.is_empty());
+    let slack = limited(vec![1.0, 3.0]);
+    let solution = ac_power_flow_distributed(&case, &AcOptions::default(), &slack).unwrap();
+    assert_projected(&case, &slack, &solution);
+    assert_eq!(solution.pg_mw[1], 60.0);
+    assert_eq!(solution.real_limited_generators, vec![1]);
+    // The reference's generator takes the rest
+    assert!(solution.delta_mw.unwrap() > free.delta_mw.unwrap());
+    assert!(solution.iterations > free.iterations);
+}
+
+#[test]
+fn a_distributed_slack_holds_a_generator_at_its_lower_limit() {
+    let mut case = network();
+    // A surplus: 150 MW scheduled against 105 of load, so Δ is negative
+    case.generator[1].pg_mw = 150.0;
+    case.generator[1].pmax_mw = 200.0;
+    let slack = limited(vec![1.0, 1.0]);
+    let solution = ac_power_flow_distributed(&case, &AcOptions::default(), &slack).unwrap();
+    assert_projected(&case, &slack, &solution);
+    assert_eq!(solution.pg_mw[0], 0.0);
+    assert_eq!(solution.real_limited_generators, vec![0]);
+    assert!(solution.delta_mw.unwrap() < -40.0);
+}
+
+#[test]
+fn a_distributed_slack_lets_a_held_generator_go_when_the_slack_falls_back() {
+    // A third generator, scheduled below its lower limit: the first solve holds the second at
+    //   its upper limit, but once the third is raised to its lower one, Δ falls and the second
+    //   is let go
+    let mut case = ac_fixture(
+        &[
+            B(1, 3, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0),
+            B(2, 2, 20.0, 5.0, 0.0, 0.0, 1.0, 0.0),
+            B(3, 1, 45.0, 15.0, 0.0, 10.0, 1.0, 0.0),
+            B(4, 1, 40.0, 12.0, 0.0, 0.0, 1.0, 0.0),
+        ],
+        &[
+            G(1, 0.0, 0.0, 100.0, -100.0, 1.04, true),
+            G(2, 40.0, 0.0, 60.0, -40.0, 1.02, true),
+            G(3, 0.0, 0.0, 0.0, 0.0, 1.0, true),
+        ],
+        &[
+            L(1, 2, 0.02, 0.06, 0.03, 0.0, 0.0, true),
+            L(2, 3, 0.03, 0.09, 0.02, 0.0, 0.0, true),
+            L(1, 3, 0.01, 0.05, 0.02, 0.0, 0.0, true),
+            L(3, 4, 0.005, 0.08, 0.0, 0.97, 0.0, true),
+        ],
+    );
+    case.generator[1].pmax_mw = 60.0;
+    case.generator[2].pmin_mw = 40.0;
+    let weights = vec![1.0, 1.0, 1.0];
+    let free = ac_power_flow_distributed(
+        &case,
+        &AcOptions::default(),
+        &DistributedSlack::new(weights.clone()),
+    )
+    .unwrap();
+    assert!(case.generator[1].pg_mw + free.delta_mw.unwrap() > 60.0);
+    assert!(free.delta_mw.unwrap() < 40.0);
+    let slack = limited(weights);
+    let solution = ac_power_flow_distributed(&case, &AcOptions::default(), &slack).unwrap();
+    assert_projected(&case, &slack, &solution);
+    assert_eq!(solution.real_limited_generators, vec![2]);
+    assert_eq!(solution.pg_mw[2], 40.0);
+    assert!(solution.pg_mw[1] < 60.0);
+}
+
+#[test]
+fn a_distributed_slack_with_every_weighted_generator_held_is_infeasible() {
+    let mut case = network();
+    case.generator[1].pmax_mw = 50.0;
+    match ac_power_flow_distributed(&case, &AcOptions::default(), &limited(vec![0.0, 1.0])) {
+        Err(PowerflowError::RealPowerLimitsInfeasible { generators: 1 }) => {}
+        other => panic!("expected RealPowerLimitsInfeasible, got {other:?}"),
+    }
+    // Inverted limits are refused before any solve
+    case.generator[1].pmin_mw = 70.0;
+    match ac_power_flow_distributed(&case, &AcOptions::default(), &limited(vec![0.0, 1.0])) {
+        Err(PowerflowError::InvalidSlack { reason }) => {
+            assert_eq!(
+                reason,
+                "a weighted generator's pmin_mw is above its pmax_mw"
+            )
+        }
+        other => panic!("expected InvalidSlack, got {other:?}"),
+    }
+}

@@ -166,6 +166,18 @@ pub enum PowerflowError {
         /// The 1-based row in the generator table.
         row: usize,
     },
+    /// A distributed slack holding generators at their real power limits found every weighted
+    /// generator held, so nothing is left to take up the slack.
+    RealPowerLimitsInfeasible {
+        /// How many weighted generators are held.
+        generators: usize,
+    },
+    /// A power flow switching generators at their limits (held, and let go again) didn't settle:
+    /// it was still switching after this many rounds.
+    SwitchingDidNotSettle {
+        /// The rounds solved.
+        rounds: usize,
+    },
     /// Enforcing reactive power limits would make a reference bus PQ in a system with several
     /// reference buses, which MATPOWER doesn't support either.
     ReferenceAtReactiveLimit {
@@ -345,6 +357,15 @@ impl fmt::Display for PowerflowError {
             PowerflowError::InvertedReactiveLimits { row } => write!(
                 f,
                 "generator row {row} has its lower reactive power limit above its upper one"
+            ),
+            PowerflowError::RealPowerLimitsInfeasible { generators } => write!(
+                f,
+                "all {generators} weighted generators are held at their real power limits, so \
+                 nothing is left to take up the slack"
+            ),
+            PowerflowError::SwitchingDidNotSettle { rounds } => write!(
+                f,
+                "the generators at their limits were still switching after {rounds} rounds"
             ),
             PowerflowError::ReferenceAtReactiveLimit { bus_label } => write!(
                 f,
