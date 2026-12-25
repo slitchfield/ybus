@@ -77,6 +77,12 @@ Phase S2's decisions are made too. The evaluator follows the competition's `eval
 which is cross-checked locally and never committed; only its reference numbers are committed.
 S2 evaluates `c_slack`'s solution and a baseline that carries the base case over to each
 contingency.
+Phase S2 is complete (2026-12-25). The port agrees with `evaluation.py` on all 240 scenarios,
+and its survey met its bar
+([`scopf-s2-evaluation-2026-12-25.md`](benchmarks/scopf-s2-evaluation-2026-12-25.md)). Every
+baseline is feasible, and scores at most 1.4e-2 of `c_slack`. Its base case penalties come
+from Challenge 1's current ratings (S3), and from the AC OPF's balance residuals, which MIPS's
+scaled feasibility test lets through (S4 and goal 7).
 
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 

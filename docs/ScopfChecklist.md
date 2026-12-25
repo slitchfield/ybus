@@ -393,6 +393,10 @@ discrete switching for voltage control is a power flow control loop. Discrete st
 
 ## Phase S2: The evaluator
 
+**Complete (2026-12-25):** the port agrees with `evaluation.py` on all 240 scenarios, and the
+survey met its bar
+([`scopf-s2-evaluation-2026-12-25.md`](benchmarks/scopf-s2-evaluation-2026-12-25.md)).
+
 Planned 2026-12-24. Our port of the competition's evaluation (F.1), so every later phase is
 judged as the competition judged it, before there's anything to judge.
 
@@ -873,8 +877,24 @@ done
          - anything else.
       6. **Times:** reading, the AC OPF and each evaluation, and peak memory. Recorded, not
          targeted, as S0 decided.
-- [ ] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
+- [x] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
       CHANGELOG entry.
+      - **Done (2026-12-25), the bar met**
+        ([`scopf-s2-evaluation-2026-12-25.md`](benchmarks/scopf-s2-evaluation-2026-12-25.md)):
+        - **Items 1 to 3:**
+          - all 480 solutions are scored on every contingency, within the limits;
+          - `c_slack`'s largest hard violation is 0 in all 240;
+          - the data test passed first.
+        - **The baseline:** feasible in all 240, with no infeasible contingency, and scoring
+          7.8e-5 to 1.4e-2 of `c_slack`. Its AC OPF matches S1's survey: the same iterations
+          and fall-backs, and the same 6 Network 05 failures.
+        - **Base case penalties over $1/h:** 146, every one put down to a cause.
+          - 121 are current ratings, for S3. A line the OPF holds at its MVA rating is over
+            `R·v`; the largest is 26.8 MVA, on Network 10.
+          - 25 are balance residuals. 6 are the Network 05 base cases at the iteration limit.
+            19 are "converged" ones, Network 03's above all, whose residual passes MIPS's
+            scaled feasibility test. These are for S4 and goal 7.
+        - **Times:** an evaluation at most 2.3 s; the AC OPFs 26 min of the 28-min run.
 
 ## Phase S3: Soft limits and current ratings
 

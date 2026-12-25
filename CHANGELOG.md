@@ -68,7 +68,9 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   - It agrees with `evaluation.py` on all 240 Original Dataset scenarios, for both
     `c_slack` and the baseline: objectives within 3e-11 relative. A data-gated test checks
     `c_slack` against `evaluation.py`'s recorded numbers. The new `scopf_evaluate`
-    example scores one scenario.
+    example scores one scenario, and `scripts/benchmark-scopf.sh` scores every scenario
+    (`docs/benchmarks/scopf-s2-evaluation-2026-12-25.md`). There, every baseline is
+    feasible, and scores at most 1.4e-2 of `c_slack`.
 - **`c_slack` and the score** (`scopf`): `ScopfSolution::c_slack` builds the competition's
   WorstCase solution, which meets every hard constraint, and `Evaluator::c_slack` evaluates
   it. `ScopfSolution::carry_over` carries any base case over to the contingencies the same
