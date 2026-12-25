@@ -8,7 +8,8 @@ in detail. The later phases are coarse, and each is planned with the maintainer 
 comes. Each unchecked item of a planned phase is sized to be one commit.
 
 **Decision points** are marked **(Decision)**. The decisions of phases S0, S1 and S2 are made
-(2026-12-24); the rest are decided with the maintainer before the phase that needs each.
+(2026-12-24), and S3's (2026-12-25); the rest are decided with the maintainer before the phase
+that needs each.
 
 ## Goals
 
@@ -898,19 +899,99 @@ done
 
 ## Phase S3: Soft limits and current ratings
 
-Coarse. The single-network pieces of the formulation, as options of the existing OPFs, so that
-Challenge 1's problem with no contingencies is solvable and scoreable.
-- **Soft balance and flow limits:** three nonnegative slacks per constraint, each bounded and
-  priced by its segment (Table 50), so the objective stays piecewise linear and convex.
-  Network 05's failures, which reactive or voltage relaxations rescued, should become priced
-  violations instead.
-- **Line current ratings** (`√(p² + q²) ≤ R·v`) beside the MVA ratings, chosen per branch: lines
-  current, transformers MVA.
-- **(Decision)** How slacks enter the model: as variables with linear costs, as Challenge 1
-  writes them, or folded into the existing piecewise-linear cost machinery. Also whether the
-  soft mode is one option or one per kind of limit.
-- **(Decision)** Whether soft limits stay off by default. Recommended: MIPS stays MATPOWER's
-  unless asked.
+Planned 2026-12-25. The base case's pieces of the formulation that the AC OPF lacks, as options
+of the existing model, so that Challenge 1's problem with no contingencies is solved as it is
+scored. S2's survey measured what they cost
+([`scopf-s2-evaluation-2026-12-25.md`](benchmarks/scopf-s2-evaluation-2026-12-25.md)):
+- **Current ratings:** a line's flow is limited to `|S| ≤ R·v` at each end, a transformer's to
+  `|S| ≤ R`, where our OPF limits both to `R`. They caused 121 of the 146
+  base case penalties over $1/h, up to 26.8 MVA over.
+- **Soft limits:** each bus's real and reactive balance and each branch's flow may be violated,
+  at a price (Table 50): blocks of 2 MW at $1000/MW, 50 MW at $5000/MW, then $1e6/MW, by bus
+  and by branch, weighted by δ = 1/2 in the base case. A branch's violation is the larger of
+  its two ends'. Our OPF holds them hard, so Network 05's 6 failures fail instead of paying.
+
+**How others do it** (read 2026-12-25):
+- **MATPOWER's `toggle_softlims`** (8.1, `lib/toggle_softlims.m`) softens each kind of limit
+  separately (`VMIN`, `VMAX`, `RATE_A`, `PMIN` and the rest), with a bounded slack per limit and a
+  linear cost. A branch's slack is shared by both ends: `|S|² − (R + s)² ≤ 0`. It has no soft
+  power balance. Costs with breakpoints are listed as future work. Its `opf.flow_lim = 'I'`
+  limits current, `|I| ≤ R`, which is `|S| ≤ R·v`, but only for a whole case.
+- **LANL's PowerModelsSecurityConstrained.jl,** written for Challenge 1 (`src/prob/opf.jl`,
+  `src/core/constraint.jl`): its "cheap" OPF gives each branch one slack, `p² + q² ≤ (R +
+  s)²`, at 5e5 $/p.u., "a conservative linear approximation" of Table 50. It holds the power
+  balance hard, and uses MVA ratings for Challenge 1 (current ratings only in its Challenge 2
+  code).
+- **PowerModels** carries an optional current rating per branch, `c_rating_a`, beside the MVA
+  one, `rate_a`, and limits whichever a branch has.
+
+**Decisions** (decided with the maintainer, 2026-12-25):
+- [x] **How slacks enter the model.** Decided: Challenge 1's own form. Each soft constraint has
+      one bounded slack per block and direction, with that block's linear price, so the
+      OPF's penalty is the evaluator's exactly. It is MATPOWER's soft-limit mechanism with
+      several blocks. On Network 10 (7,977 buses, 11,593 branches) that's about 130k bounded
+      variables, each in a single row, beside about 19k today. The alternatives were one slack
+      per direction priced by an epigraph helper, reusing the piecewise-linear cost machinery
+      (exact too, with half the variables but a row per block), and one linear price per
+      limit, as MATPOWER and PowerModelsSecurityConstrained do (smallest, but a different
+      objective from the score).
+- [x] **The options' shape, and the default.** Decided: one setting per kind (real balance,
+      reactive balance, flows), each with its blocks and prices, all off by default, so MIPS
+      stays MATPOWER's bit for bit. It follows MATPOWER's per-limit `softlims`. A
+      `GoInstance` helper turns on Challenge 1's, weighted by δ. The alternatives were one
+      switch for all of them, and turning them on for cases read from GO data, which would
+      change the model by the case's origin.
+- [x] **How a current rating is held.** Decided: a rating kind on each `Branch`, apparent
+      power (the default, MATPOWER's) or current, saying how `rate_a_mva` is read. The GO
+      converter makes lines current and transformers apparent power, and MATPOWER files read
+      as before. A new field of `Branch` is a breaking change, which 0.6.0 already is. The
+      alternatives were current ratings in fields of their own beside the MVA ones, as
+      PowerModels has them, and one setting for the case with overrides per branch, as
+      MATPOWER's `opf.flow_lim` is, which would make the options hold per-branch data.
+- [x] **Which OPFs.** Decided: the AC OPF only. S5's DC SCOPF adds the DC OPF's soft flow
+      limits when it needs them; in DC, a current rating is the MVA one, since `v` is 1. The
+      alternative was both now.
+
+**Settled by the scope:**
+- **The base case only:** its ratings are `RATE_A`. The contingencies' `RATE_C` is S4's.
+- **The forms:** a current limit is `|S|² ≤ R²·v²` and its soft form `|S|² ≤ (R·v + s)²`, as
+  PowerModelsSecurityConstrained writes Challenge 2's. An apparent power limit's soft form is
+  `|S|² ≤ (R + s)²`, as MATPOWER's. Both use the `|S|²` the model already computes. A branch's
+  slack is shared by its two ends, so it prices the larger, as the evaluator does. A bus's
+  balance has a slack per block in each direction, for real and reactive power. In per unit,
+  a block's size is divided by the base and its price multiplied by it.
+- **S2's balance residual:** a "converged" AC OPF can leave its balance a few 1e-3 p.u. out,
+  since MIPS scales its feasibility test by the cost helpers' size. Soft balance doesn't
+  change that, since the residual is in the equality itself, not in its slacks. S3's survey
+  measures it, and the fix stays S4's and goal 7's.
+
+**The items:**
+- [ ] **The rating kind** on `Branch`: apparent power by default, current from the GO converter
+      for lines. The readers and writers keep it where their formats can. A MATPOWER file
+      can't hold it, so what its writer does with a current rating is settled in this item.
+- [ ] **Current ratings in the AC OPF,** hard: `|S|² ≤ R²·v²` at each end, with its Jacobian
+      and Hessian terms. A case with no current rating solves bit for bit as before. Checked by
+      hand-worked derivatives and finite differences. MATPOWER's `opf.flow_lim = 'I'` is the
+      same limit for a whole case, so a reference run with it agrees at the optimum within the
+      solvers' tolerance.
+- [ ] **The soft limit options:** per kind, with blocks and prices, off by default. Whether
+      `AcOpfOptions` stays `Copy` (a fixed number of blocks) or holds the blocks in a `Vec`
+      is settled here.
+- [ ] **Soft flow limits:** a slack per block for each limited branch, shared by its two ends,
+      in both rating kinds.
+- [ ] **Soft balance:** a slack per block and direction for each bus's real and reactive
+      balance.
+- [ ] **The solution reports them:** each bus's real and reactive imbalance and each branch's
+      overload, as the slacks hold them, and the penalty beside the generation cost.
+- [ ] **Challenge 1's options from a `GoInstance`:** Table 50's blocks and prices at δ = 1/2,
+      every kind on.
+- [ ] **The OPF's penalty is the evaluator's:** on the hand-built test network, and on the data
+      (data-gated), the OPF's reported penalty matches `Evaluator::evaluate_base`'s for its
+      own base case, apart from the balance residual, which is reported.
+- [ ] **The survey's bar,** written before it runs, then **the survey:** every scenario's AC
+      OPF with Challenge 1's options, its base case scored by S2's evaluator and its baseline
+      against S2's. Network 05's 6 failures, the base case penalties, the balance residual and
+      the times are recorded. Recorded in `docs/benchmarks/`, with the CHANGELOG entry.
 
 ## Phase S4: The contingency response
 
