@@ -1333,6 +1333,21 @@ MATPOWER's `enforce_q_lims`, only switches a bus from PV to PQ, never back.
       held at (93 to 95). Switching that cycles is stopped and reported. MATPOWER's variants
       are unchanged. Tested on a case built to switch back, and by (94) and (95)'s residuals
       at the solution.
+      - **Decided with the maintainer (2026-12-25): one engine, both entry points.** The
+        switching goes into the distributed slack's round loop, beside item 2's real power
+        holding, so both settle together, as PowerModelsSecurityConstrained's fixpoint does.
+        `AcModel::solve` with the new variant runs that loop with the reference bus's
+        generator weighted alone, which item 1 showed matches the single slack. The reference
+        bus may then switch too, since it only fixes the angle. The alternatives were the
+        distributed solve only, with `solve` refusing the variant, and a second
+        implementation in MATPOWER's single-slack loop, with its reference promotion.
+      - **Planned details:** switching is per bus. `pfsoln`'s sharing gives each generator at
+        a bus the same fraction of its range, so the bus's total at the sum of its limits
+        puts every generator at its own, as the evaluator checks them, generator by
+        generator. A bus goes PQ when its total passes the sum by more than 5e-6 MVAr
+        (MATPOWER's threshold). It goes PV again when its voltage passes the set point the
+        wrong way for the limit it's held at, by more than a small deadband. Cycling ends
+        in item 2's `SwitchingDidNotSettle`.
 - [ ] **`scopf::response`:** one contingency's response from a base case. It builds the
       contingency's case from `contingency_case()`, with the base case's voltages as set
       points and its outputs and shunts, weights the participating generators by their
