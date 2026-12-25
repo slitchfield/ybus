@@ -273,6 +273,13 @@ method solved, and S1's fall-back from MIPS to the predictor-corrector method
     O3's bar on 13 of 46 AC cases.
   - **The SCOPF needs it most:** larger and more nonconvex problems, thousands of warm starts per
     scenario, and complementarity in the contingency response (S4) that makes them degenerate.
+  - **Soft limits break both** (S3, 2026-12-25): with Challenge 1's soft balance and flow
+    limits, MIPS fails on GO Networks 01 and 05, which converge without them, and the
+    predictor-corrector method on Network 05. MIPS lets a variable cross its bound until the
+    bound row's slack closes, and a soft limit slack below its bound lowers the objective; and
+    the penalty's prices, up to $5e5/MW-h, dwarf the bound multipliers' start. Ipopt keeps
+    variables inside their bounds and scales the objective by its gradients. Deferred here by
+    the maintainer rather than worked around in the OPF (`ScopfChecklist.md`, S3's item 8).
 - **Builds on:**
   - **Goal 5's pieces,** today options of the predictor-corrector method: Wächter and Biegler's
     filter line search with second-order corrections and feasibility restoration, Nocedal,

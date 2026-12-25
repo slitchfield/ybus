@@ -1092,7 +1092,7 @@ and the slacks can't be tested end to end without the reports.
         `PENALTY_BLOCKS_MVA`, `PENALTY_PRICES` and `BASE_CASE_WEIGHT`, which it's built from,
         so the two can't drift apart. A function rather than a `GoInstance` method: Table 50
         is the same for every instance.
-- [ ] **The OPF's penalty is the evaluator's:** on the hand-built test network, and on the data
+- [x] **The OPF's penalty is the evaluator's:** on the hand-built test network, and on the data
       (data-gated), the OPF's reported penalty matches `Evaluator::evaluate_base`'s for its
       own base case, apart from the balance residual, which is reported.
       - **The hand-built network, done** (`scopf_evaluation_test`): with 300 MW at bus 2,
@@ -1131,9 +1131,20 @@ and the slacks can't be tested end to end without the reports.
           direction has only the barrier's curvature, which is small away from the bounds:
           Newton asks for a step of thousands of p.u. along it, and the fraction-to-boundary
           rule cuts it to nothing.
-        - **Not yet decided:** how to start the slacks and their multipliers, or scale them,
-          so that the solvers see them as they see the rest. That goes to the maintainer
-          before it's built.
+        - [x] **Decided** with the maintainer (2026-12-25): **deferred to goal 7.** The soft
+          limits stay as they are, exact; S3's survey runs them with the fall-back and records
+          the failures; and robustness waits for goal 7's solver
+          (`LongTermGoals.md`, where the finding is recorded). The alternatives were scaling
+          each slack in the OPF so that MIPS's own start meets its bound rows exactly with
+          multipliers near its price (untried), and a cold start in the solvers that sets
+          chosen bound rows' slacks and multipliers, as Ipopt's `bound_push` does.
+        - **So the data check is** Network 01 scenario 1 (`go_opf_data_test`), where the
+          fall-back converges: the OPF's penalty is the evaluator's, apart from the balance
+          residual. Network 05 is left to the survey.
+      - **The data, done** (`go_opf_data_test`): on Network 01 scenario 1, which needs no
+        violation, every slack is under 1e-10 and the OPF's penalty 2.6e-4 $/h. The
+        evaluator's is 0.028 $/h, all of it the balance residual it measures (1.8e-7 p.u.),
+        within that residual's price at the first block at every bus, 4.6 $/h.
 - [ ] **The survey's bar,** written before it runs, then **the survey:** every scenario's AC
       OPF with Challenge 1's options, its base case scored by S2's evaluator and its baseline
       against S2's. Network 05's 6 failures, the base case penalties, the balance residual and
