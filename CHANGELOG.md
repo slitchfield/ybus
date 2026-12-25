@@ -74,8 +74,9 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 - **`c_slack` and the score** (`scopf`): `ScopfSolution::c_slack` builds the competition's
   WorstCase solution, which meets every hard constraint, and `Evaluator::c_slack` evaluates
   it. `ScopfSolution::carry_over` carries any base case over to the contingencies the same
-  way. From an AC OPF's base case, that's S2's baseline. `Evaluation::score` then gives a scenario's score: `c_slack` for an infeasible
-  solution, and otherwise the smaller of its objective and `c_slack`.
+  way. From an AC OPF's base case, that's S2's baseline. `Evaluation::score` then gives a
+  scenario's score: `c_slack` for an infeasible solution, and otherwise the smaller of its
+  objective and `c_slack`.
 
 ### Changed
 
@@ -101,6 +102,12 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   `bs_mvar` holds the fixed shunts only. Power flow and OPF results are unchanged, bit for bit:
   the admittances add each in-service switched shunt's setting where `bs_mvar` held it. Code
   that reads a GO case's `bs_mvar` for the bus's whole shunt needs to add the switched shunts.
+- **Breaking: `Branch` has a new field, `rating_kind`** (goal 3, phase S3): a `RatingKind`
+  that says whether the branch's ratings limit its apparent power (`ApparentPower`, the
+  default) or its current (`Current`, `|S| ≤ R·Vm` at each end). Code that builds a `Branch`
+  by struct literal needs the field, or `..` from an existing branch. MATPOWER files read as
+  `ApparentPower`. A GO case's lines read as `Current` and its transformers as
+  `ApparentPower`, as Challenge 1 rates them.
 
 ## [0.5.0](https://github.com/slitchfield/ybus/compare/v0.4.2...v0.5.0) - 2026-12-24
 

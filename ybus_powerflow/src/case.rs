@@ -187,12 +187,18 @@ pub struct Branch {
     pub x: f64,
     /// Total line charging susceptance (p.u.).
     pub b: f64,
-    /// Long-term MVA rating; 0 means unlimited.
+    /// Long-term rating (MVA); 0 means unlimited. How it limits the flow is `rating_kind`'s.
     pub rate_a_mva: f64,
-    /// Short-term MVA rating; 0 means unlimited.
+    /// Short-term rating (MVA); 0 means unlimited.
     pub rate_b_mva: f64,
-    /// Emergency MVA rating; 0 means unlimited.
+    /// Emergency rating (MVA); 0 means unlimited.
     pub rate_c_mva: f64,
+    /// What the ratings limit: the apparent power at each end ([`RatingKind::ApparentPower`],
+    /// the default, as MATPOWER reads them), or the current ([`RatingKind::Current`], as the GO
+    /// Competition's Challenge 1 rates lines). Nothing reads it yet: the AC OPF will
+    /// (`docs/ScopfChecklist.md`, phase S3). A MATPOWER file can't hold it, so a case read from
+    /// one rates every branch by apparent power.
+    pub rating_kind: RatingKind,
     /// Transformer off-nominal turns ratio as in the file, where 0 means a line (equivalent to
     /// 1). See [`Branch::effective_tap`].
     pub tap_ratio: f64,
@@ -213,6 +219,21 @@ pub struct Branch {
     /// Transformer magnetizing susceptance (p.u.), to ground at the from bus and not divided by
     /// the tap ratio: PSS/E's MAG2. See [`Branch::g_mag`].
     pub b_mag: f64,
+}
+
+/// What a branch's ratings limit ([`Branch::rating_kind`]). A rating `R` is in MVA either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RatingKind {
+    /// The apparent power at each end, `|S| ≤ R`: MATPOWER's flow limit (its default
+    /// `opf.flow_lim = 'S'`), and the GO Competition's for transformers. The default.
+    #[default]
+    ApparentPower,
+    /// The current at each end, `|I| ≤ R` in per unit, which is `|S| ≤ R·Vm` at that end's
+    /// voltage magnitude `Vm` (p.u.): a rating in MVA at 1 p.u. voltage. MATPOWER's
+    /// `opf.flow_lim = 'I'` limits every branch so, and the GO Competition's Challenge 1 limits
+    /// lines so (its equations 52 and 54, `√(p² + q²) ≤ R·v`).
+    Current,
 }
 
 impl Branch {

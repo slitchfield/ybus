@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use ybus_powerflow::ac::{AcMethod, AcModel, AcOptions};
 use ybus_powerflow::case::go::{GoFile, RawCase};
-use ybus_powerflow::case::{Branch, Bus, BusType, Gen, SwitchedShunt};
+use ybus_powerflow::case::{Branch, Bus, BusType, Gen, RatingKind, SwitchedShunt};
 use ybus_powerflow::powerflow_error::PowerflowError;
 
 fn fixture_lines() -> Vec<String> {
@@ -75,6 +75,7 @@ fn generator(label: usize, pg: f64, qg: f64, qmax: f64, qmin: f64, vg: f64) -> G
     }
 }
 
+/// A line's branch: its ratings limit current (Challenge 1's equations 52 and 54)
 fn branch(from: usize, to: usize, r: f64, x: f64, b: f64, ratings: [f64; 3]) -> Branch {
     Branch {
         from_label: from,
@@ -85,6 +86,7 @@ fn branch(from: usize, to: usize, r: f64, x: f64, b: f64, ratings: [f64; 3]) -> 
         rate_a_mva: ratings[0],
         rate_b_mva: ratings[1],
         rate_c_mva: ratings[2],
+        rating_kind: RatingKind::Current,
         tap_ratio: 0.0,
         shift_deg: 0.0,
         status: true,
@@ -156,8 +158,9 @@ fn the_fixture_converts_row_by_row() {
     assert_eq!(case.gencost, None);
 
     // Branches: the lines, then the transformers, with WINDV1/WINDV2 as the tap, ANG1 as the
-    //   shift and MAG2 as the magnetizing susceptance. The second transformer's CZ 2 means the
-    //   same as 1, so its R1-2 and X1-2 are read as they are.
+    //   shift and MAG2 as the magnetizing susceptance, and their ratings limiting apparent
+    //   power. The second transformer's CZ 2 means the same as 1, so its R1-2 and X1-2 are
+    //   read as they are.
     let branches = [
         branch(1, 2, 0.01, 0.1, 0.02, [250.0, 0.0, 300.0]),
         Branch {
@@ -169,11 +172,13 @@ fn the_fixture_converts_row_by_row() {
             tap_ratio: 1.025,
             shift_deg: -3.0,
             b_mag: -2.5e-3,
+            rating_kind: RatingKind::ApparentPower,
             ..branch(2, 3, 2e-3, 0.08, 0.0, [200.0, 0.0, 240.0])
         },
         Branch {
             tap_ratio: 1.0,
             status: false,
+            rating_kind: RatingKind::ApparentPower,
             ..branch(1, 4, 1e-3, 0.05, 0.0, [100.0, 0.0, 110.0])
         },
     ];

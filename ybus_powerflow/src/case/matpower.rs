@@ -33,7 +33,7 @@
 
 use std::collections::HashMap;
 
-use super::{Branch, Bus, BusType, Case, Gen, GenCost};
+use super::{Branch, Bus, BusType, Case, Gen, GenCost, RatingKind};
 use crate::powerflow_error::PowerflowError;
 
 /// The columns each table must have. Extra columns, such as the results MATPOWER appends to
@@ -979,6 +979,9 @@ fn branch_from_row(row: &Row) -> Result<Branch, PowerflowError> {
         rate_a_mva: v[5],
         rate_b_mva: v[6],
         rate_c_mva: v[7],
+        // MATPOWER's ratings limit apparent power unless opf.flow_lim says otherwise, which
+        // isn't part of the file
+        rating_kind: RatingKind::ApparentPower,
         tap_ratio: v[8],
         shift_deg: v[9],
         status: v[10] != 0.0,

@@ -966,9 +966,18 @@ scored. S2's survey measured what they cost
   measures it, and the fix stays S4's and goal 7's.
 
 **The items:**
-- [ ] **The rating kind** on `Branch`: apparent power by default, current from the GO converter
+- [x] **The rating kind** on `Branch`: apparent power by default, current from the GO converter
       for lines. The readers and writers keep it where their formats can. A MATPOWER file
       can't hold it, so what its writer does with a current rating is settled in this item.
+      - **Done:** `Branch::rating_kind`, a `RatingKind`: `ApparentPower` (the default) or
+        `Current`, `#[non_exhaustive]`. The MATPOWER reader gives `ApparentPower`. The GO
+        converter gives lines `Current` and transformers `ApparentPower`.
+      - **No writer to settle:** the crate writes no MATPOWER files, and the C interface reads
+        and sets branches by column without building them, so neither needed a change. A
+        column for it can come when the C interface gains the soft limits.
+      - **Tests:** the GO fixture's branches (`go_case_test`), and a MATPOWER file's
+        (`data_model_test`). Setting lines to `ApparentPower` in the converter fails the
+        first.
 - [ ] **Current ratings in the AC OPF,** hard: `|S|² ≤ R²·v²` at each end, with its Jacobian
       and Hessian terms. A case with no current rating solves bit for bit as before. Checked by
       hand-worked derivatives and finite differences. MATPOWER's `opf.flow_lim = 'I'` is the
