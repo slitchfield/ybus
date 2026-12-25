@@ -487,9 +487,35 @@ and every hard constraint is met. Our port builds this solution itself and write
         - **`ScopfSolution::check`** names the first table that doesn't fit, with the new
           `PowerflowError::SolutionMismatch`.
         - **Tests:** `tests/scopf_solution_test.rs`, on the small GO fixture.
-- [ ] **The files (E):** `solution1.txt` and `solution2.txt` read and written, with errors
+- [x] **The files (E):** `solution1.txt` and `solution2.txt` read and written, with errors
       naming the file and line, as the case readers' do. Floats are written in Rust's shortest
       round-trip form. Round-trip tests.
+      - **Done:** `scopf::solution_files`, with `read_solution1`, `read_solution2`,
+        `write_solution1` and `write_solution2` on readers and writers, and
+        `ScopfSolution::read_files` and `write_files` on paths.
+        - **Reading follows `evaluation.py`:**
+          - rows are keyed by bus number and by (bus, ID), in any order;
+          - IDs and labels are compared without quotes or blanks (its `clean_string`), so
+            WorstCase's `'1 '` is ID `1`;
+          - contingency blocks come in any order;
+          - header text isn't checked.
+        - **Stricter than `evaluation.py`:** a number must be finite, and an empty line may
+          only come at the end. Errors are `GoParse`, with the new `GoFile::Solution1` and
+          `Solution2`.
+        - **Writing** gives the instance's order, IDs and labels trimmed and unquoted, and
+          floats with `{:?}`. A value that isn't finite is refused with the new
+          `PowerflowError::WriteFailed`, which also reports I/O errors.
+        - **Tests:** `tests/scopf_solution_files_test.rs`:
+          - a bit-for-bit round trip, including -0.0, subnormals and 1e300;
+          - the exact written layout;
+          - the quoted, shuffled layout, with CRLF line endings;
+          - each error's file, line and message.
+          - Mutation checks: comparing IDs with their quotes, and skipping empty lines
+            between blocks, each fail two tests.
+        - **At full size** (Offline Network 10 scenario 1: 7,977 buses, 570 generators,
+          2,402 contingencies), `solution2.txt` is 20,553,914 lines and 1.2 GB. It round
+          trips exactly, writing in 16.7 s and reading in 14.5 s on the development laptop.
+          This is fast enough next to the solves, so it isn't optimised.
 - [ ] **The evaluator:** the base case and each contingency, ported from `evaluation.py`'s
       `eval_base` and `eval_ctg`. It returns a summary (the objective, the cost, the base case
       and contingency penalties, the largest violation of each kind and where it is, and

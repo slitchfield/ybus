@@ -46,6 +46,15 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   `Δ_k`. `OperatingPoint::from_ac_opf` builds a base case from an AC OPF of the instance's case,
   and `ScopfSolution::check` checks that a solution fits its instance, with the new
   `PowerflowError::SolutionMismatch`.
+- **The SCOPF's solution files** (`scopf::solution_files`): `solution1.txt` and
+  `solution2.txt` read and written, as `ScopfSolution::read_files` and `write_files` or on any
+  reader or writer.
+  - Reading follows the competition's evaluator: rows in any order, and IDs and labels
+    compared without quotes or blanks.
+  - Errors name the file and line, with the new `GoFile::Solution1` and `GoFile::Solution2`.
+  - Floats are written in their shortest form that reads back exactly. A value that isn't
+    finite is refused with the new `PowerflowError::WriteFailed`, which also reports I/O
+    errors.
 
 ### Changed
 

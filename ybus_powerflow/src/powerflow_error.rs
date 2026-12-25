@@ -10,7 +10,7 @@ use crate::case::go::GoFile;
 #[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub enum PowerflowError {
-    /// A case file couldn't be read.
+    /// A case file, or a solution file ([`crate::scopf::solution_files`]), couldn't be read.
     NoCaseFile {
         /// The path that was tried.
         bad_path: PathBuf,
@@ -132,6 +132,12 @@ pub enum PowerflowError {
     OptionsMismatch {
         /// The option that differs (`switched_shunts`).
         option: &'static str,
+    },
+    /// A solution file couldn't be written ([`crate::scopf::solution_files`]): the file
+    /// couldn't be created or written, or a value isn't finite, which the files can't hold.
+    WriteFailed {
+        /// What failed.
+        reason: String,
     },
     /// A SCOPF solution doesn't fit the GO instance it's for: one of its tables has a
     /// different length from the instance's ([`ScopfSolution::check`]).
@@ -309,6 +315,9 @@ impl fmt::Display for PowerflowError {
                 "the model was built for a different {option} option; build a model with these \
                  options"
             ),
+            PowerflowError::WriteFailed { reason } => {
+                write!(f, "the solution couldn't be written: {reason}")
+            }
             PowerflowError::SolutionMismatch {
                 what,
                 expected,

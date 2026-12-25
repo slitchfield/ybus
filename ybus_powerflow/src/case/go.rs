@@ -39,7 +39,8 @@ pub use raw::{
 pub use rop::{RawCostTable, RawCosts, RawDispatchTable, RawDispatchUnit};
 
 /// One of the files of a GO Challenge 1 instance, as errors name it: the four that make it up,
-/// and the datasets' `inputfiles.ini`, which says where they are.
+/// the datasets' `inputfiles.ini`, which says where they are, and the two of a solution
+/// ([`crate::scopf::solution_files`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum GoFile {
@@ -55,6 +56,10 @@ pub enum GoFile {
     /// each scenario's own and which the network's; see
     /// [`GoInstance::from_scenario_dir`].
     InputFiles,
+    /// `solution1.txt`: a solution's base case.
+    Solution1,
+    /// `solution2.txt`: a solution's contingency responses.
+    Solution2,
 }
 
 impl GoFile {
@@ -66,6 +71,8 @@ impl GoFile {
             GoFile::Inl => "case.inl",
             GoFile::Con => "case.con",
             GoFile::InputFiles => "inputfiles.ini",
+            GoFile::Solution1 => "solution1.txt",
+            GoFile::Solution2 => "solution2.txt",
         }
     }
 }
