@@ -1,9 +1,9 @@
 //! The optimal power flows through C: what the DC and AC OPFs share, their solver codes and the
 //! settings both solvers have, read and written on either OPF's options.
 
-use ybus_powerflow::opf::{KktFactorization, OpfSolver};
+use ybus_powerflow::opf::{History, KktFactorization, OpfSolver, Solution};
 
-use crate::boundary::{arg_mut, get_value, guard, Failure};
+use crate::boundary::{arg_mut, arg_ref, get_value, guard, Failure};
 use crate::status::ybus_status;
 
 pub mod ac;
@@ -18,6 +18,10 @@ pub type ybus_opf_solver = i32;
 pub const YBUS_OPF_MIPS: ybus_opf_solver = 1;
 /// The primal-dual method with Mehrotra's predictor-corrector, on the same problem.
 pub const YBUS_OPF_MEHROTRA: ybus_opf_solver = 2;
+
+/// No fall-back: a solve that ends without converging is reported as it ended
+/// (`ybus_ac_opf_options_set_fallback`, `ybus_dc_opf_options_set_fallback`).
+pub const YBUS_OPF_NO_FALLBACK: ybus_opf_solver = 0;
 
 /// How the solver's KKT system is factored.
 #[allow(non_camel_case_types)]
@@ -52,6 +56,105 @@ pub(crate) fn status_code(status: ybus_powerflow::opf::Status) -> ybus_opf_statu
 pub(crate) trait OpfOptions {
     fn solver(&self) -> &OpfSolver;
     fn solver_mut(&mut self) -> &mut OpfSolver;
+    fn fallback(&self) -> Option<&OpfSolver>;
+    fn fallback_mut(&mut self) -> &mut Option<OpfSolver>;
+    /// The solver a code makes options for, at this OPF's settings for it
+    fn preset(code: ybus_opf_solver) -> Option<OpfSolver>;
+}
+
+/// A solver's code
+fn solver_code(solver: &OpfSolver) -> Result<ybus_opf_solver, Failure> {
+    match solver {
+        OpfSolver::Mips(_) => Ok(YBUS_OPF_MIPS),
+        OpfSolver::Mehrotra(_) => Ok(YBUS_OPF_MEHROTRA),
+        other => Err(Failure::InvalidValue(format!(
+            "the solver {other:?} has no code in this library"
+        ))),
+    }
+}
+
+/// The code of the solver that took a solution's iterations
+pub(crate) fn produced_by(solution: &Solution) -> ybus_opf_solver {
+    match solution.history {
+        History::Mips(_) => YBUS_OPF_MIPS,
+        History::Mehrotra(_) => YBUS_OPF_MEHROTRA,
+    }
+}
+
+/// Sets the fall-back from its code: `YBUS_OPF_NO_FALLBACK`, or a solver at this OPF's settings
+/// for it.
+///
+/// # Safety
+///
+/// `options` must be null or live options that nothing else is using.
+pub(crate) unsafe fn set_fallback<O: OpfOptions>(
+    options: *mut O,
+    code: ybus_opf_solver,
+) -> ybus_status {
+    guard(|| {
+        // SAFETY: options is as the caller promised
+        let options = unsafe { arg_mut(options, "options") }?;
+        let fallback = match code {
+            YBUS_OPF_NO_FALLBACK => None,
+            code => Some(O::preset(code).ok_or_else(|| {
+                Failure::InvalidValue(format!("{code} isn't a fall-back, 0, 1 or 2"))
+            })?),
+        };
+        *options.fallback_mut() = fallback;
+        Ok(())
+    })
+}
+
+/// Writes the fall-back's code through `out`, `YBUS_OPF_NO_FALLBACK` for none.
+///
+/// # Safety
+///
+/// `options` must be null or live options, and `out` null or a writable `ybus_opf_solver`.
+pub(crate) unsafe fn get_fallback<O: OpfOptions>(
+    options: *const O,
+    out: *mut ybus_opf_solver,
+) -> ybus_status {
+    // SAFETY: as the caller promised
+    unsafe {
+        get_value(options, "options", out, |options| {
+            options
+                .fallback()
+                .map_or(Ok(YBUS_OPF_NO_FALLBACK), solver_code)
+        })
+    }
+}
+
+/// Writes whether a solve fell back through `fell_back` and, when it did, the first attempt's
+/// status and iterations through `status` and `iterations`, which are left alone otherwise.
+///
+/// # Safety
+///
+/// `handle` must be null or a live solution, and the three outputs null or writable.
+pub(crate) unsafe fn get_first_attempt<H>(
+    handle: *const H,
+    first_attempt: impl FnOnce(&H) -> Option<&Solution>,
+    fell_back: *mut bool,
+    status: *mut ybus_opf_status,
+    iterations: *mut usize,
+) -> ybus_status {
+    guard(|| {
+        // SAFETY: the pointers are as the caller promised
+        let (handle, fell_back, status, iterations) = unsafe {
+            (
+                arg_ref(handle, "solution")?,
+                arg_mut(fell_back, "fell_back")?,
+                arg_mut(status, "status")?,
+                arg_mut(iterations, "iterations")?,
+            )
+        };
+        let attempt = first_attempt(handle);
+        *fell_back = attempt.is_some();
+        if let Some(attempt) = attempt {
+            *status = status_code(attempt.status);
+            *iterations = attempt.iterations;
+        }
+        Ok(())
+    })
 }
 
 /// The settings both solvers have, by reference into either's options.
@@ -266,12 +369,8 @@ pub(crate) unsafe fn get_solver<O: OpfOptions>(
 ) -> ybus_status {
     // SAFETY: as the caller promised
     unsafe {
-        get_value(options, "options", out, |options| match options.solver() {
-            OpfSolver::Mips(_) => Ok(YBUS_OPF_MIPS),
-            OpfSolver::Mehrotra(_) => Ok(YBUS_OPF_MEHROTRA),
-            other => Err(Failure::InvalidValue(format!(
-                "the solver {other:?} has no code in this library"
-            ))),
+        get_value(options, "options", out, |options| {
+            solver_code(options.solver())
         })
     }
 }

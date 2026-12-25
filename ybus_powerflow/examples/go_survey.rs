@@ -43,7 +43,7 @@ use ybus_powerflow::opf::ac::{AcOpfModel, AcOpfOptions, AcOpfSolution};
 use ybus_powerflow::opf::batch::OpfOutage;
 use ybus_powerflow::opf::dc::{dc_opf_with_options, DcOpfOptions};
 use ybus_powerflow::opf::ties::{identical_generators, marginal_ties, OpfModel};
-use ybus_powerflow::opf::{IdenticalGenerators, OpfStart, Status, SwitchedShunts};
+use ybus_powerflow::opf::{IdenticalGenerators, OpfStart, Solution, Status, SwitchedShunts};
 
 /// The columns.
 ///
@@ -55,7 +55,11 @@ use ybus_powerflow::opf::{IdenticalGenerators, OpfStart, Status, SwitchedShunts}
 ///   `error: ` and the error), `_objective` ($/h; empty for an error), `_iterations` and `_ms`;
 ///   and for the DC OPF, the AC OPF, and the contingency's two solves, `_marginal_tie_units`,
 ///   the tie analysis of a failed solve's point (`marginal_ties`, by network for DC and by
-///   bus for AC), empty where it converged or returned an error.
+///   bus for AC), empty where it converged or returned an error; and `_fallback`, empty unless
+///   MIPS ended without converging and the OPF fell back to the predictor-corrector method
+///   (`AcOpfOptions::fallback`, on by default, `docs/ScopfChecklist.md` S1), when it's MIPS's
+///   outcome and iterations, such as `max iterations/150`: the solve's other columns are then
+///   the fall-back's, with `_ms` the two together.
 /// - `ac_dc_ratio`: the AC objective over the DC one, where both converged.
 /// - **The switched shunts** (`docs/ScopfChecklist.md`, S1's bar, item 7): the base case's
 ///   switched shunt variables (`shunt_variables`: in service at a bus that isn't isolated),
@@ -65,8 +69,9 @@ use ybus_powerflow::opf::{IdenticalGenerators, OpfStart, Status, SwitchedShunts}
 /// - **The AC diagnosis,** empty where the AC OPF converged: the outcome with reactive limits
 ///   widened (`ac_reactive`), ratings removed (`ac_ratings`), voltage limits widened
 ///   (`ac_voltage`) and all three (`ac_all`), with the switched shunts held at their settings
-///   (`ac_fixed`, `SwitchedShunts::Fixed`), and with the predictor-corrector (`ac_mehrotra`),
-///   and `ac_solver_failure`, `true` if none of those converged.
+///   (`ac_fixed`, `SwitchedShunts::Fixed`), each with the default fall-back, and with the
+///   predictor-corrector alone (`ac_mehrotra`, which repeats the fall-back's solve), and
+///   `ac_solver_failure`, `true` if none of those converged.
 /// - **The contingency:** its `ctg_label` and `ctg_element` (`branch <from>-<to>-<circuit>` or
 ///   `generator <bus>-<id>`), its base's solve (`ctg_base_`), whether the outage started warm
 ///   (`ctg_warm`), and the outage's solve (`ctg_`); then, where the outage started warm and
@@ -76,17 +81,19 @@ use ybus_powerflow::opf::{IdenticalGenerators, OpfStart, Status, SwitchedShunts}
 ///   for the base case, a run converging when both its solves do.
 const HEADER: &str = "bundle,part,network,scenario,buses,loads,fixed_shunts,generators,lines,\
                       transformers,switched_shunts,contingencies,read_ms,tie_groups,tie_units,\
-                      dc_outcome,dc_objective,dc_iterations,dc_ms,dc_marginal_tie_units,\
+                      dc_outcome,dc_objective,dc_iterations,dc_ms,dc_marginal_tie_units,dc_fallback,\
                       ac_outcome,ac_objective,ac_iterations,ac_ms,ac_marginal_tie_units,\
+                      ac_fallback,\
                       ac_dc_ratio,shunt_variables,shunts_binit_outside,ac_shunts_at_limit,\
                       ac_reactive,ac_ratings,ac_voltage,ac_all,ac_fixed,ac_mehrotra,\
                       ac_solver_failure,\
                       ctg_label,ctg_element,\
                       ctg_base_outcome,ctg_base_objective,ctg_base_iterations,ctg_base_ms,\
-                      ctg_base_marginal_tie_units,\
+                      ctg_base_marginal_tie_units,ctg_base_fallback,\
                       ctg_warm,ctg_outcome,ctg_objective,ctg_iterations,ctg_ms,\
-                      ctg_marginal_tie_units,\
+                      ctg_marginal_tie_units,ctg_fallback,\
                       ctg_cold_outcome,ctg_cold_objective,ctg_cold_iterations,ctg_cold_ms,\
+                      ctg_cold_fallback,\
                       ctg_reactive,ctg_ratings,ctg_voltage,ctg_all,ctg_fixed,ctg_mehrotra,\
                       ctg_solver_failure";
 
@@ -145,18 +152,25 @@ struct Solve {
     ms: f64,
     /// The tie analysis's units at a failed solve's point
     marginal_tie_units: Option<usize>,
+    /// MIPS's outcome and iterations, where it failed and the OPF fell back
+    fallback: Option<(Status, usize)>,
 }
 
+/// A solve's status, objective and iterations, and the first attempt's status and iterations
+/// where the OPF fell back
+type Summary = (Status, f64, usize, Option<(Status, usize)>);
+
 impl Solve {
-    fn new<E: fmt::Display>(result: &Result<(Status, f64, usize), E>, start: Instant) -> Solve {
+    fn new<E: fmt::Display>(result: &Result<Summary, E>, start: Instant) -> Solve {
         let ms = start.elapsed().as_secs_f64() * 1e3;
         match result {
-            Ok((status, objective, iterations)) => Solve {
+            Ok((status, objective, iterations, fallback)) => Solve {
                 outcome: status_name(*status).to_string(),
                 objective: Some(*objective),
                 iterations: Some(*iterations),
                 ms,
                 marginal_tie_units: None,
+                fallback: *fallback,
             },
             Err(err) => Solve {
                 outcome: format!("error: {}", csv_text(&err.to_string())),
@@ -164,6 +178,7 @@ impl Solve {
                 iterations: None,
                 ms,
                 marginal_tie_units: None,
+                fallback: None,
             },
         }
     }
@@ -182,10 +197,21 @@ impl Solve {
         self
     }
 
-    /// The tie analysis's column
+    /// The tie analysis's and the fall-back's columns
     fn ties_column(&self) -> String {
-        self.marginal_tie_units
-            .map_or(String::new(), |units| units.to_string())
+        format!(
+            "{},{}",
+            self.marginal_tie_units
+                .map_or(String::new(), |units| units.to_string()),
+            self.fallback_column()
+        )
+    }
+
+    /// The fall-back's column: MIPS's outcome and iterations, where the OPF fell back
+    fn fallback_column(&self) -> String {
+        self.fallback.map_or(String::new(), |(status, iterations)| {
+            format!("{}/{iterations}", status_name(status))
+        })
     }
 
     fn columns(&self) -> String {
@@ -212,8 +238,17 @@ fn csv_text(text: &str) -> String {
     text.replace(',', ";").replace(['\n', '\r'], " ")
 }
 
-fn summary(solution: &AcOpfSolution) -> (Status, f64, usize) {
-    (solution.status, solution.objective, solution.iterations)
+fn summary(solution: &AcOpfSolution) -> Summary {
+    (
+        solution.status,
+        solution.objective,
+        solution.iterations,
+        first_attempt(solution.first_attempt.as_ref()),
+    )
+}
+
+fn first_attempt(attempt: Option<&Solution>) -> Option<(Status, usize)> {
+    attempt.map(|attempt| (attempt.status, attempt.iterations))
 }
 
 /// How far from a limit a switched shunt counts as at it (MVAr): 1e-4 p.u. on a 100 MVA base,
@@ -415,9 +450,14 @@ fn run(scenario: &Path, data: &Path) -> Result<String, String> {
     let start = Instant::now();
     let dc_result = dc_opf_with_options(case, &DcOpfOptions::default());
     let dc = Solve::new(
-        &dc_result
-            .as_ref()
-            .map(|s| (s.status, s.objective, s.iterations)),
+        &dc_result.as_ref().map(|s| {
+            (
+                s.status,
+                s.objective,
+                s.iterations,
+                first_attempt(s.first_attempt.as_ref()),
+            )
+        }),
         start,
     )
     .with_ties(
@@ -485,9 +525,10 @@ fn run(scenario: &Path, data: &Path) -> Result<String, String> {
     row.push(solve.columns());
     row.push(solve.ties_column());
     row.push(if warm && !solve.converged() {
-        cold_outage(&contingency_case, outage, &options).columns()
+        let cold = cold_outage(&contingency_case, outage, &options);
+        format!("{},{}", cold.columns(), cold.fallback_column())
     } else {
-        ",,,".to_string()
+        ",,,,".to_string()
     });
     row.push(diagnosis(failed, &contingency_case, |case, options| {
         let (base, _, solve) = contingency(case, outage, options);

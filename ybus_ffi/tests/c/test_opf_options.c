@@ -46,6 +46,26 @@ int main(void) {
     CHECK(ybus_dc_opf_options_get_kkt_factorization(dc, &kkt) == YBUS_OK);
     CHECK(kkt == YBUS_KKT_LDLT);
 
+    /* The fall-back: the predictor-corrector method for MIPS's options, none for its own, and
+     * set, read back and refused */
+    CHECK(ybus_ac_opf_options_get_fallback(ac, &solver) == YBUS_OK);
+    CHECK(solver == YBUS_OPF_MEHROTRA);
+    CHECK(ybus_dc_opf_options_get_fallback(dc, &solver) == YBUS_OK);
+    CHECK(solver == YBUS_OPF_MEHROTRA);
+    CHECK(ybus_ac_opf_options_get_fallback(mehrotra, &solver) == YBUS_OK);
+    CHECK(solver == YBUS_OPF_NO_FALLBACK);
+    CHECK(ybus_ac_opf_options_set_fallback(mehrotra, YBUS_OPF_MIPS) == YBUS_OK);
+    CHECK(ybus_ac_opf_options_get_fallback(mehrotra, &solver) == YBUS_OK);
+    CHECK(solver == YBUS_OPF_MIPS);
+    CHECK(ybus_dc_opf_options_set_fallback(dc, YBUS_OPF_NO_FALLBACK) == YBUS_OK);
+    CHECK(ybus_dc_opf_options_get_fallback(dc, &solver) == YBUS_OK);
+    CHECK(solver == YBUS_OPF_NO_FALLBACK);
+    CHECK(ybus_ac_opf_options_set_fallback(ac, 3) == YBUS_ERROR_INVALID_VALUE);
+    CHECK(strcmp(last_message(), "3 isn't a fall-back, 0, 1 or 2") == 0);
+    CHECK(ybus_ac_opf_options_get_fallback(ac, &solver) == YBUS_OK);
+    CHECK(solver == YBUS_OPF_MEHROTRA);
+    CHECK(ybus_dc_opf_options_set_fallback(dc, YBUS_OPF_MEHROTRA) == YBUS_OK);
+
     /* Refused values change nothing */
     CHECK(ybus_dc_opf_options_set_feastol(dc, -1.0) == YBUS_ERROR_INVALID_VALUE);
     CHECK(strcmp(last_message(), "the feastol -1 isn't positive and finite") == 0);

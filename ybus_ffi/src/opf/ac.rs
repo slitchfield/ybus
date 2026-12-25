@@ -4,9 +4,10 @@ use ybus_powerflow::opf::ac::{ac_opf_with_options, AcOpfOptions, AcOpfSolution};
 use ybus_powerflow::opf::OpfSolver;
 
 use super::{
-    get_float, get_kkt, get_max_iterations, get_solver, set_float, set_kkt, set_max_iterations,
-    status_code, ybus_kkt_factorization, ybus_opf_solver, ybus_opf_status, Float, OpfOptions,
-    YBUS_OPF_MEHROTRA, YBUS_OPF_MIPS,
+    get_fallback, get_first_attempt, get_float, get_kkt, get_max_iterations, get_solver,
+    produced_by, set_fallback, set_float, set_kkt, set_max_iterations, status_code,
+    ybus_kkt_factorization, ybus_opf_solver, ybus_opf_status, Float, OpfOptions, YBUS_OPF_MEHROTRA,
+    YBUS_OPF_MIPS,
 };
 use crate::boundary::{arg_ref, free_handle, get_value, guard, new_handle, Failure};
 use crate::case::columns::{
@@ -34,6 +35,22 @@ impl OpfOptions for YbusAcOpfOptions {
 
     fn solver_mut(&mut self) -> &mut OpfSolver {
         &mut self.options.solver
+    }
+
+    fn fallback(&self) -> Option<&OpfSolver> {
+        self.options.fallback.as_ref()
+    }
+
+    fn fallback_mut(&mut self) -> &mut Option<OpfSolver> {
+        &mut self.options.fallback
+    }
+
+    fn preset(code: ybus_opf_solver) -> Option<OpfSolver> {
+        match code {
+            YBUS_OPF_MIPS => Some(AcOpfOptions::default().solver),
+            YBUS_OPF_MEHROTRA => Some(AcOpfOptions::mehrotra().solver),
+            _ => None,
+        }
     }
 }
 
@@ -299,6 +316,39 @@ pub unsafe extern "C" fn ybus_ac_opf_options_get_kkt_factorization(
     unsafe { get_kkt(options, out) }
 }
 
+/// Sets the solver a solve falls back to when the options' solver ends without converging,
+/// started cold: `YBUS_OPF_MEHROTRA`, the default for MIPS's options, `YBUS_OPF_MIPS`, each at
+/// the settings `ybus_ac_opf_options_new` makes for it, or `YBUS_OPF_NO_FALLBACK`, the
+/// default for the predictor-corrector method's options, to report the failure as it is. The
+/// other setters change the options' own solver, not the fall-back. Returns
+/// `YBUS_ERROR_INVALID_VALUE`, changing nothing, for another code.
+///
+/// # Safety
+///
+/// `options` must be null or live options that nothing else is using.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ybus_ac_opf_options_set_fallback(
+    options: *mut YbusAcOpfOptions,
+    code: ybus_opf_solver,
+) -> ybus_status {
+    // SAFETY: as the caller promised
+    unsafe { set_fallback(options, code) }
+}
+
+/// Writes the fall-back's code through `out`: a solver's, or `YBUS_OPF_NO_FALLBACK`.
+///
+/// # Safety
+///
+/// `options` must be null or live options, and `out` null or a writable `ybus_opf_solver`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ybus_ac_opf_options_get_fallback(
+    options: *const YbusAcOpfOptions,
+    out: *mut ybus_opf_solver,
+) -> ybus_status {
+    // SAFETY: as the caller promised
+    unsafe { get_fallback(options, out) }
+}
+
 /// An AC optimal power flow's results, indexed like the case's tables, as `runopf` reports
 /// them, made by `ybus_ac_opf` and freed by `ybus_ac_opf_solution_free`. They're reported
 /// whether or not the solver converged: see `ybus_ac_opf_solution_status`.
@@ -501,6 +551,53 @@ pub unsafe extern "C" fn ybus_ac_opf_solution_status(
         get_value(solution, "solution", out, |s| {
             Ok(status_code(s.solution.status))
         })
+    }
+}
+
+/// Writes the code of the solver that produced the solution through `out`: the options' solver,
+/// or the fall-back's when the solve fell back.
+///
+/// # Safety
+///
+/// `solution` must be null or a live solution, and `out` null or a writable `ybus_opf_solver`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ybus_ac_opf_solution_solver(
+    solution: *const YbusAcOpfSolution,
+    out: *mut ybus_opf_solver,
+) -> ybus_status {
+    // SAFETY: as the caller promised
+    unsafe {
+        get_value(solution, "solution", out, |s| {
+            Ok(produced_by(&s.solution.solver))
+        })
+    }
+}
+
+/// Writes whether the solve fell back through `fell_back`: whether the options' solver ended
+/// without converging and the fall-back solved it again. When it did, writes the first
+/// attempt's status and iterations through `status` and `iterations`, which are left alone
+/// otherwise.
+///
+/// # Safety
+///
+/// `solution` must be null or a live solution, `fell_back` null or a writable `bool`, `status`
+/// null or a writable `ybus_opf_status`, and `iterations` null or a writable `size_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ybus_ac_opf_solution_first_attempt(
+    solution: *const YbusAcOpfSolution,
+    fell_back: *mut bool,
+    status: *mut ybus_opf_status,
+    iterations: *mut usize,
+) -> ybus_status {
+    // SAFETY: as the caller promised
+    unsafe {
+        get_first_attempt(
+            solution,
+            |s| s.solution.first_attempt.as_ref(),
+            fell_back,
+            status,
+            iterations,
+        )
     }
 }
 

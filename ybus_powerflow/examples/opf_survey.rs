@@ -531,6 +531,8 @@ fn survey(path: &Path, references: Option<&Path>, settings: Settings) -> Result<
                 line_search,
             );
             options.identical_generators = identical;
+            // The named solver alone, without the fall-back, as the earlier records ran
+            options.fallback = None;
             let (t, n, s) = time(|| dc_opf_with_options(&case, &options));
             (t, n, s.map(|s| Fields::dc(&s)))
         }
@@ -546,6 +548,8 @@ fn survey(path: &Path, references: Option<&Path>, settings: Settings) -> Result<
                 line_search,
             );
             options.identical_generators = identical;
+            // The named solver alone, without the fall-back, as the earlier records ran
+            options.fallback = None;
             let (t, n, s) = time(|| ac_opf_with_options(&case, &options));
             (t, n, s.map(|s| Fields::ac(&s)))
         }

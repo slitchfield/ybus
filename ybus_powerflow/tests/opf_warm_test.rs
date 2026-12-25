@@ -363,6 +363,8 @@ fn a_warm_start_from_its_own_solution_starts_there() {
             let solution = model.solve(&case, &options).unwrap();
             assert!(solution.converged(), "{name}");
             let mut start = options;
+            // No fall-back, which would finish the solve stopped at its start
+            start.fallback = None;
             start.solver = match start.solver {
                 OpfSolver::Mips(mut o) => {
                     (o.warm_shift, o.max_it) = (1e-12, 0);

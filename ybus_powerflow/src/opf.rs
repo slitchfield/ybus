@@ -12,6 +12,11 @@
 //!   ([`IdenticalGenerators`]), its one departure from MATPOWER's problem on MATPOWER's cases,
 //!   and the tie analysis of a failed solve.
 //!
+//! A solve whose solver ends without converging is solved again, cold, by a fall-back: the
+//! predictor-corrector method by default (`fallback` in [`ac::AcOpfOptions`] and
+//! [`dc::DcOpfOptions`]), whose result the solution then holds, with the first attempt in its
+//! `first_attempt`. A solve MIPS converges on is MATPOWER's, bit for bit, either way.
+//!
 //! The solvers' types this module's API names are re-exported here, from their options
 //! ([`MipsOptions`], [`MehrotraOptions`], [`KktFactorization`]) to their results ([`Solution`],
 //! [`Status`], [`Multipliers`], [`History`], [`KktResiduals`]) and refusals ([`InteriorPointError`]), so that a caller
@@ -294,6 +299,27 @@ impl OpfSolver {
                 OpfSolver::Mehrotra(options)
             }
         }
+    }
+}
+
+/// Solves by `solver` from `start` and, if that ends without converging and there's a
+/// `fallback`, again by the fall-back, cold from `x0` (`AcOpfOptions::fallback`,
+/// `DcOpfOptions::fallback`). Returns the result and, when the fall-back ran, the first
+/// attempt. A refusal by either solver is returned as it is: only options out of range or
+/// inputs of the wrong shape are refused, so a fall-back refusing is a mistake in its options.
+pub(crate) fn solve_with_fallback(
+    solver: &OpfSolver,
+    fallback: Option<&OpfSolver>,
+    start: Start<'_>,
+    x0: &[f64],
+    run: impl Fn(&OpfSolver, Start<'_>) -> Result<Solution, InteriorPointError>,
+) -> Result<(Solution, Option<Solution>), InteriorPointError> {
+    let first = run(solver, start)?;
+    match fallback {
+        Some(fallback) if first.status != Status::Converged => {
+            Ok((run(fallback, Start::Cold(x0))?, Some(first)))
+        }
+        _ => Ok((first, None)),
     }
 }
 

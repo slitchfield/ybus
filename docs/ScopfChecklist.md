@@ -337,22 +337,40 @@ discrete switching for voltage control is a power flow control loop. Discrete st
       which this covers only for a warm start that fails.
 
       **Items** (after the decisions):
-      - [ ] **The option** in both OPFs' options, `Default`, `mehrotra()`, and the docs.
-      - [ ] **The retry** in `AcOpfModel::solve_from` and `DcOpfModel::solve_from`, after the
-            first solve and before the results are read onto the case's tables.
-      - [ ] **The report** on both solutions.
-      - [ ] **Tests:** a solve forced to fail (MIPS with `max_it` 2) returns the fall-back's
-            converged result, and reports the first attempt; with the fall-back off, it returns
-            the failure as today; a converged solve is identical with and without it, bit for
-            bit; a refused problem isn't retried; a warm start that fails falls back as decided.
-            The MATPOWER reference tests and the 72-case snapshot, with the failed cases' changes
-            listed in the commit.
-      - [ ] **The C interface:** a setter and getter for the fall-back on both options handles,
-            and a getter for the first attempt's status, as new functions (the ABI policy).
-      - [ ] **The survey's tool:** a column per solve for the solver that produced the result,
-            and the first attempt's outcome and iterations. The diagnosis's predictor-corrector
-            rerun stays, for solves that fail both.
-      - [ ] **The CHANGELOG** for 0.6.0: Added (the option and the report), and Changed (a
+      - [x] **The option** in both OPFs' options: `fallback: Option<OpfSolver>`, `Some` of the
+            `mehrotra()` preset's solver in `Default` and `None` in `mehrotra()`, with the
+            module and field docs.
+      - [x] **The retry:** `opf::solve_with_fallback`, shared by `AcOpfModel::solve_from` and
+            `DcOpfModel::solve_from`, after the first solve and before the results are read onto
+            the case's tables. A refusal by either solver is returned, since only options out of
+            range or inputs of the wrong shape are refused.
+      - [x] **The report:** `first_attempt: Option<Solution>` on both solutions. `solver`,
+            `status`, `iterations` and every result are the fall-back's when it ran.
+      - [x] **Tests** (`tests/opf_fallback_test.rs`): the defaults; a converged solve equal with
+            and without the fall-back, bit for bit; a solve forced to fail (MIPS with `max_it`
+            2) returning the preset's own cold solve, bit for bit, with the first attempt kept,
+            and the failure as before without the fall-back; a failed warm start falling back
+            cold, which fails with the fall-back started warm instead; a refusal not retried, a
+            refusing fall-back reported, and one never needed never run; either order; and DC.
+            Two existing tests read MIPS's start by stopping it at once, which the fall-back
+            would finish (`opf_outage_test`, `opf_warm_test`), so they turn it off.
+      - [x] **The tools that measure a named solver** turn it off: `opf_survey`, `opf_batch`,
+            `opf_sequence` and `profile_pf`, so their runs stay comparable with the earlier
+            records, and the 72-case snapshot, which `opf_survey` makes, is unchanged.
+      - [x] **The C interface:** `ybus_{ac,dc}_opf_options_set_fallback` and `_get_fallback`,
+            by solver code or `YBUS_OPF_NO_FALLBACK`, each code at that OPF's settings for it;
+            `ybus_{ac,dc}_opf_solution_solver`, the solver that produced the result; and
+            `ybus_{ac,dc}_opf_solution_first_attempt`, whether it fell back, with the first
+            attempt's status and iterations. New functions, as the ABI policy has it, in
+            `symbols.txt`, with C tests. The DC test of a solve stopped after one iteration turns
+            the fall-back off.
+      - [x] **The survey's tool** (`go_survey`): a `_fallback` column per solve, empty unless the
+            OPF fell back, and then MIPS's outcome and iterations (such as
+            `numerical failure/111`). The diagnosis's predictor-corrector rerun stays, for solves
+            that fail both. Tried on bundle 2's Offline Network 07 scenario 1 and bundle 1's
+            Real-Time Network 10 scenario 2: each AC base now converges by the fall-back, and the
+            latter's contingency base too.
+      - [x] **The CHANGELOG** for 0.6.0: Added (the option and the report), and Changed (a
             solve MIPS fails now returns the predictor-corrector method's result by default).
 
       Then the survey runs again, under the bar above, with the number of fall-backs recorded

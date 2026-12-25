@@ -12,7 +12,8 @@ Power flow for electrical grids, validated against
   method or the fast-decoupled XB and BX methods, optionally enforcing generators' reactive
   limits.
 - **DC and AC optimal power flow** (`opf::dc::dc_opf`, `opf::ac::ac_opf`), as MATPOWER's
-  `rundcopf` and `runopf` compute them with MIPS, or by a predictor-corrector method. The
+  `rundcopf` and `runopf` compute them with MIPS, or by a predictor-corrector method. A solve
+  MIPS doesn't finish falls back to the predictor-corrector method by default (`fallback`). The
   solvers are [`ybus_ipm`](https://crates.io/crates/ybus_ipm)'s.
 - **Many OPF solves on one network:** kept models warm-started from an earlier solution
   (`opf::ac::AcOpfModel`, `opf::dc::DcOpfModel`), and batches of a case's outages

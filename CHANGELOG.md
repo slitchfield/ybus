@@ -32,6 +32,13 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   that choose otherwise is refused with the new `PowerflowError::OptionsMismatch`. A kept
   model also refuses a case whose switched shunts' buses, statuses or number differ, with
   `TopologyMismatch`.
+- **A solver fall-back, `fallback` in `AcOpfOptions` and `DcOpfOptions`** (goal 3, phase S1):
+  when the OPF's solver ends without converging, the OPF solves the problem again, cold, with
+  the fall-back, by default the predictor-corrector method at its `mehrotra()` settings. Set it
+  to `None` for the failure as it ended, or to any `OpfSolver`, so either order is possible.
+  The solutions' new `first_attempt` holds the first solver's result when the solve fell back,
+  and `solver`, `status` and `iterations` are then the fall-back's. A refusal isn't retried.
+  The `mehrotra()` presets have no fall-back.
 
 ### Changed
 
@@ -40,6 +47,11 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 - **The AC OPF's results change for GO cases with switched shunts,** which are now variables
   by default (see `SwitchedShunts` above). `SwitchedShunts::Fixed` gives the earlier results,
   bit for bit.
+- **A solve that MIPS doesn't finish now falls back to the predictor-corrector method by
+  default** (see `fallback` above), and returns its result. Where the fall-back converges, a
+  solve that used to fail now converges, with prices that may differ more from MATPOWER's than
+  MIPS's would. A solve MIPS converges on is unchanged, bit for bit. `fallback: None` gives the
+  earlier results, failures included.
 - **Breaking: `Case`, `AcOpfSolution` and `DcOpfSolution` are `#[non_exhaustive]`** (goal 3,
   `docs/ScopfChecklist.md` phase S1), so later fields don't break code again. Code outside the
   crate can no longer build them by struct literal, or match them without `..`. Build a case

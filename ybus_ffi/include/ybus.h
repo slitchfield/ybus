@@ -366,6 +366,10 @@ typedef int32_t ybus_opf_status;
 // The primal-dual method with Mehrotra's predictor-corrector, on the same problem.
 #define YBUS_OPF_MEHROTRA 2
 
+// No fall-back: a solve that ends without converging is reported as it ended
+// (`ybus_ac_opf_options_set_fallback`, `ybus_dc_opf_options_set_fallback`).
+#define YBUS_OPF_NO_FALLBACK 0
+
 // LU: MATPOWER's choice, and MIPS's default.
 #define YBUS_KKT_LU 1
 
@@ -1326,6 +1330,27 @@ ybus_status ybus_ac_opf_options_set_kkt_factorization(struct ybus_ac_opf_options
 ybus_status ybus_ac_opf_options_get_kkt_factorization(const struct ybus_ac_opf_options *options,
                                                       ybus_kkt_factorization *out);
 
+// Sets the solver a solve falls back to when the options' solver ends without converging,
+// started cold: `YBUS_OPF_MEHROTRA`, the default for MIPS's options, `YBUS_OPF_MIPS`, each at
+// the settings `ybus_ac_opf_options_new` makes for it, or `YBUS_OPF_NO_FALLBACK`, the
+// default for the predictor-corrector method's options, to report the failure as it is. The
+// other setters change the options' own solver, not the fall-back. Returns
+// `YBUS_ERROR_INVALID_VALUE`, changing nothing, for another code.
+//
+// # Safety
+//
+// `options` must be null or live options that nothing else is using.
+ybus_status ybus_ac_opf_options_set_fallback(struct ybus_ac_opf_options *options,
+                                             ybus_opf_solver code);
+
+// Writes the fall-back's code through `out`: a solver's, or `YBUS_OPF_NO_FALLBACK`.
+//
+// # Safety
+//
+// `options` must be null or live options, and `out` null or a writable `ybus_opf_solver`.
+ybus_status ybus_ac_opf_options_get_fallback(const struct ybus_ac_opf_options *options,
+                                             ybus_opf_solver *out);
+
 // Solves `case`'s AC optimal power flow, as MATPOWER's `runopf` does, with `options` (`NULL`
 // for MATPOWER's defaults), into a new solution in `*out`.
 //
@@ -1419,6 +1444,29 @@ ybus_status ybus_ac_opf_solution_iterations(const struct ybus_ac_opf_solution *s
 // `ybus_opf_status`.
 ybus_status ybus_ac_opf_solution_status(const struct ybus_ac_opf_solution *solution,
                                         ybus_opf_status *out);
+
+// Writes the code of the solver that produced the solution through `out`: the options' solver,
+// or the fall-back's when the solve fell back.
+//
+// # Safety
+//
+// `solution` must be null or a live solution, and `out` null or a writable `ybus_opf_solver`.
+ybus_status ybus_ac_opf_solution_solver(const struct ybus_ac_opf_solution *solution,
+                                        ybus_opf_solver *out);
+
+// Writes whether the solve fell back through `fell_back`: whether the options' solver ended
+// without converging and the fall-back solved it again. When it did, writes the first
+// attempt's status and iterations through `status` and `iterations`, which are left alone
+// otherwise.
+//
+// # Safety
+//
+// `solution` must be null or a live solution, `fell_back` null or a writable `bool`, `status`
+// null or a writable `ybus_opf_status`, and `iterations` null or a writable `size_t`.
+ybus_status ybus_ac_opf_solution_first_attempt(const struct ybus_ac_opf_solution *solution,
+                                               bool *fell_back,
+                                               ybus_opf_status *status,
+                                               size_t *iterations);
 
 // Makes DC OPF options for `solver` in `*out`: MATPOWER's defaults for `YBUS_OPF_MIPS` (MIPS, with
 // `feastol` 5e-6), or for `YBUS_OPF_MEHROTRA` the predictor-corrector method's tuned settings,
@@ -1557,6 +1605,27 @@ ybus_status ybus_dc_opf_options_set_kkt_factorization(struct ybus_dc_opf_options
 ybus_status ybus_dc_opf_options_get_kkt_factorization(const struct ybus_dc_opf_options *options,
                                                       ybus_kkt_factorization *out);
 
+// Sets the solver a solve falls back to when the options' solver ends without converging,
+// started cold: `YBUS_OPF_MEHROTRA`, the default for MIPS's options, `YBUS_OPF_MIPS`, each at
+// the settings `ybus_dc_opf_options_new` makes for it, or `YBUS_OPF_NO_FALLBACK`, the
+// default for the predictor-corrector method's options, to report the failure as it is. The
+// other setters change the options' own solver, not the fall-back. Returns
+// `YBUS_ERROR_INVALID_VALUE`, changing nothing, for another code.
+//
+// # Safety
+//
+// `options` must be null or live options that nothing else is using.
+ybus_status ybus_dc_opf_options_set_fallback(struct ybus_dc_opf_options *options,
+                                             ybus_opf_solver code);
+
+// Writes the fall-back's code through `out`: a solver's, or `YBUS_OPF_NO_FALLBACK`.
+//
+// # Safety
+//
+// `options` must be null or live options, and `out` null or a writable `ybus_opf_solver`.
+ybus_status ybus_dc_opf_options_get_fallback(const struct ybus_dc_opf_options *options,
+                                             ybus_opf_solver *out);
+
 // Solves `case`'s DC optimal power flow, as MATPOWER's `rundcopf` does, with `options` (`NULL`
 // for MATPOWER's defaults), into a new solution in `*out`.
 //
@@ -1645,6 +1714,29 @@ ybus_status ybus_dc_opf_solution_iterations(const struct ybus_dc_opf_solution *s
 // `ybus_opf_status`.
 ybus_status ybus_dc_opf_solution_status(const struct ybus_dc_opf_solution *solution,
                                         ybus_opf_status *out);
+
+// Writes the code of the solver that produced the solution through `out`: the options' solver,
+// or the fall-back's when the solve fell back.
+//
+// # Safety
+//
+// `solution` must be null or a live solution, and `out` null or a writable `ybus_opf_solver`.
+ybus_status ybus_dc_opf_solution_solver(const struct ybus_dc_opf_solution *solution,
+                                        ybus_opf_solver *out);
+
+// Writes whether the solve fell back through `fell_back`: whether the options' solver ended
+// without converging and the fall-back solved it again. When it did, writes the first
+// attempt's status and iterations through `status` and `iterations`, which are left alone
+// otherwise.
+//
+// # Safety
+//
+// `solution` must be null or a live solution, `fell_back` null or a writable `bool`, `status`
+// null or a writable `ybus_opf_status`, and `iterations` null or a writable `size_t`.
+ybus_status ybus_dc_opf_solution_first_attempt(const struct ybus_dc_opf_solution *solution,
+                                               bool *fell_back,
+                                               ybus_opf_status *status,
+                                               size_t *iterations);
 
 #ifdef __cplusplus
 }  // extern "C"

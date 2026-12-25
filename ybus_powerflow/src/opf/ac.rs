@@ -61,8 +61,8 @@ use crate::opf::derivatives::{
 };
 use crate::opf::ties::ties;
 use crate::opf::{
-    helper_start, per_degree, reference_buses, starting_point, tie_rows, IdenticalGenerators, Key,
-    Layout, LinearRows, OpfSolver, OpfStart, TieRow, WarmStart,
+    helper_start, per_degree, reference_buses, solve_with_fallback, starting_point, tie_rows,
+    IdenticalGenerators, Key, Layout, LinearRows, OpfSolver, OpfStart, TieRow, WarmStart,
 };
 use crate::powerflow_error::PowerflowError;
 use crate::topology::{Network, Signature};
@@ -83,6 +83,14 @@ pub struct AcOpfOptions {
     /// default) or held at their settings. It decides the model's structure, so a kept model is
     /// built for it ([`AcOpfModel::with_options`]).
     pub switched_shunts: SwitchedShunts,
+    /// The solver a solve falls back to when `solver` ends without converging, started cold
+    /// whatever the first solve's start, or `None` to report the failure as it is. The default
+    /// is the predictor-corrector method, as [`AcOpfOptions::mehrotra`] sets it, which
+    /// converged on every case MIPS did and more, but whose prices differ more from
+    /// MATPOWER's, so a solve MIPS converges on stays MATPOWER's, bit for bit
+    /// (`docs/ScopfChecklist.md`, phase S1). The solution keeps the first attempt
+    /// ([`AcOpfSolution::first_attempt`]). `mehrotra()` sets `None`.
+    pub fallback: Option<OpfSolver>,
 }
 
 /// How the AC OPF treats a case's switched shunts ([`Case::switched_shunt`]), which only cases
@@ -116,6 +124,7 @@ impl Default for AcOpfOptions {
             solver: OpfSolver::Mips(mips),
             identical_generators: IdenticalGenerators::Tied,
             switched_shunts: SwitchedShunts::Continuous,
+            fallback: Some(AcOpfOptions::mehrotra().solver),
         }
     }
 }
@@ -137,6 +146,7 @@ impl AcOpfOptions {
             solver: OpfSolver::Mehrotra(mehrotra),
             identical_generators: IdenticalGenerators::Tied,
             switched_shunts: SwitchedShunts::Continuous,
+            fallback: None,
         }
     }
 }
@@ -211,8 +221,12 @@ pub struct AcOpfSolution {
     pub residuals: KktResiduals,
     /// The solver's own result, on the model's variables `[Va, Vm, Pg, Qg, y, b]` (`b` the
     /// switched shunts' susceptances, under [`SwitchedShunts::Continuous`]) and constraints,
-    /// with each iteration's record
+    /// with each iteration's record. `status`, `iterations` and the results above are this
+    /// solver's: the fall-back's, when one ran.
     pub solver: Solution,
+    /// The first solver's result when it ended without converging and the solve fell back
+    /// ([`AcOpfOptions::fallback`]), `None` when no fall-back ran
+    pub first_attempt: Option<Solution>,
 }
 
 impl AcOpfSolution {
@@ -1344,14 +1358,19 @@ impl AcOpfModel {
         let start = trimmed.as_ref().map_or(start, OpfStart::Mapped);
         let warm = start.warm_start();
         let start = start.solver_start(&x0, &warm);
-        let solution = match &options.solver {
-            OpfSolver::Mips(options) => {
-                mips_from(&problem, &constraints, start, options).map_err(refused)?
-            }
-            OpfSolver::Mehrotra(options) => {
-                mehrotra_from(&problem, &constraints, start, options).map_err(refused)?
-            }
-        };
+        let (solution, first_attempt) = solve_with_fallback(
+            &options.solver,
+            options.fallback.as_ref(),
+            start,
+            &x0,
+            |solver, start| match solver {
+                OpfSolver::Mips(options) => mips_from(&problem, &constraints, start, options),
+                OpfSolver::Mehrotra(options) => {
+                    mehrotra_from(&problem, &constraints, start, options)
+                }
+            },
+        )
+        .map_err(refused)?;
         let residuals = kkt_residuals(&problem, &constraints, &solution.x, &solution.multipliers)
             .expect("the solver's multipliers fit its problem");
 
@@ -1453,6 +1472,7 @@ impl AcOpfModel {
             iterations: solution.iterations,
             residuals,
             solver: solution,
+            first_attempt,
         })
     }
 
