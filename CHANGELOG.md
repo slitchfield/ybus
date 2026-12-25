@@ -123,6 +123,16 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
     solution lists the held generators in `real_limited_generators`. New errors:
     `RealPowerLimitsInfeasible`, when every weighted generator is held, and
     `SwitchingDidNotSettle`, when the holding doesn't settle.
+- **Two-way reactive limits, `ReactiveLimits::TwoWay`** (goal 3, phase S4): GO Challenge 1's
+  PV/PQ condition (equations 93 to 95), which MATPOWER's `enforce_q_lims` doesn't meet. A bus
+  past its generators' reactive limits is made PQ with them at their limits, as MATPOWER does,
+  and holds its voltage again once its voltage passes its set point the wrong way for the
+  limit, which MATPOWER never does. Newton's method, with the distributed slack, where it
+  settles together with the real power limits, or with the reference bus's (`AcModel::solve`
+  takes the first generator at the first reference bus as the only weight). The reference
+  bus may switch too, keeping the angles fixed. On case2383wp, MATPOWER's `AllAtOnce` holds
+  266 generators and ends with the condition broken by up to 0.089 p.u.; `TwoWay` lets 18
+  go and meets it.
 
 ### Changed
 

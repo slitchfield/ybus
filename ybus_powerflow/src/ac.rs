@@ -371,6 +371,20 @@ pub enum ReactiveLimits {
     AllAtOnce,
     /// The same, but only the largest violation each round (`enforce_q_lims = 2`).
     OneAtATime,
+    /// Both ways, as GO Challenge 1's PV/PQ condition requires (equations 93 to 95), which
+    /// MATPOWER doesn't do. After each solve, a bus holding its voltage whose generators'
+    /// reactive output passes the sum of their limits (by more than 5e-6 MVAr) is made PQ,
+    /// with each generator at its limit. A bus held at its upper limit holds its voltage again
+    /// once the voltage rises above its set point (by more than 1e-6 p.u.), and one held at its
+    /// lower limit once it falls below. The flow is solved again, from the last voltages,
+    /// until no bus switches. The reference bus may switch too: it still fixes the angles.
+    ///
+    /// Newton's method only. [`AcModel::solve`] solves it with the first generator at the
+    /// first reference bus taking up the slack, as [`AcModel::solve_distributed`] with that
+    /// generator weighted alone, so other reference buses hold their voltages as PV buses.
+    /// With [`AcModel::solve_distributed`], the switching settles together with the
+    /// slack's real power limits.
+    TwoWay,
 }
 
 /// Options for the AC power flow. `Default` gives MATPOWER's defaults, for Newton's method.
@@ -483,8 +497,9 @@ pub struct AcSolution {
     /// Fast-decoupled measures it divided by each bus's voltage magnitude, as `fdpf` does.
     pub mismatch_pu: f64,
     /// The case generator rows held at a reactive power limit when limits are enforced, in the
-    /// order they were found (each round's in MATPOWER's internal order: by bus, then by row).
-    /// Empty when limits are ignored or none was reached.
+    /// order they were found (each round's in MATPOWER's internal order: by bus, then by row),
+    /// or with [`ReactiveLimits::TwoWay`], those held at the solution, in row order. Empty when
+    /// limits are ignored or none was reached.
     pub limited_generators: Vec<usize>,
     /// How many matrices were factored afresh. Newton's method: 1 when every later iteration
     /// refactored the Jacobian with the first factorization's pivots. Fast-decoupled: 2, B′ and
@@ -499,10 +514,12 @@ pub struct AcSolution {
     pub real_limited_generators: Vec<usize>,
 }
 
-/// The unknowns of a power flow: the PV buses, the PQ buses, and both, in MATPOWER's order,
-/// and a distributed slack's `Δ` if there is one.
+/// The unknowns of a power flow, in MATPOWER's order, and a distributed slack's `Δ` if there
+/// is one. The angles are unknown at the buses in `pv_pq`, and the magnitudes (with their
+/// reactive power rows) at those in `pq`. Usually `pv_pq` is the PV buses then `pq`, but a
+/// reference bus switched to PQ by [`ReactiveLimits::TwoWay`] is in `pq` alone: its magnitude
+/// is free, its angle still fixed.
 struct Unknowns {
-    pv: Vec<usize>,
     pq: Vec<usize>,
     pv_pq: Vec<usize>,
     slack: Option<SlackUnknown>,
@@ -555,7 +572,8 @@ impl AcModel {
     /// - **Results:** `pfsoln`'s: the slack at each reference bus, reactive output at REF and PV
     ///   buses, and every in-service branch's flows at both ends.
     ///
-    /// Reactive power limits aren't enforced, as in `runpf`'s default. Returns
+    /// Reactive power limits aren't enforced, as in `runpf`'s default; `options.reactive_limits`
+    /// enforces them, MATPOWER's way or [`ReactiveLimits::TwoWay`]. Returns
     /// `PowerflowError::CaseMismatch` if `case`'s tables differ in length from the model's,
     /// `TopologyMismatch` if its topology differs, `NoConvergence` if the tolerance isn't met
     /// within `options.max_iterations`, and `SingularNetwork` if the Jacobian, B′ or B″ is
@@ -572,6 +590,25 @@ impl AcModel {
             }
             ReactiveLimits::AllAtOnce => self.solve_with_limits(case, *options, false),
             ReactiveLimits::OneAtATime => self.solve_with_limits(case, *options, true),
+            ReactiveLimits::TwoWay => {
+                // The reference bus's slack, as a distributed one weighted on the generator
+                //   pfsoln gives it to: the first in service at the first reference bus
+                let topology = &self.topology;
+                let reference = topology.roles().ref_buses[0];
+                let row = topology
+                    .gen_rows
+                    .iter()
+                    .zip(&topology.gen_buses)
+                    .find(|&(_, &bus)| bus == reference)
+                    .map(|(&row, _)| row)
+                    .expect("a reference bus has an in-service generator");
+                let mut weights = vec![0.0; case.generator.len()];
+                weights[row] = 1.0;
+                let mut result =
+                    self.solve_distributed(case, options, &DistributedSlack::new(weights))?;
+                result.delta_mw = None;
+                Ok(result)
+            }
         }
     }
 
@@ -610,10 +647,15 @@ impl AcModel {
         let invalid = |reason| Err(PowerflowError::InvalidSlack { reason });
         self.topology.check_case(case)?;
         if options.method != AcMethod::Newton {
-            return invalid("a distributed slack needs Newton's method");
+            return invalid(
+                "a distributed slack, and two-way reactive limits, need Newton's method",
+            );
         }
-        if options.reactive_limits != ReactiveLimits::Ignore {
-            return invalid("a distributed slack ignores reactive limits");
+        if !matches!(
+            options.reactive_limits,
+            ReactiveLimits::Ignore | ReactiveLimits::TwoWay
+        ) {
+            return invalid("a distributed slack enforces reactive limits only two ways");
         }
         if slack.weights.len() != case.generator.len() {
             return invalid("the weights need one per generator");
@@ -642,6 +684,15 @@ impl AcModel {
         {
             return invalid("a weighted generator's pmin_mw is above its pmax_mw");
         }
+        let two_way = options.reactive_limits == ReactiveLimits::TwoWay;
+        if two_way {
+            if let Some(&row) = topology.gen_rows.iter().find(|&&row| {
+                let generator = &case.generator[row];
+                generator.qmin_mvar > generator.qmax_mvar
+            }) {
+                return Err(PowerflowError::InvertedReactiveLimits { row: row + 1 });
+            }
+        }
         if self.island_count() > 1 {
             return invalid("the network has more than one island");
         }
@@ -650,14 +701,35 @@ impl AcModel {
         let mut roles = topology.roles();
         let others: Vec<usize> = roles.ref_buses.drain(1..).collect();
         roles.pv_buses.splice(0..0, others);
+        let reference = roles.ref_buses[0];
 
-        // Each round solves with the held generators at their limits and out of the weights;
-        //   without limits, or with none reached, there's one round
+        // The buses holding their voltages, each one's in-service generators, and its set
+        //   point (the last generator listed at it wins, as in `start`)
+        let nb = topology.bus_rows.len();
+        let controlled: Vec<usize> = roles
+            .ref_buses
+            .iter()
+            .chain(&roles.pv_buses)
+            .copied()
+            .collect();
+        let mut at_bus: Vec<Vec<usize>> = vec![vec![]; nb];
+        let mut set_point = vec![0.0; nb];
+        for (&row, &bus) in topology.gen_rows.iter().zip(&topology.gen_buses) {
+            at_bus[bus].push(row);
+            set_point[bus] = case.generator[row].vg_pu;
+        }
+
+        // Each round solves with the held generators at their limits and out of the weights,
+        //   and the buses held at their reactive limits PQ; without limits, or with none
+        //   reached, there's one round. A state seen before is a cycle
         let mut held: Vec<Option<f64>> = vec![None; case.generator.len()];
+        // Each bus held at its reactive limits: `Some(true)` at the upper ones
+        let mut reactive: Vec<Option<bool>> = vec![None; nb];
+        let mut seen = vec![(held.clone(), reactive.clone())];
         let mut working = Cow::Borrowed(case);
         let mut v = self.start(case, &roles);
         let (mut delta, mut iterations, mut factorizations) = (0.0, 0, 0);
-        let max_rounds = 2 * weighted.len() + 2;
+        let max_rounds = 2 * (weighted.len() + if two_way { controlled.len() } else { 0 }) + 2;
         for round in 1.. {
             let mut weights = vec![0.0; topology.bus_rows.len()];
             for (&row, &bus) in topology.gen_rows.iter().zip(&topology.gen_buses) {
@@ -670,11 +742,21 @@ impl AcModel {
                     generators: weighted.len(),
                 });
             }
-            let mut unknowns = Unknowns::from(&roles);
-            unknowns.slack = Some(SlackUnknown {
-                reference: roles.ref_buses[0],
-                weights,
-            });
+            // A held bus's magnitude is unknown, and a held PV bus's angle stays so
+            let mut pq = roles.pq_buses.clone();
+            pq.extend(controlled.iter().filter(|&&bus| reactive[bus].is_some()));
+            let pv_pq = roles
+                .pv_buses
+                .iter()
+                .filter(|&&bus| reactive[bus].is_none())
+                .chain(pq.iter().filter(|&&bus| bus != reference))
+                .copied()
+                .collect();
+            let unknowns = Unknowns {
+                pq,
+                pv_pq,
+                slack: Some(SlackUnknown { reference, weights }),
+            };
             let sbus = self.sbus_pu(&working);
             let solved = match self.newton(&working, v, delta, &sbus, &unknowns, *options) {
                 Ok(solved) => solved,
@@ -693,6 +775,8 @@ impl AcModel {
             factorizations += solved.full_factorizations;
             delta = solved.delta;
             let delta_mw = delta * self.base_mva;
+
+            let mut result = self.results(&working, &roles, &solved);
 
             // Each weighted generator's projection: held at the limit its output passes, if any
             let mut changed = false;
@@ -713,8 +797,50 @@ impl AcModel {
                     }
                 }
             }
-            if !changed {
-                let mut result = self.results(&working, &roles, &solved);
+            // Each bus's voltage control (93 to 95): let go past its reactive limits, and taken
+            //   back once its voltage passes the set point the wrong way for the limit
+            let mut switched = vec![];
+            if two_way {
+                const VIOLATION: f64 = 5e-6;
+                const DEADBAND: f64 = 1e-6;
+                for &bus in &controlled {
+                    let next = match reactive[bus] {
+                        None => {
+                            let rows = &at_bus[bus];
+                            let total: f64 = rows.iter().map(|&row| result.qg_mvar[row]).sum();
+                            let upper: f64 =
+                                rows.iter().map(|&row| case.generator[row].qmax_mvar).sum();
+                            let lower: f64 =
+                                rows.iter().map(|&row| case.generator[row].qmin_mvar).sum();
+                            if total > upper + VIOLATION {
+                                Some(true)
+                            } else if total < lower - VIOLATION {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        }
+                        Some(upper) => {
+                            let vm = solved.v[bus].norm();
+                            let released = if upper {
+                                vm > set_point[bus] + DEADBAND
+                            } else {
+                                vm < set_point[bus] - DEADBAND
+                            };
+                            if released {
+                                None
+                            } else {
+                                Some(upper)
+                            }
+                        }
+                    };
+                    if next != reactive[bus] {
+                        reactive[bus] = next;
+                        switched.push(bus);
+                    }
+                }
+            }
+            if !changed && switched.is_empty() {
                 for &row in &topology.gen_rows {
                     result.pg_mw[row] = match held[row] {
                         Some(limit) => limit,
@@ -726,16 +852,54 @@ impl AcModel {
                 result.delta_mw = Some(delta_mw);
                 result.real_limited_generators =
                     (0..held.len()).filter(|&row| held[row].is_some()).collect();
+                if two_way {
+                    let mut rows: Vec<usize> = controlled
+                        .iter()
+                        .filter(|&&bus| reactive[bus].is_some())
+                        .flat_map(|&bus| at_bus[bus].iter().copied())
+                        .collect();
+                    rows.sort_unstable();
+                    result.limited_generators = rows;
+                }
                 return Ok(result);
             }
-            if round == max_rounds {
+            let state = (held.clone(), reactive.clone());
+            if round == max_rounds || seen.contains(&state) {
                 return Err(PowerflowError::SwitchingDidNotSettle { rounds: round });
             }
+            seen.push(state);
             let schedule = working.to_mut();
             for &row in &weighted {
                 schedule.generator[row].pg_mw = held[row].unwrap_or(case.generator[row].pg_mw);
             }
             v = solved.v;
+            // A held bus is PQ with its generators at their limits; one let go holds its
+            //   voltage again, from its set point
+            for &bus in &switched {
+                let row = topology.bus_rows[bus];
+                match reactive[bus] {
+                    Some(upper) => {
+                        schedule.bus[row].bus_type = BusType::PQ;
+                        for &generator in &at_bus[bus] {
+                            let limits = &case.generator[generator];
+                            schedule.generator[generator].qg_mvar = if upper {
+                                limits.qmax_mvar
+                            } else {
+                                limits.qmin_mvar
+                            };
+                        }
+                    }
+                    None => {
+                        schedule.bus[row].bus_type = case.bus[row].bus_type;
+                        for &generator in &at_bus[bus] {
+                            schedule.generator[generator].qg_mvar =
+                                case.generator[generator].qg_mvar;
+                        }
+                        let magnitude = v[bus].norm();
+                        v[bus] *= set_point[bus] / magnitude;
+                    }
+                }
+            }
         }
         unreachable!("the rounds end by returning")
     }
@@ -1018,7 +1182,7 @@ impl AcModel {
         options: AcOptions,
     ) -> Result<Solved, PowerflowError> {
         let topology = &self.topology;
-        let (npv, npq) = (unknowns.pv.len(), unknowns.pq.len());
+        let (npvpq, npq) = (unknowns.pv_pq.len(), unknowns.pq.len());
         let mut vm: Vec<f64> = v.iter().map(|value| value.norm()).collect();
         let mut va: Vec<f64> = v.iter().map(|value| value.arg()).collect();
         let (mut f, mut norm_f) = self.mismatch(&v, delta, sbus, unknowns);
@@ -1068,15 +1232,14 @@ impl AcModel {
 
             // newtonpf's update, then the magnitudes and angles again from V, in case a
             //   magnitude went negative
-            for (k, &bus) in unknowns.pv.iter().enumerate() {
+            for (k, &bus) in unknowns.pv_pq.iter().enumerate() {
                 va[bus] += dx[k];
             }
             for (k, &bus) in unknowns.pq.iter().enumerate() {
-                va[bus] += dx[npv + k];
-                vm[bus] += dx[npv + npq + k];
+                vm[bus] += dx[npvpq + k];
             }
             if unknowns.slack.is_some() {
-                delta += dx[npv + 2 * npq];
+                delta += dx[npvpq + npq];
             }
             for ((value, &magnitude), &angle) in v.iter_mut().zip(&vm).zip(&va) {
                 *value = Complex::from_polar(magnitude, angle);
@@ -1495,9 +1658,11 @@ impl AcModel {
         // The slack: the first "on" generator at each reference bus takes up the difference
         for &reference in &roles.ref_buses {
             let at_bus: Vec<usize> = (0..on.len()).filter(|&k| on[k].1 == reference).collect();
-            let first = *at_bus
-                .first()
-                .expect("a reference bus has an in-service generator");
+            // None at a reference bus held at its reactive limits, which is PQ in `case`; the
+            //   distributed slack that does that sets the real outputs itself
+            let Some(&first) = at_bus.first() else {
+                continue;
+            };
             let pd = case.bus[topology.bus_rows[reference]].pd_mw;
             let others: f64 = at_bus[1..].iter().map(|&k| pg_mw[on[k].0]).sum();
             pg_mw[on[first].0] = s_on[first].re * base_mva + pd - others;
@@ -1538,7 +1703,6 @@ impl AcModel {
 impl From<&Roles> for Unknowns {
     fn from(roles: &Roles) -> Unknowns {
         Unknowns {
-            pv: roles.pv_buses.clone(),
             pq: roles.pq_buses.clone(),
             pv_pq: roles.pv_pq(),
             slack: None,
@@ -2077,7 +2241,6 @@ mod tests {
         ] {
             let unknowns = Unknowns {
                 pv_pq: pv.iter().chain(&pq).copied().collect(),
-                pv,
                 pq,
                 slack: None,
             };

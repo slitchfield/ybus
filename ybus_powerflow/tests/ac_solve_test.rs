@@ -6,7 +6,8 @@ mod common;
 use common::ac_fixture::{ac_fixture, AcBranch as L, AcBus as B, AcGen as G};
 use common::reference::{ac_deviation, committed_dir, read_ac};
 use ybus_powerflow::ac::{
-    ac_power_flow, ac_power_flow_distributed, AcModel, AcOptions, AcSolution, DistributedSlack,
+    ac_power_flow, ac_power_flow_distributed, ac_power_flow_with_options, AcModel, AcOptions,
+    AcSolution, DistributedSlack,
 };
 use ybus_powerflow::case::{BusType, Case};
 use ybus_powerflow::powerflow_error::PowerflowError;
@@ -717,13 +718,13 @@ fn a_distributed_slack_refuses_what_it_cannot_use() {
             AcOptions::for_method(AcMethod::FastDecoupledXb),
             vec![1.0, 1.0]
         ),
-        "a distributed slack needs Newton's method"
+        "a distributed slack, and two-way reactive limits, need Newton's method"
     );
     let mut limits = newton;
     limits.reactive_limits = ReactiveLimits::AllAtOnce;
     assert_eq!(
         refused(&case, limits, vec![1.0, 1.0]),
-        "a distributed slack ignores reactive limits"
+        "a distributed slack enforces reactive limits only two ways"
     );
     // Two islands, each with its own reference, would each need their own Δ
     let islands = ac_fixture(
@@ -878,4 +879,154 @@ fn a_distributed_slack_with_every_weighted_generator_held_is_infeasible() {
         }
         other => panic!("expected InvalidSlack, got {other:?}"),
     }
+}
+
+/// GO Challenge 1's PV/PQ conditions (equations 94 and 95, as the evaluator measures them) at
+/// every generator in service at a bus holding its voltage in `case`: below its set point, the
+/// generator is at its upper reactive limit; above it, at its lower one.
+fn assert_complementary(case: &Case, solution: &AcSolution) {
+    let index = case.bus_indices();
+    for (row, generator) in case.generator.iter().enumerate() {
+        let bus = index[&generator.bus_label];
+        if !generator.status || case.bus[bus].bus_type == BusType::PQ {
+            continue;
+        }
+        let (v, q) = (solution.vm_pu[bus], solution.qg_mvar[row]);
+        let under = f64::min(
+            f64::max(0.0, generator.qmax_mvar - q),
+            f64::max(0.0, generator.vg_pu - v),
+        );
+        let over = f64::min(
+            f64::max(0.0, q - generator.qmin_mvar),
+            f64::max(0.0, v - generator.vg_pu),
+        );
+        assert!(
+            under <= 1e-6 && over <= 1e-6,
+            "generator row {row}: v {v} against {}, q {q} in [{}, {}]",
+            generator.vg_pu,
+            generator.qmin_mvar,
+            generator.qmax_mvar
+        );
+    }
+}
+
+/// `network()` with bus 3 a PV bus absorbing reactive power at a low set point (0.98), just
+/// past its lower limit, beside bus 2's generator, just past its upper one. Holding bus 3 at
+/// its limit leaves bus 2 needing less, so bus 2's limit no longer binds.
+fn switch_back_network() -> Case {
+    let mut case = network();
+    case.generator[0].qmax_mvar = 300.0;
+    case.generator[0].qmin_mvar = -300.0;
+    case.bus[2].bus_type = BusType::PV;
+    let mut absorber = case.generator[1].clone();
+    absorber.bus_label = 3;
+    absorber.pg_mw = 20.0;
+    absorber.vg_pu = 0.98;
+    absorber.qmax_mvar = 300.0;
+    absorber.qmin_mvar = -300.0;
+    case.generator.push(absorber);
+    case.generator[1].vg_pu = 1.03;
+    case.generator[1].qmax_mvar = 300.0;
+    case.generator[1].qmin_mvar = -300.0;
+    let free = ac_power_flow(&case).unwrap();
+    case.generator[1].qmax_mvar = free.qg_mvar[1] - 1.0;
+    case.generator[2].qmin_mvar = free.qg_mvar[2] + 20.0;
+    case
+}
+
+#[test]
+fn two_way_limits_let_a_bus_hold_its_voltage_again() {
+    let case = switch_back_network();
+    let model = AcModel::new(&case).unwrap();
+    // MATPOWER's way holds both, and bus 2 ends above its set point at its upper limit
+    let matpower = model
+        .solve(&case, &with_limits(ReactiveLimits::AllAtOnce))
+        .unwrap();
+    assert_eq!(matpower.limited_generators, [1, 2]);
+    assert!(matpower.vm_pu[1] > 1.03 + 1e-4, "{}", matpower.vm_pu[1]);
+    // Both ways, bus 2 is let go and holds its set point within its limits
+    let solution = model
+        .solve(&case, &with_limits(ReactiveLimits::TwoWay))
+        .unwrap();
+    assert_physical(&case, &solution);
+    assert_complementary(&case, &solution);
+    assert_eq!(solution.limited_generators, [2]);
+    assert_eq!(solution.qg_mvar[2], case.generator[2].qmin_mvar);
+    assert!((solution.vm_pu[1] - 1.03).abs() < 1e-12);
+    assert!(solution.qg_mvar[1] < case.generator[1].qmax_mvar - 1.0);
+    assert_eq!(solution.delta_mw, None);
+}
+
+#[test]
+fn two_way_limits_hold_a_generator_as_matpower_does_when_none_goes_back() {
+    let mut case = limits_network(1.06);
+    let unlimited = ac_power_flow(&case).unwrap();
+    case.generator[1].qmax_mvar = unlimited.qg_mvar[1] - 5.0;
+    let model = AcModel::new(&case).unwrap();
+    let matpower = model
+        .solve(&case, &with_limits(ReactiveLimits::AllAtOnce))
+        .unwrap();
+    let solution = model
+        .solve(&case, &with_limits(ReactiveLimits::TwoWay))
+        .unwrap();
+    assert_physical(&case, &solution);
+    assert_complementary(&case, &solution);
+    assert_eq!(solution.limited_generators, matpower.limited_generators);
+    assert_same_solution(&matpower, &solution, "limits_network");
+}
+
+#[test]
+fn two_way_limits_can_hold_the_reference_bus_which_keeps_the_angles() {
+    let mut case = network();
+    let unlimited = ac_power_flow(&case).unwrap();
+    case.generator[0].qmax_mvar = unlimited.qg_mvar[0] - 5.0;
+    let solution = AcModel::new(&case)
+        .unwrap()
+        .solve(&case, &with_limits(ReactiveLimits::TwoWay))
+        .unwrap();
+    assert_physical(&case, &solution);
+    assert_complementary(&case, &solution);
+    assert_eq!(solution.limited_generators, [0]);
+    assert_eq!(solution.qg_mvar[0], case.generator[0].qmax_mvar);
+    // Its voltage falls, but it still fixes the angle, and its generator takes up the slack
+    assert!(solution.vm_pu[0] < case.generator[0].vg_pu - 1e-6);
+    assert_eq!(solution.va_deg[0], case.bus[0].va_deg);
+    assert_eq!(solution.pg_mw[1], case.generator[1].pg_mw);
+}
+
+#[test]
+fn two_way_limits_settle_with_a_distributed_slack_s_real_power_limits() {
+    // The second generator held at its real limit, and then the reference's generator past
+    //   its reactive one: the reference bus is let go while Δ still balances
+    let mut case = network();
+    case.generator[1].pmax_mw = 60.0;
+    case.generator[1].qmax_mvar = 300.0;
+    case.generator[1].qmin_mvar = -300.0;
+    let slack = limited(vec![1.0, 3.0]);
+    let free = ac_power_flow_distributed(&case, &AcOptions::default(), &slack).unwrap();
+    case.generator[0].qmax_mvar = free.qg_mvar[0] - 5.0;
+    let solution =
+        ac_power_flow_distributed(&case, &with_limits(ReactiveLimits::TwoWay), &slack).unwrap();
+    assert_projected(&case, &slack, &solution);
+    assert_complementary(&case, &solution);
+    assert_eq!(solution.real_limited_generators, [1]);
+    assert_eq!(solution.limited_generators, [0]);
+    assert!(solution.delta_mw.is_some());
+}
+
+#[test]
+fn two_way_limits_refuse_what_they_cannot_use() {
+    let case = switch_back_network();
+    let mut options = AcOptions::for_method(AcMethod::FastDecoupledXb);
+    options.reactive_limits = ReactiveLimits::TwoWay;
+    assert!(matches!(
+        ac_power_flow_with_options(&case, &options),
+        Err(PowerflowError::InvalidSlack { .. })
+    ));
+    let mut inverted = case.clone();
+    inverted.generator[2].qmin_mvar = inverted.generator[2].qmax_mvar + 1.0;
+    assert_eq!(
+        ac_power_flow_with_options(&inverted, &with_limits(ReactiveLimits::TwoWay)).err(),
+        Some(PowerflowError::InvertedReactiveLimits { row: 3 })
+    );
 }

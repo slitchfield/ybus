@@ -1326,7 +1326,7 @@ MATPOWER's `enforce_q_lims`, only switches a bus from PV to PQ, never back.
         keeping their weight, held ones not at their limit, the share reported for a held
         one, no lower limit) are each caught. `contingency_real_power`, which needs a GO
         instance, checks the same projection in item 4's tests.
-- [ ] **Two-way voltage control:** a new `ReactiveLimits` variant (the enum is
+- [x] **Two-way voltage control:** a new `ReactiveLimits` variant (the enum is
       `#[non_exhaustive]`). A PV bus whose generators reach a limit becomes PQ, as now. A PQ
       bus switched that way becomes PV again when its generators' output comes back inside
       their limits, or when its voltage passes the set point the wrong way for the limit it's
@@ -1348,6 +1348,34 @@ MATPOWER's `enforce_q_lims`, only switches a bus from PV to PQ, never back.
         (MATPOWER's threshold). It goes PV again when its voltage passes the set point the
         wrong way for the limit it's held at, by more than a small deadband. Cycling ends
         in item 2's `SwitchingDidNotSettle`.
+      - **Done:** `ReactiveLimits::TwoWay`. Each round of the distributed slack's loop
+        switches buses as planned (the deadband is 1e-6 p.u.), beside item 2's holding, and
+        solves again from the last voltages; a bus let go starts from its set point. A held
+        bus is PQ, with its generators' outputs at their limits, so `pfsoln`'s results report
+        them exactly. A held reference bus keeps its angle: its magnitude becomes an unknown
+        with its reactive row, and Newton's update now takes the angles from `pv_pq` and the
+        magnitudes from `pq`, the same arithmetic as before when they're MATPOWER's. A state
+        of the holds seen before, or twice as many rounds as weighted generators and buses
+        holding voltages, and two more, ends in `SwitchingDidNotSettle`. `AcModel::solve`
+        routes the variant through `solve_distributed` with the first generator at the first
+        reference bus weighted alone, reporting `delta_mw` as `None`. Inverted reactive
+        limits are refused as MATPOWER's loop refuses them.
+      - **Tests:** a case built to switch back, where MATPOWER's `AllAtOnce` holds both buses
+        and leaves one above its set point at its upper limit, and `TwoWay` lets it go; one
+        where none goes back, matching `AllAtOnce`; the reference bus held, keeping the
+        angle; holding with the distributed slack's real power limits, both settling; and
+        the refusals. Each checks every bus's balance and (94) and (95) at every generator
+        holding a voltage. Six mutations (never letting go, letting go the wrong way, no set
+        point on release, a held bus left PV, no upper hold, no lower hold) are each caught.
+        The cycle detection has no test: no case built here cycled.
+      - **Against MATPOWER's `AllAtOnce`** (a throwaway comparison): the same holds and
+        voltages within 9e-16 on case118 (6 held) and none on case30. case300 holds the same
+        21, with voltages within 5.8e-5, where MATPOWER moves the reference. On case2383wp,
+        MATPOWER holds 266 and breaks (94) and (95) by up to 8.9e-2 p.u.; `TwoWay` holds 248
+        and meets them (6.7e-16), in 25 iterations to 16. On case9241pegase, 197 against 196,
+        with MATPOWER's residual 8.0e-5.
+      - **Not in the C interface yet,** as the distributed slack isn't: `limits_code` maps
+        only C's three codes.
 - [ ] **`scopf::response`:** one contingency's response from a base case. It builds the
       contingency's case from `contingency_case()`, with the base case's voltages as set
       points and its outputs and shunts, weights the participating generators by their
