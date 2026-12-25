@@ -473,10 +473,20 @@ and every hard constraint is met. Our port builds this solution itself and write
   `min(c, c_slack)`.
 
 **Items:**
-- [ ] **The solution types:** a base case solution (each bus's voltage, angle and switched
+- [x] **The solution types:** a base case solution (each bus's voltage, angle and switched
       shunt susceptance, and each generator's outputs) and a contingency solution (the same,
       with `Δ_k`). A `ScopfSolution` holds one base case and one solution per contingency in
       the instance's order. A base case solution can be built from an `AcOpfSolution`.
+      - **Done:** `scopf::OperatingPoint`, `ContingencySolution` (`point`, `delta_mw`) and
+        `ScopfSolution` (`base`, `contingencies`), each `#[non_exhaustive]` with a `new`.
+        - **Switched shunts are held by bus** (`bs_mvar`, 0.0 where a bus has none), as the
+          files and `evaluation.py` hold them. A GO case has at most one per bus, and a value
+          at a bus without one has to be representable, since the evaluator scores it as a
+          violation.
+        - **`OperatingPoint::from_ac_opf`** moves each shunt's susceptance to its bus.
+        - **`ScopfSolution::check`** names the first table that doesn't fit, with the new
+          `PowerflowError::SolutionMismatch`.
+        - **Tests:** `tests/scopf_solution_test.rs`, on the small GO fixture.
 - [ ] **The files (E):** `solution1.txt` and `solution2.txt` read and written, with errors
       naming the file and line, as the case readers' do. Floats are written in Rust's shortest
       round-trip form. Round-trip tests.

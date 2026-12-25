@@ -39,6 +39,13 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   The solutions' new `first_attempt` holds the first solver's result when the solve fell back,
   and `solver`, `status` and `iterations` are then the fall-back's. A refusal isn't retried.
   The `mehrotra()` presets have no fall-back.
+- **The `scopf` module, with `ScopfSolution`** (goal 3, phase S2): a solution of a GO
+  Challenge 1 instance, as the competition's `solution1.txt` and `solution2.txt` hold it. It's
+  the base case's `OperatingPoint` (each bus's voltage and switched shunt susceptance, and each
+  generator's output) and one `ContingencySolution` per contingency, with its real power change
+  `Δ_k`. `OperatingPoint::from_ac_opf` builds a base case from an AC OPF of the instance's case,
+  and `ScopfSolution::check` checks that a solution fits its instance, with the new
+  `PowerflowError::SolutionMismatch`.
 
 ### Changed
 
