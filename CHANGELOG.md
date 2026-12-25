@@ -99,6 +99,15 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   predictor-corrector fall-back converges, supplying 61 MW from outside the network.
 - **`PowerflowError::InvalidPenalty`,** for a `Penalty` that isn't convex, or that has no
   blocks, a size that isn't positive, or a price that's negative or not finite.
+- **Challenge 1's soft limits, `scopf::evaluation::base_case_soft_limits()`** (goal 3, phase
+  S3): Table 50's blocks at the base case's weight, every kind on, so an AC OPF minimises the
+  base case's cost and penalty as the evaluator scores them. `scopf_evaluate --soft` scores
+  that OPF's base case too, and `scripts/benchmark-scopf.sh` passes it. Surveyed on all 240
+  Original Dataset scenarios (`docs/benchmarks/scopf-s3-soft-limits-2026-12-25.md`): the
+  current ratings remove every current-rating penalty S2's survey found, and every baseline
+  is feasible. With the soft limits, though, MIPS converges on none: the predictor-corrector
+  fall-back converges on 205 and fails on 35 of Network 05's 40. Their robustness is left to
+  goal 7's solver.
 
 ### Changed
 

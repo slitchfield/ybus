@@ -83,6 +83,11 @@ and its survey met its bar
 baseline is feasible, and scores at most 1.4e-2 of `c_slack`. Its base case penalties come
 from Challenge 1's current ratings (S3), and from the AC OPF's balance residuals, which MIPS's
 scaled feasibility test lets through (S4 and goal 7).
+Phase S3 is complete (2026-12-25): the AC OPF limits lines by current, and prices soft balance
+and flow limits in Challenge 1's blocks, exactly. Its survey met its bar
+([`scopf-s3-soft-limits-2026-12-25.md`](benchmarks/scopf-s3-soft-limits-2026-12-25.md)): the
+current-rating penalties are gone, but with soft limits MIPS converges on no scenario and the
+fall-back fails on 35 of Network 05's 40, which goal 7 takes up.
 
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 

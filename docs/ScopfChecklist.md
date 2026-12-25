@@ -899,6 +899,10 @@ done
 
 ## Phase S3: Soft limits and current ratings
 
+**Complete (2026-12-25):** current ratings and soft limits are in the AC OPF, and the survey
+met its bar ([`scopf-s3-soft-limits-2026-12-25.md`](benchmarks/scopf-s3-soft-limits-2026-12-25.md)).
+The soft limits' robustness is goal 7's (item 8).
+
 Planned 2026-12-25. The base case's pieces of the formulation that the AC OPF lacks, as options
 of the existing model, so that Challenge 1's problem with no contingencies is solved as it is
 scored. S2's survey measured what they cost
@@ -1179,8 +1183,23 @@ and the slacks can't be tested end to end without the reports.
       No hard item judges the baseline's quality: a "converged" MIPS can exceed a flow limit
       by its scaled feasibility residual (Network 03's kind), so the current ratings' effect
       is recorded under item 3, not required.
-- [ ] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
+- [x] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
       CHANGELOG entry.
+      - **Done (2026-12-25), the bar met**
+        ([`scopf-s3-soft-limits-2026-12-25.md`](benchmarks/scopf-s3-soft-limits-2026-12-25.md)):
+        - **Items 1 and 2:** all 720 solutions scored on every contingency, within the
+          limits, with no OPF error; both data tests passed first.
+        - **The baseline:** every one feasible, scoring at most 1.3e-2 of `c_slack`. Base case
+          penalties over $1/h fall from S2's 146 to 69, none a current rating's: Network
+          03's 60 balance residuals (MIPS's scaled feasibility test, S4's and goal 7's),
+          Network 05's 6 and Network 07's 3. 235 OPFs converge (S2: 234). Of S2's 6
+          Network 05 failures, 4 now converge and 2 don't, and 3 others now fail.
+        - **The soft baseline:** MIPS converges on none of the 240; the fall-back on 205,
+          all but 35 of Network 05's 40. None of the 205 needs a violation (OPF penalty
+          under $1/h). The evaluator's penalty is the higher by over $1/h in 99, all the
+          balance residual (Network 03's, and the fall-back's on Network 07). Deferred to
+          goal 7, as decided under item 8.
+        - **Times:** the run 2 h 13 min; the soft OPFs 3.1 times the baseline's.
 
 ## Phase S4: The contingency response
 
