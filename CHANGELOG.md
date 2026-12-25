@@ -65,6 +65,10 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
     of 2 and 50, so the top price starts past 52 MW.
   - `evaluate_base`, `evaluate_contingency` and `contingency_real_power` score one part at
     a time.
+  - It agrees with `evaluation.py` on all 240 Original Dataset scenarios, for both
+    `c_slack` and the baseline: objectives within 3e-11 relative. A data-gated test checks
+    `c_slack` against `evaluation.py`'s recorded numbers. The new `scopf_evaluate`
+    example scores one scenario.
 - **`c_slack` and the score** (`scopf`): `ScopfSolution::c_slack` builds the competition's
   WorstCase solution, which meets every hard constraint, and `Evaluator::c_slack` evaluates
   it. `ScopfSolution::carry_over` carries any base case over to the contingencies the same

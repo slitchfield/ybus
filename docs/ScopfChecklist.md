@@ -616,15 +616,232 @@ and every hard constraint is met. Our port builds this solution itself and write
             epigraph variables in $/h, so the residual passes as about 3.6e-6. At Table 50's
             prices, S4's SCOPF needs absolute balance, so this is for S4 and goal 7's solver
             (recorded 2026-12-25; no change made).
-- [ ] **The cross-check against `evaluation.py`,** local, in a virtual environment with numpy,
+- [x] **The cross-check against `evaluation.py`,** local, in a virtual environment with numpy,
       scipy and pandas, with the commands and script recorded here (throwaway, as `data.py`'s
       was). It covers both solutions, on the trimmed lists of all 240 scenarios and the 5 full
       scenarios. It compares the objective, cost, penalties, largest violations and
       feasibility, to a tolerance that allows for pandas's float reading. A planted
       difference must be found.
-- [ ] **The reference CSV and its test:** `evaluation.py`'s numbers for `c_slack` on the
+      - **Done (2026-12-25): the two evaluators agree.**
+        - **Our side:** `examples/scopf_evaluate.rs` (kept, for the survey). For one scenario,
+          it scores `c_slack` and the baseline. It writes each solution's files and a
+          `detail.csv` in the columns of `evaluation.py`'s detail file. With `--trim N`, it
+          writes the trimmed `case.con` that both evaluators read.
+        - **GO's side:** `evaluation.run` from GOCompetition/Evaluation at `6449d3c`, fetched
+          into a work folder outside the repository, under Python 3.10.7 with numpy 1.26.4,
+          scipy 1.13.1 and pandas 2.2.3 in a virtual environment. None of its code is committed.
+        - **Compared:** the summary (objective, cost and penalty, relative to the larger and 1;
+          the largest soft and hard violations, absolutely; feasibility). Also every row of
+          the two detail files: each contingency's penalty, cost, running objective,
+          feasibility, and the 16 largest violations, value and location.
+        - **Trimmed, 240 scenarios × 2 solutions:**
+
+          | | `c_slack` | Baseline |
+          |---|---|---|
+          | Objective, relative | 2.0e-14 | 2.9e-11 |
+          | Cost, relative | 2.7e-15 | 2.6e-15 |
+          | Largest soft violation, p.u. | 0 | 8.3e-13 |
+          | Largest hard violation, p.u. | 0 | 4.9e-32 |
+          | Largest detail difference: money, relative / violation, p.u. | 2.0e-14 / 2.5e-14 | 6.6e-7 / 2.7e-12 |
+          | Feasibility or violation locations that differ | none | none |
+
+          Every solution is feasible in both. The baseline's largest money difference,
+          6.6e-7 $/h, is on a base-case penalty of $0.0116/h (Real-Time Network 05R-10,
+          scenario 8): a residual near zero, where the order of the additions shows. Six of
+          the baselines come from an AC OPF that stopped at its iteration limit (bundle 1's
+          Network 05 Offline scenario 2 and Real-Time scenario 5; bundle 2's Network 05
+          scenarios 6 and 7, Offline and Real-Time). They evaluate alike all the same.
+        - **Full, scenario 1 of each of bundle 1's Offline networks** (91 to 3,150
+          contingencies), both solutions: objectives within 1.3e-13 relative, violations within
+          3.6e-12 p.u., detail rows within 1.4e-7 relative, and nothing else differs. Every
+          baseline AC OPF converged. `evaluation.py` took 0.9 to 87 s per solution (Network
+          10's baseline the longest), ours 0.007 to 2.8 s.
+        - **The comparison finds differences:** our evaluator rebuilt with the penalty's second
+          block at 48 MW instead of 50, run through the same scripts on three scenarios
+          (Networks 01, 05 and 10, scenario 2): all six objectives differ, by 0.76% to 5.4%.
+- [x] **The reference CSV and its test:** `evaluation.py`'s numbers for `c_slack` on the
       trimmed lists, committed with attribution, and a data-gated test that evaluates the same
       solutions and compares.
+      - **Done (2026-12-25):** `tests/data/go-c1-evaluation/c_slack_trimmed.csv` (240 rows,
+        48 KB) holds `evaluation.run`'s six numbers for each scenario. Its README says where
+        they came from and how they were made.
+        `tests/go_evaluation_data_test.rs` trims each scenario's list the same way, scores
+        `c_slack` with `Evaluator::c_slack`, and compares within 1e-12, relative for money and
+        in p.u. for violations. It also checks that the CSV lists every scenario once. It
+        catches a 1 $/h change to one objective (4e-10 relative) and a flipped feasibility
+        flag, and runs in about 7 s (release).
+
+<details>
+<summary>The cross-check's commands and scripts (throwaway)</summary>
+
+```sh
+# A work folder outside the repository
+mkdir -p <work>/go-eval <work>/xcheck && cd <work>
+for f in evaluation.py data.py; do
+  gh api "repos/GOCompetition/Evaluation/contents/$f?ref=6449d3c" --jq .content \
+      | base64 -d > go-eval/$f
+done
+python3 -m venv venv-go
+./venv-go/bin/pip install numpy==1.26.4 scipy==1.13.1 pandas==2.2.3
+# The scripts below saved into <work>/xcheck; then, from the repository:
+cargo build --release -p ybus_powerflow --example scopf_evaluate
+<work>/xcheck/run_all.sh target/scopf-crosscheck/trimmed trim
+B=testdata/go-c1/Challenge_1_Original_Dataset_1_Scenarios/Original_Dataset_Offline_Edition_1
+<work>/xcheck/run_all.sh target/scopf-crosscheck/full full \
+    $B/Network_{03,01,07,10,05}O-10/scenario_1
+<work>/xcheck/reference.sh target/scopf-crosscheck/trimmed \
+    ybus_powerflow/tests/data/go-c1-evaluation/c_slack_trimmed.csv
+```
+
+`run_go.py`:
+
+```python
+"""Runs GO's evaluation.py (GOCompetition/Evaluation at 6449d3c) on one solution, for ybus's
+phase S2 cross-check. Usage: run_go.py <go-eval-dir> <scenario-dir> <con> <solution-dir> <detail-out>
+Prints: objective,cost,penalty,max_obj_viol,max_nonobj_viol,infeas,seconds"""
+import configparser, contextlib, os, sys, time
+
+go, scenario, con, solution, detail = sys.argv[1:6]
+sys.path.insert(0, go)
+import evaluation  # noqa: E402
+
+network = os.path.dirname(os.path.abspath(scenario))
+ini = configparser.ConfigParser()
+ini.read(os.path.join(network, 'inputfiles.ini'))
+where = {k.upper(): v.strip() for k, v in ini['INPUTS'].items()}
+path = lambda key, name: os.path.join(scenario if where[key] == 'x' else network, name)
+started = time.time()
+with open(os.devnull, 'w') as quiet, contextlib.redirect_stdout(quiet):
+    result = evaluation.run(
+        path('RAW', 'case.raw'), path('ROP', 'case.rop'), con, path('INL', 'case.inl'),
+        os.path.join(solution, 'solution1.txt'), os.path.join(solution, 'solution2.txt'),
+        os.path.join(solution, 'go-summary.csv'), detail)
+obj, cost, penalty, max_obj, max_nonobj, infeas = result
+print(','.join(repr(float(x)) for x in (obj, cost, penalty, max_obj, max_nonobj)) + ',%d,%.3f' % (int(infeas), time.time() - started))
+```
+
+`compare.py`:
+
+```python
+"""Compares ybus's scopf_evaluate output with GO's evaluation.py on one solution.
+Usage: compare.py <ours-summary-row> <go-summary-row> <ours-detail> <go-detail>
+Prints one CSV row: summary diffs, then detail diffs and location mismatches."""
+import ast, csv, sys
+
+ours_row, go_row, ours_detail, go_detail = sys.argv[1:5]
+o = ours_row.split(',')
+g = go_row.split(',')
+# ours: scenario,solution,contingencies,objective,cost,penalty,infeasible,max_soft,max_hard,...
+# go: objective,cost,penalty,max_obj_viol,max_nonobj_viol,infeas,seconds
+rel = lambda a, b: abs(a - b) / max(abs(a), abs(b), 1.0)
+summary = [rel(float(o[3]), float(g[0])), rel(float(o[4]), float(g[1])), rel(float(o[5]), float(g[2])),
+           abs(float(o[7]) - float(g[3])), abs(float(o[8]) - float(g[4]))]
+infeas_match = int(o[6]) == int(g[5])
+
+def key(text):
+    text = text.strip()
+    if not text:
+        return ''
+    if text.startswith('('):
+        parts = ast.literal_eval(text)
+    else:
+        parts = text.split('/')
+    return '/'.join(str(p).replace("'", '').replace(' ', '') for p in parts)
+
+def rows(path):
+    with open(path) as f:
+        return {r['ctg']: r for r in csv.DictReader(f)}
+
+ours, go = rows(ours_detail), rows(go_detail)
+assert ours.keys() == go.keys(), (len(ours), len(go))
+money = ['pen', 'cost', 'obj']
+pu = [c for c in next(iter(ours.values())) if c.endswith('-val')]
+max_money = max_pu = 0.0
+infeas_rows = 0
+idx_real = idx_tie = 0
+worst = ''
+for label, a in ours.items():
+    b = go[label]
+    infeas_rows += a['infeas'] != b['infeas']
+    for c in money:
+        d = rel(float(a[c]), float(b[c]))
+        if d > max_money:
+            max_money, worst = d, '%s %s' % (label or 'base', c)
+    for c in pu:
+        va, vb = float(a[c]), float(b[c])
+        max_pu = max(max_pu, abs(va - vb))
+        i = c.replace('-val', '-idx')
+        if key(a[i]) != key(b[i]):
+            # a tie within the values' agreement, or a real difference
+            if abs(va - vb) <= 1e-12:
+                idx_tie += 1
+            else:
+                idx_real += 1
+print('%d,%.3e,%.3e,%.3e,%.3e,%.3e,%d,%d,%.3e,%.3e,%d,%d,%s' % (
+    len(ours) - 1, *summary, int(infeas_match), infeas_rows, max_money, max_pu, idx_tie, idx_real, worst))
+```
+
+`run_all.sh`:
+
+```sh
+#!/bin/bash
+# Phase S2's cross-check: every scenario on a trimmed contingency list (or the scenarios given),
+# ybus's scopf_evaluate against GO's evaluation.py, for c_slack and the baseline.
+# Usage: run_all.sh <out-root> <trim|full> [scenario...]
+set -u
+J=<work>
+ROOT=$1; MODE=$2; shift 2
+cd <repository>
+mkdir -p "$ROOT"
+RESULTS=$ROOT/results.csv
+echo "scenario,solution,ctgs,obj_rel,cost_rel,pen_rel,max_soft_abs,max_hard_abs,infeas_match,infeas_rows,detail_money_rel,detail_pu_abs,idx_ties,idx_real,worst,ours_eval_s,go_s,opf_status" > "$RESULTS"
+if [ $# -eq 0 ]; then set -- $(find testdata/go-c1 -type d -name 'scenario_*' | sort); fi
+for S in "$@"; do
+  ID=$(echo "$S" | sed 's|testdata/go-c1/||; s|/|_|g')
+  O=$ROOT/$ID
+  if [ "$MODE" = trim ]; then
+    ./target/release/examples/scopf_evaluate "$S" "$O" --trim 20 > "$O.ours" 2> "$O.err" || { echo "$S,ours-failed" >> "$RESULTS"; continue; }
+    CON=$O/case.con
+  else
+    ./target/release/examples/scopf_evaluate "$S" "$O" > "$O.ours" 2> "$O.err" || { echo "$S,ours-failed" >> "$RESULTS"; continue; }
+    CON=$(python3 -I -c "
+import configparser,os,sys
+s=sys.argv[1]; n=os.path.dirname(os.path.abspath(s)); c=configparser.ConfigParser(); c.read(os.path.join(n,'inputfiles.ini'))
+w={k.upper():v.strip() for k,v in c['INPUTS'].items()}; print(os.path.join(s if w['CON']=='x' else n,'case.con'))" "$S")
+  fi
+  for K in c_slack baseline; do
+    G=$($J/venv-go/bin/python -I $J/xcheck/run_go.py $J/go-eval "$S" "$CON" "$O/$K" "$O/$K/go-detail.csv" 2>> "$O.err") || { echo "$S,$K,go-failed" >> "$RESULTS"; continue; }
+    OURS=$(grep ",$K," "$O.ours")
+    C=$(python3 -I $J/xcheck/compare.py "$OURS" "$G" "$O/$K/detail.csv" "$O/$K/go-detail.csv" 2>> "$O.err") || C="compare-failed"
+    echo "$S,$K,$C,$(echo "$OURS" | cut -d, -f14),$(echo "$G" | cut -d, -f7),$(echo "$OURS" | cut -d, -f12)" >> "$RESULTS"
+    if [ "$MODE" = full ]; then rm -f "$O/$K/solution2.txt"; fi
+  done
+done
+echo done >> "$ROOT/finished"
+```
+
+`reference.sh`:
+
+```sh
+#!/bin/bash
+# The reference CSV: evaluation.py's numbers for every scenario's c_slack solution on its trimmed
+# list, from the cross-check's files. Usage: reference.sh <trimmed-root> <out.csv>
+set -eu
+J=<work>
+ROOT=$1; OUT=$2
+cd <repository>
+echo "scenario,contingencies,objective,cost,penalty,max_soft_violation,max_hard_violation,infeasible" > "$OUT"
+for S in $(find testdata/go-c1 -type d -name 'scenario_*' | sort); do
+  ID=$(echo "$S" | sed 's|testdata/go-c1/||; s|/|_|g')
+  O=$ROOT/$ID
+  G=$($J/venv-go/bin/python -I $J/xcheck/run_go.py $J/go-eval "$S" "$O/case.con" "$O/c_slack" "$J/xcheck/ref-detail.csv")
+  N=$(grep -c '^CONTINGENCY' "$O/case.con")
+  echo "$G" | awk -F, -v s="${S#testdata/go-c1/}" -v n="$N" '{print s "," n "," $1 "," $2 "," $3 "," $4 "," $5 "," $6}' >> "$OUT"
+done
+```
+
+</details>
+
 - [ ] **The survey's bar,** written before it runs, then **the survey:** the evaluator on all 240
       scenarios, every contingency, scoring `c_slack` and the baseline, with times. Recorded in
       `docs/benchmarks/`, with the CHANGELOG entry.
