@@ -463,7 +463,7 @@ impl Kept {
                     .map_err(|err| err.to_string())
             }
             Kept::Ac(model, options) => {
-                let mut options = *options;
+                let mut options = options.clone();
                 if let Some(shift) = shift {
                     options.solver = shifted(options.solver, shift);
                 }

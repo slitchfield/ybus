@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use super::raw::{RawCase, RawTransformer};
 use super::text;
 use super::GoFile;
-use crate::case::{Branch, Bus, Case, Gen, SwitchedShunt};
+use crate::case::{Branch, Bus, Case, Gen, RatingKind, SwitchedShunt};
 use crate::powerflow_error::PowerflowError;
 
 fn error(line: usize, message: impl Into<String>) -> PowerflowError {
@@ -328,6 +328,8 @@ impl RawCase {
                 rate_a_mva: line.rate_a_mva,
                 rate_b_mva: line.rate_b_mva,
                 rate_c_mva: line.rate_c_mva,
+                // Challenge 1 rates a line's current (its equations 52 and 54)
+                rating_kind: RatingKind::Current,
                 tap_ratio: 0.0,
                 shift_deg: 0.0,
                 status: line.status,
@@ -348,6 +350,8 @@ impl RawCase {
                 rate_a_mva: transformer.rata1_mva,
                 rate_b_mva: transformer.ratb1_mva,
                 rate_c_mva: transformer.ratc1_mva,
+                // and a transformer's apparent power (55 and 57)
+                rating_kind: RatingKind::ApparentPower,
                 tap_ratio: transformer.windv1 / transformer.windv2,
                 shift_deg: transformer.ang1_deg,
                 status: transformer.status,

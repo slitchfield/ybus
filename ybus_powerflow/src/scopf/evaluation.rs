@@ -39,6 +39,7 @@ use std::f64::consts::PI;
 use super::{ContingencySolution, OperatingPoint, ScopfSolution};
 use crate::case::go::GoInstance;
 use crate::case::GenCost;
+use crate::opf::ac::{Penalty, SoftLimits};
 use crate::powerflow_error::PowerflowError;
 
 /// The sizes of Table 50's first two penalty blocks (MW, MVAr or MVA); the third is unbounded.
@@ -53,6 +54,27 @@ pub const PENALTY_PRICES: [f64; 3] = [1000.0, 5000.0, 1_000_000.0];
 pub const BASE_CASE_WEIGHT: f64 = 0.5;
 /// The tolerance on the hard constraints (p.u.), `evaluation.py`'s `hard_constr_tol`
 pub const HARD_TOLERANCE: f64 = 1e-4;
+
+/// Challenge 1's soft limits for the base case, for
+/// [`AcOpfOptions::soft_limits`](crate::opf::ac::AcOpfOptions::soft_limits): every bus's real
+/// and reactive balance and every branch's flow limit, each priced by Table 50's blocks
+/// ([`PENALTY_BLOCKS_MVA`], then unbounded, at [`PENALTY_PRICES`]) weighted by δ
+/// ([`BASE_CASE_WEIGHT`]), as the base case's penalty enters the objective. An AC OPF of a
+/// [`GoInstance::case`] with them minimises the generation cost plus the base case's penalty,
+/// as [`evaluate`] scores them. They are the same for every instance.
+pub fn base_case_soft_limits() -> SoftLimits {
+    let [first, second] = PENALTY_BLOCKS_MVA;
+    let sizes = [first, second, f64::INFINITY];
+    let blocks = sizes
+        .into_iter()
+        .zip(PENALTY_PRICES.map(|price| BASE_CASE_WEIGHT * price));
+    let table = Penalty::new(blocks).expect("Table 50 is convex");
+    SoftLimits {
+        p_balance: Some(table.clone()),
+        q_balance: Some(table.clone()),
+        flow: Some(table),
+    }
+}
 
 /// The largest violation of one kind of constraint, and where it is.
 #[derive(Clone, Copy, Debug, PartialEq)]

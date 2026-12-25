@@ -74,13 +74,48 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 - **`c_slack` and the score** (`scopf`): `ScopfSolution::c_slack` builds the competition's
   WorstCase solution, which meets every hard constraint, and `Evaluator::c_slack` evaluates
   it. `ScopfSolution::carry_over` carries any base case over to the contingencies the same
-  way. From an AC OPF's base case, that's S2's baseline. `Evaluation::score` then gives a scenario's score: `c_slack` for an infeasible
-  solution, and otherwise the smaller of its objective and `c_slack`.
+  way. From an AC OPF's base case, that's S2's baseline. `Evaluation::score` then gives a
+  scenario's score: `c_slack` for an infeasible solution, and otherwise the smaller of its
+  objective and `c_slack`.
+
+- **Current ratings in the AC OPF** (goal 3, phase S3): a branch whose `rating_kind` is
+  `RatingKind::Current` is limited to `|S| ≤ R·Vm` at each end, the limit MATPOWER's
+  `opf.flow_lim = 'I'` sets for a whole case, `|I| ≤ R`. On case30 with every branch so rated,
+  the optimum agrees with MATPOWER's within 1.2e-8 of the objective. `mu_sf` and `mu_st` stay
+  per MVA of rating. A kept `AcOpfModel` refuses a case whose current-rated branches differ
+  from its own.
+
+- **Soft limits in the AC OPF, `soft_limits` in `AcOpfOptions`** (goal 3, phase S3): each
+  bus's real and reactive balance and each branch's flow limit may be violated at a price, a
+  `Penalty` of blocks, each with its size and price, as the GO Competition's Challenge 1 prices
+  them. Each kind is set separately, and all are hard by default, so the OPF is unchanged
+  unless one is set. A soft constraint has a slack per block and direction, so the objective's
+  penalty is the formulation's exactly. A branch's two ends share its slack, which is added to
+  its rating: `|S| ≤ R + s`, or `R·Vm + s` for a current rating. The solution reports each bus's
+  `p_imbalance_mw` and `q_imbalance_mvar`, each branch's `overload_mva`, and the `penalty`,
+  which `objective` includes. A kept `AcOpfModel` is built for each kind's number of blocks,
+  and reads their sizes and prices on each solve. On case30 with twice its load, past what its
+  generators can make, the hard OPF fails; with soft limits at Challenge 1's prices, the
+  predictor-corrector fall-back converges, supplying 61 MW from outside the network.
+- **`PowerflowError::InvalidPenalty`,** for a `Penalty` that isn't convex, or that has no
+  blocks, a size that isn't positive, or a price that's negative or not finite.
+- **Challenge 1's soft limits, `scopf::evaluation::base_case_soft_limits()`** (goal 3, phase
+  S3): Table 50's blocks at the base case's weight, every kind on, so an AC OPF minimises the
+  base case's cost and penalty as the evaluator scores them. `scopf_evaluate --soft` scores
+  that OPF's base case too, and `scripts/benchmark-scopf.sh` passes it. Surveyed on all 240
+  Original Dataset scenarios (`docs/benchmarks/scopf-s3-soft-limits-2026-12-25.md`): the
+  current ratings remove every current-rating penalty S2's survey found, and every baseline
+  is feasible. With the soft limits, though, MIPS converges on none: the predictor-corrector
+  fall-back converges on 205 and fails on 35 of Network 05's 40. Their robustness is left to
+  goal 7's solver.
 
 ### Changed
 
 #### `ybus_powerflow`
 
+- **The AC OPF's results change for GO cases,** whose lines are now limited by current, as
+  Challenge 1 limits them (see `rating_kind` and current ratings above). A case read from a
+  MATPOWER file is unchanged, bit for bit.
 - **The AC OPF's results change for GO cases with switched shunts,** which are now variables
   by default (see `SwitchedShunts` above). `SwitchedShunts::Fixed` gives the earlier results,
   bit for bit. On the 240 GO Challenge 1 scenarios, with the fall-back below, the AC OPF fails
@@ -101,6 +136,15 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   `bs_mvar` holds the fixed shunts only. Power flow and OPF results are unchanged, bit for bit:
   the admittances add each in-service switched shunt's setting where `bs_mvar` held it. Code
   that reads a GO case's `bs_mvar` for the bus's whole shunt needs to add the switched shunts.
+- **Breaking: `AcOpfOptions` is no longer `Copy`,** since its `soft_limits` hold their blocks
+  in a `Vec` (goal 3, phase S3). Clone it where it was copied. `AcOpfSolution` has new fields,
+  which its `#[non_exhaustive]` allows.
+- **Breaking: `Branch` has a new field, `rating_kind`** (goal 3, phase S3): a `RatingKind`
+  that says whether the branch's ratings limit its apparent power (`ApparentPower`, the
+  default) or its current (`Current`, `|S| ≤ R·Vm` at each end). Code that builds a `Branch`
+  by struct literal needs the field, or `..` from an existing branch. MATPOWER files read as
+  `ApparentPower`. A GO case's lines read as `Current` and its transformers as
+  `ApparentPower`, as Challenge 1 rates them.
 
 ## [0.5.0](https://github.com/slitchfield/ybus/compare/v0.4.2...v0.5.0) - 2026-12-24
 

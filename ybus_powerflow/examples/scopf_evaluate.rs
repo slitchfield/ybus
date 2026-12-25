@@ -1,12 +1,14 @@
-//! Scores one GO Challenge 1 scenario's `c_slack` solution and its baseline with
+//! Scores one GO Challenge 1 scenario's `c_slack` solution and its baselines with
 //! `scopf::evaluation`, for phase S2's cross-check against the competition's `evaluation.py`
-//! and its survey (`docs/ScopfChecklist.md`).
+//! and the S2 and S3 surveys (`docs/ScopfChecklist.md`).
 //!
-//! Usage: `scopf_evaluate <scenario-dir> <out-dir> [--trim N] [--no-files]`, or
+//! Usage: `scopf_evaluate <scenario-dir> <out-dir> [--trim N] [--no-files] [--soft]`, or
 //! `scopf_evaluate --header`.
 //!
 //! - **The solutions:** `c_slack`'s (`ScopfSolution::c_slack`), and the baseline: the AC OPF's
 //!   base case, with the library's default options, carried over (`ScopfSolution::carry_over`).
+//!   With `--soft`, a third, `soft`: the same with Challenge 1's soft limits
+//!   (`scopf::evaluation::base_case_soft_limits`).
 //! - **`--trim N`** keeps the first `N` contingencies in `case.con`'s order, plus the first
 //!   generator outage if none is among them, and writes that list to `<out-dir>/case.con` for
 //!   another evaluator to read.
@@ -17,7 +19,8 @@
 //! - **On standard output,** a summary row per solution, in the columns `--header` prints.
 //!   Besides the totals, each has the base case's penalty, its largest balance and flow
 //!   violations (p.u.), and how many contingencies are infeasible. The baseline's adds the AC
-//!   OPF's status, iterations and time, and the status of the first solver where it fell back.
+//!   OPF's status, iterations and time, the status of the first solver where it fell back, and
+//!   the OPF's own penalty (`AcOpfSolution::penalty`, 0 without soft limits).
 //!   If the AC OPF returns an error, the baseline's row has its message as the status and
 //!   `c_slack`'s objective as its score, the competition's rule, and nothing else.
 
@@ -26,14 +29,16 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ybus_powerflow::case::go::{ContingencyEvent, GoInstance};
-use ybus_powerflow::opf::ac::ac_opf;
-use ybus_powerflow::scopf::evaluation::{CaseEvaluation, Evaluation, Evaluator, Violation};
+use ybus_powerflow::opf::ac::{ac_opf_with_options, AcOpfOptions};
+use ybus_powerflow::scopf::evaluation::{
+    base_case_soft_limits, CaseEvaluation, Evaluation, Evaluator, Violation,
+};
 use ybus_powerflow::scopf::{OperatingPoint, ScopfSolution};
 
 const HEADER: &str = "scenario,solution,contingencies,objective,cost,penalty,infeasible,\
     max_soft_violation,max_hard_violation,c_slack,score,opf_status,opf_seconds,eval_seconds,\
     read_seconds,base_penalty,base_max_balance,base_max_flow,infeasible_contingencies,\
-    opf_iterations,opf_first_attempt";
+    opf_iterations,opf_first_attempt,opf_penalty";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -44,6 +49,7 @@ fn main() {
     let mut positional = Vec::new();
     let mut trim = None;
     let mut files = true;
+    let mut soft = false;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -52,13 +58,14 @@ fn main() {
                 trim = Some(n.unwrap_or_else(|| fail("--trim needs a count")));
             }
             "--no-files" => files = false,
+            "--soft" => soft = true,
             _ => positional.push(PathBuf::from(arg)),
         }
     }
     let [scenario, out] = positional.as_slice() else {
-        fail("usage: scopf_evaluate <scenario-dir> <out-dir> [--trim N] [--no-files]");
+        fail("usage: scopf_evaluate <scenario-dir> <out-dir> [--trim N] [--no-files] [--soft]");
     };
-    if let Err(err) = run(scenario, out, trim, files) {
+    if let Err(err) = run(scenario, out, trim, files, soft) {
         fail(&format!("{}: {err}", scenario.display()));
     }
 }
@@ -68,7 +75,13 @@ fn fail(message: &str) -> ! {
     std::process::exit(1)
 }
 
-fn run(scenario: &Path, out: &Path, trim: Option<usize>, files: bool) -> Result<(), String> {
+fn run(
+    scenario: &Path,
+    out: &Path,
+    trim: Option<usize>,
+    files: bool,
+    soft: bool,
+) -> Result<(), String> {
     let started = Instant::now();
     let mut instance = GoInstance::from_scenario_dir(scenario).map_err(|e| e.to_string())?;
     let read_seconds = started.elapsed().as_secs_f64();
@@ -128,44 +141,50 @@ fn run(scenario: &Path, out: &Path, trim: Option<usize>, files: bool) -> Result<
             .map_err(|e| e.to_string())
     };
     write("c_slack", &c_slack_solution, &c_slack)?;
-    // c_slack has no OPF: its status, time, iterations and first attempt are empty
-    row("c_slack", &c_slack, ",", c_slack_seconds, ",");
+    // c_slack has no OPF: its status, time, iterations, first attempt and penalty are empty
+    row("c_slack", &c_slack, ",", c_slack_seconds, ",,");
 
-    let started = Instant::now();
-    let opf = match ac_opf(&instance.case) {
-        Ok(opf) => opf,
-        Err(err) => {
-            // The baseline scores c_slack's objective, as the competition scored a failure
-            let message = err.to_string().replace([',', '\n'], ";");
-            println!(
-                "{name},baseline,{count},,,,,,,{cap:?},{cap:?},error: {message},{:.3},,\
-                 {read_seconds:.3},,,,,,",
-                started.elapsed().as_secs_f64()
-            );
-            return Ok(());
-        }
-    };
-    let opf_seconds = started.elapsed().as_secs_f64();
-    let base = OperatingPoint::from_ac_opf(&instance, &opf).map_err(|e| e.to_string())?;
-    let baseline_solution = ScopfSolution::carry_over(&instance, base);
-    let started = Instant::now();
-    let baseline = evaluator
-        .evaluate(&baseline_solution)
-        .map_err(|e| e.to_string())?;
-    let baseline_seconds = started.elapsed().as_secs_f64();
-    write("baseline", &baseline_solution, &baseline)?;
-    let first = opf
-        .first_attempt
-        .as_ref()
-        .map(|s| format!("{:?}", s.status))
-        .unwrap_or_default();
-    row(
-        "baseline",
-        &baseline,
-        &format!("{:?},{opf_seconds:.3}", opf.status),
-        baseline_seconds,
-        &format!("{},{first}", opf.iterations),
-    );
+    let mut baselines = vec![("baseline", AcOpfOptions::default())];
+    if soft {
+        let mut options = AcOpfOptions::default();
+        options.soft_limits = base_case_soft_limits();
+        baselines.push(("soft", options));
+    }
+    for (label, options) in baselines {
+        let started = Instant::now();
+        let opf = match ac_opf_with_options(&instance.case, &options) {
+            Ok(opf) => opf,
+            Err(err) => {
+                // It scores c_slack's objective, as the competition scored a failure
+                let message = err.to_string().replace([',', '\n'], ";");
+                println!(
+                    "{name},{label},{count},,,,,,,{cap:?},{cap:?},error: {message},{:.3},,\
+                     {read_seconds:.3},,,,,,,",
+                    started.elapsed().as_secs_f64()
+                );
+                continue;
+            }
+        };
+        let opf_seconds = started.elapsed().as_secs_f64();
+        let base = OperatingPoint::from_ac_opf(&instance, &opf).map_err(|e| e.to_string())?;
+        let solution = ScopfSolution::carry_over(&instance, base);
+        let started = Instant::now();
+        let evaluation = evaluator.evaluate(&solution).map_err(|e| e.to_string())?;
+        let seconds = started.elapsed().as_secs_f64();
+        write(label, &solution, &evaluation)?;
+        let first = opf
+            .first_attempt
+            .as_ref()
+            .map(|s| format!("{:?}", s.status))
+            .unwrap_or_default();
+        row(
+            label,
+            &evaluation,
+            &format!("{:?},{opf_seconds:.3}", opf.status),
+            seconds,
+            &format!("{},{first},{:?}", opf.iterations, opf.penalty),
+        );
+    }
     Ok(())
 }
 

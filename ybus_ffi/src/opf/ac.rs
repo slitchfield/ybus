@@ -382,7 +382,7 @@ pub unsafe extern "C" fn ybus_ac_opf(
                 let options = if options.is_null() {
                     AcOpfOptions::default()
                 } else {
-                    arg_ref(options, "options")?.options
+                    arg_ref(options, "options")?.options.clone()
                 };
                 Ok(YbusAcOpfSolution {
                     solution: ac_opf_with_options(&case.case, &options)?,

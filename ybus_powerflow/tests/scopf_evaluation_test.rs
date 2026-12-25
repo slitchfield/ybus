@@ -26,9 +26,9 @@ use std::path::PathBuf;
 
 use ybus_powerflow::case::go::GoInstance;
 use ybus_powerflow::case::GenCost;
-use ybus_powerflow::opf::ac::ac_opf;
+use ybus_powerflow::opf::ac::{ac_opf, ac_opf_with_options, AcOpfOptions};
 use ybus_powerflow::scopf::evaluation::{
-    evaluate, Evaluator, Violation, BASE_CASE_WEIGHT, HARD_TOLERANCE,
+    base_case_soft_limits, evaluate, Evaluator, Violation, BASE_CASE_WEIGHT, HARD_TOLERANCE,
 };
 use ybus_powerflow::scopf::{ContingencySolution, OperatingPoint, ScopfSolution};
 use ybus_powerflow::PowerflowError;
@@ -156,13 +156,18 @@ const TRANSFORMER_OUT: usize = 3;
 
 /// The network, written to a folder of its own for `test`
 fn network(test: &str) -> GoInstance {
+    network_from(test, RAW)
+}
+
+/// The network with `raw` for its `case.raw`
+fn network_from(test: &str, raw: &str) -> GoInstance {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("scopf_evaluation_test")
         .join(test);
     std::fs::create_dir_all(&dir).unwrap();
     let mut paths = Vec::new();
     for (name, text) in [
-        ("case.raw", RAW),
+        ("case.raw", raw),
         ("case.rop", ROP),
         ("case.inl", INL),
         ("case.con", CON),
@@ -787,12 +792,25 @@ fn the_baseline_carries_an_ac_opf_s_base_case_over() {
     }
 
     let evaluation = evaluate(&instance, &baseline).unwrap();
-    // The OPF meets the base case's limits and balances its buses, to its tolerances. Its
-    // cost tables are the evaluator's, used within their range, though its objective is its
-    // cost epigraph's variables, which meet the tables only to its tolerance.
+    // The OPF meets the base case's limits and balances its buses, to its tolerances: the
+    // largest imbalance is the OPF's own feasibility residual (4.7e-6 p.u. here, within MIPS's
+    // 5e-6). Its cost tables are the evaluator's, used within their range, though its
+    // objective is its cost epigraph's variables, which meet the tables only to its tolerance.
     assert!(!evaluation.base.infeasible);
-    assert!(evaluation.base.violations.p_balance.value < 1e-6);
-    assert!((evaluation.cost - opf.objective).abs() < 1e-4);
+    let balance = evaluation.base.violations.p_balance.value;
+    let residual = opf.residuals.feasibility;
+    assert!(
+        balance <= residual * (1.0 + 1e-9) && residual <= 5e-6,
+        "{balance} {residual}"
+    );
+    // The helpers sit above their segments by the interior point's slack, so the objective is
+    // above the cost by about its complementarity residual (2.3e-4 $/h on 1,000 here)
+    let gap = opf.objective - evaluation.cost;
+    assert!(
+        (-1e-9..=1e-6 * evaluation.cost).contains(&gap),
+        "{gap} {}",
+        opf.residuals.complementarity
+    );
     // Nothing hard moves in a contingency, so every one is feasible. (1, '1') is cheapest, at
     // 10 $/MWh, and (2, '1') has to make 50 MW, so the OPF sends (1, '1')'s 50 MW over line
     // 1–2, which, taken out, strands it at bus 1 and leaves bus 2 short by as much: the line
@@ -803,4 +821,49 @@ fn the_baseline_carries_an_ac_opf_s_base_case_over() {
     assert!(stranded.violations.p_balance.value > 0.4);
     // With nothing out, the contingency is the base case with wider limits
     assert!(evaluation.contingencies[NO_EVENT].penalty < 1.0);
+}
+
+#[test]
+fn the_opf_s_penalty_under_challenge_1_s_soft_limits_is_the_evaluator_s() {
+    // 300 MW at bus 2, where (2, '1') makes at most 150 MW, line 1–2 brings at most
+    //   50 MVA·v and the transformer 50 MVA: no hard OPF serves it
+    let raw = RAW.replace("2,'1',1,1,1,100.0,20.0,", "2,'1',1,1,1,300.0,20.0,");
+    let instance = network_from("soft_limits", &raw);
+    assert_eq!(instance.case.bus[1].pd_mw, 300.0);
+    assert!(!ac_opf(&instance.case).unwrap().converged());
+    let mut options = AcOpfOptions::default();
+    options.soft_limits = base_case_soft_limits();
+    let opf = ac_opf_with_options(&instance.case, &options).unwrap();
+    let base = OperatingPoint::from_ac_opf(&instance, &opf).unwrap();
+    let evaluation = Evaluator::new(&instance)
+        .unwrap()
+        .evaluate_base(&base)
+        .unwrap();
+    // The OPF takes each branch's first block, 2 MVA at 500 $/MVA-h, and the rest as bus 2's
+    //   imbalance: 2 MW at 500 $/MW-h, then 39.03 MW at 2500. MIPS fails on it from the
+    //   slacks' start at 0 (NumericalFailure, 17 iterations), and the predictor-corrector
+    //   converges, in 12. Measured: the penalties agree within 9.3e-6 $/h of $100,570, and
+    //   the objective with the evaluator's cost and penalty within as much
+    assert!(opf.converged());
+    assert!(!evaluation.infeasible);
+    assert!(
+        (opf.p_imbalance_mw[1] + 41.03).abs() < 0.01,
+        "{}",
+        opf.p_imbalance_mw[1]
+    );
+    close(
+        evaluation.violations.p_balance.value,
+        -opf.p_imbalance_mw[1] / 100.0,
+    );
+    for (k, end) in [
+        (0, evaluation.violations.line_from),
+        (2, evaluation.violations.transformer_from),
+    ] {
+        assert!((opf.overload_mva[k] - 2.0).abs() < 1e-6, "{k}");
+        close(end.value, opf.overload_mva[k] / 100.0);
+    }
+    assert!((opf.penalty - evaluation.penalty).abs() < 1e-9 * evaluation.penalty);
+    let scored = evaluate(&instance, &ScopfSolution::carry_over(&instance, base)).unwrap();
+    let objective = scored.cost + evaluation.penalty;
+    assert!((opf.objective - objective).abs() < 1e-9 * objective);
 }

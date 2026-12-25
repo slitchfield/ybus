@@ -2,7 +2,7 @@
 
 mod common;
 use ybus_powerflow::case::go::GoFile;
-use ybus_powerflow::case::{Branch, BusType, Case, GenCost, SwitchedShunt};
+use ybus_powerflow::case::{Branch, BusType, Case, GenCost, RatingKind, SwitchedShunt};
 use ybus_powerflow::powerflow_error::PowerflowError;
 
 use std::path::{Path, PathBuf};
@@ -550,6 +550,9 @@ fn optional_version_2_columns_default_like_matpower() {
     assert_eq!((generator.pc1_mw, generator.apf), (0.0, 0.0));
     let branch = &case.branch[0];
     assert_eq!((branch.angmin_deg, branch.angmax_deg), (-360.0, 360.0));
+    // A MATPOWER file's ratings limit apparent power, as its default opf.flow_lim has it
+    assert_eq!(branch.rating_kind, RatingKind::ApparentPower);
+    assert_eq!(RatingKind::default(), RatingKind::ApparentPower);
 
     // Fewer than the columns every version has is still an error
     let short_gen = Tiny {

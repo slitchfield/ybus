@@ -83,6 +83,11 @@ and its survey met its bar
 baseline is feasible, and scores at most 1.4e-2 of `c_slack`. Its base case penalties come
 from Challenge 1's current ratings (S3), and from the AC OPF's balance residuals, which MIPS's
 scaled feasibility test lets through (S4 and goal 7).
+Phase S3 is complete (2026-12-25): the AC OPF limits lines by current, and prices soft balance
+and flow limits in Challenge 1's blocks, exactly. Its survey met its bar
+([`scopf-s3-soft-limits-2026-12-25.md`](benchmarks/scopf-s3-soft-limits-2026-12-25.md)): the
+current-rating penalties are gone, but with soft limits MIPS converges on no scenario and the
+fall-back fails on 35 of Network 05's 40, which goal 7 takes up.
 
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 
@@ -273,6 +278,13 @@ method solved, and S1's fall-back from MIPS to the predictor-corrector method
     O3's bar on 13 of 46 AC cases.
   - **The SCOPF needs it most:** larger and more nonconvex problems, thousands of warm starts per
     scenario, and complementarity in the contingency response (S4) that makes them degenerate.
+  - **Soft limits break both** (S3, 2026-12-25): with Challenge 1's soft balance and flow
+    limits, MIPS fails on GO Networks 01 and 05, which converge without them, and the
+    predictor-corrector method on Network 05. MIPS lets a variable cross its bound until the
+    bound row's slack closes, and a soft limit slack below its bound lowers the objective; and
+    the penalty's prices, up to $5e5/MW-h, dwarf the bound multipliers' start. Ipopt keeps
+    variables inside their bounds and scales the objective by its gradients. Deferred here by
+    the maintainer rather than worked around in the OPF (`ScopfChecklist.md`, S3's item 8).
 - **Builds on:**
   - **Goal 5's pieces,** today options of the predictor-corrector method: Wächter and Biegler's
     filter line search with second-order corrections and feasibility restoration, Nocedal,

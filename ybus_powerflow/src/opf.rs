@@ -49,7 +49,7 @@ use ybus_ipm::start::Start;
 pub use ybus_ipm::start::WarmStart;
 use ybus_sparse::compressed_matrix::CsrMatrix;
 
-pub use self::ac::SwitchedShunts;
+pub use self::ac::{Penalty, PenaltyBlock, SoftLimits, SwitchedShunts};
 pub use self::ties::IdenticalGenerators;
 use self::ties::Tie;
 use crate::case::{BusType, Case};
@@ -155,6 +155,10 @@ pub(crate) enum Key {
     /// by the member's row ([`ties`])
     TieP(usize),
     TieQ(usize),
+    /// A soft limit's slack (AC): block `j` of a bus's real (`true`) or reactive balance's
+    /// surplus (`true`) or shortfall, and block `j` of a branch's flow limit's
+    BalanceSlack(usize, bool, bool, usize),
+    FlowSlack(usize, usize),
 }
 
 /// An OPF problem's variables and constraints, each by its [`Key`], in the problem's order:

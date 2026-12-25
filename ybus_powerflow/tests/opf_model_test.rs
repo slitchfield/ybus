@@ -4,7 +4,7 @@
 
 mod common;
 
-use ybus_powerflow::case::{Case, GenCost};
+use ybus_powerflow::case::{Case, GenCost, RatingKind};
 use ybus_powerflow::opf::ac::{ac_opf_with_options, AcOpfModel, AcOpfOptions, AcOpfSolution};
 use ybus_powerflow::opf::dc::{dc_opf_with_options, DcOpfModel, DcOpfOptions, DcOpfSolution};
 use ybus_powerflow::powerflow_error::PowerflowError;
@@ -125,6 +125,26 @@ fn a_model_refuses_a_case_it_cant_solve() {
     assert_eq!(
         dc_bits(&dc.solve(&unlimited, &options.1).unwrap()),
         dc_bits(&dc_opf_with_options(&unlimited, &options.1).unwrap())
+    );
+
+    // A limited branch rated by current instead: the AC model's flow limits' derivatives gain
+    //   entries. The DC model doesn't read it
+    let mut current = case.clone();
+    current.branch[row].rating_kind = RatingKind::Current;
+    assert_eq!(
+        field(ac.solve(&current, &options.0).unwrap_err()),
+        ("branch", row + 1, "rating_kind")
+    );
+    assert_eq!(
+        dc_bits(&dc.solve(&current, &options.1).unwrap()),
+        dc_bits(&dc_opf_with_options(&case, &options.1).unwrap())
+    );
+    // A model built with it solves it, and the original case is then refused the same way
+    let current_model = AcOpfModel::with_options(&current, &options.0).unwrap();
+    assert!(current_model.solve(&current, &options.0).is_ok());
+    assert_eq!(
+        field(current_model.solve(&case, &options.0).unwrap_err()),
+        ("branch", row + 1, "rating_kind")
     );
 
     // A quadratic cost coefficient set to zero changes the AC Hessian's pattern
