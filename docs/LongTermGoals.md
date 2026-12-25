@@ -88,6 +88,11 @@ and flow limits in Challenge 1's blocks, exactly. Its survey met its bar
 ([`scopf-s3-soft-limits-2026-12-25.md`](benchmarks/scopf-s3-soft-limits-2026-12-25.md)): the
 current-rating penalties are gone, but with soft limits MIPS converges on no scenario and the
 fall-back fails on 35 of Network 05's 40, which goal 7 takes up.
+Phase S4's decisions are made too (2026-12-25). Each contingency's response is an AC power
+flow from the base case, as LANL's PowerModelsSecurityConstrained.jl solves Challenge 1's: a
+slack distributed by the participation factors and projected onto the generators' limits, and
+voltage control switched both ways at reactive limits. Where it fails or breaks a hard bound,
+the response is the carried-over base case.
 
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 
