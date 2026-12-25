@@ -9,13 +9,15 @@
 //! [`GoInstance`] for the problem, with [`crate::case::go`].
 //!
 //! [`solution_files`] reads and writes the two files ([`ScopfSolution::read_files`],
-//! [`ScopfSolution::write_files`]).
+//! [`ScopfSolution::write_files`]), and [`evaluation`] scores a solution as the competition's
+//! evaluator did ([`evaluation::evaluate`]).
 //!
 //! Solutions are in the files' units (MW, MVAr, degrees and per unit), indexed by the
 //! instance's rows: bus row `i` is `instance.raw.buses[i]`, generator row `k` is
 //! `instance.case.generator[k]`, and contingency `c` is
 //! `instance.contingencies.contingencies[c]`.
 
+pub mod evaluation;
 pub mod solution_files;
 
 use crate::case::go::GoInstance;
@@ -162,6 +164,73 @@ impl ScopfSolution {
             base,
             contingencies,
         }
+    }
+
+    /// The competition's `c_slack` solution of `instance`, as its WorstCase solver
+    /// (`GOCompetition/WorstCase`'s `solver.py`) builds it: a solution meeting every hard
+    /// constraint, whose objective, `c_slack`, caps every scenario's score (F.2;
+    /// [`evaluation::Evaluator::c_slack`]).
+    ///
+    /// - **Each bus,** in the base case and every contingency, at the midpoint of the tighter of
+    ///   its normal and emergency voltage ranges, `(min(NVHI, EVHI) + max(NVLO, EVLO)) / 2`,
+    ///   with angle 0 and switched shunt susceptance 0.
+    /// - **Each in-service generator** at the midpoints of its real and reactive ranges, and
+    ///   each out-of-service one at 0.
+    /// - **In a contingency,** the same, but the generator the contingency takes out at 0, and
+    ///   `Δ_k = 0`.
+    ///
+    /// The voltages don't move between the base case and a contingency, so the PV/PQ
+    /// conditions hold. A switched shunt's range always holds 0, and nothing else depends on
+    /// the network, so every hard constraint is met; the soft ones are what it pays for.
+    pub fn c_slack(instance: &GoInstance) -> ScopfSolution {
+        let raw = &instance.raw;
+        let mut base = OperatingPoint::new(raw.buses.len(), raw.generators.len());
+        for (i, bus) in raw.buses.iter().enumerate() {
+            base.vm_pu[i] = 0.5 * (bus.nvhi_pu.min(bus.evhi_pu) + bus.nvlo_pu.max(bus.evlo_pu));
+        }
+        for (k, g) in raw.generators.iter().enumerate() {
+            if g.status {
+                base.pg_mw[k] = 0.5 * (g.pt_mw + g.pb_mw);
+                base.qg_mvar[k] = 0.5 * (g.qt_mvar + g.qb_mvar);
+            }
+        }
+        ScopfSolution::carry_over(instance, base)
+    }
+
+    /// `base` carried over to each of `instance`'s contingencies: each response holds the
+    /// base case's voltages, angles, switched shunts and outputs, with `Δ_k = 0`, except that
+    /// the generator a contingency takes out is at 0, as its limits there are. This is
+    /// [`ScopfSolution::c_slack`]'s response, and S2's baseline from an AC OPF:
+    ///
+    /// ```no_run
+    /// # use ybus_powerflow::case::go::GoInstance;
+    /// # use ybus_powerflow::opf::ac::ac_opf;
+    /// # use ybus_powerflow::scopf::{OperatingPoint, ScopfSolution};
+    /// # fn main() -> Result<(), ybus_powerflow::PowerflowError> {
+    /// let instance = GoInstance::from_scenario_dir("Network_01O-10/scenario_1")?;
+    /// let base = OperatingPoint::from_ac_opf(&instance, &ac_opf(&instance.case)?)?;
+    /// let baseline = ScopfSolution::carry_over(&instance, base);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The voltages don't move, so the PV/PQ conditions hold, and with `Δ_k = 0` no generator
+    /// moves. What's left to fail is the flows, which no longer balance where a contingency
+    /// took something out.
+    pub fn carry_over(instance: &GoInstance, base: OperatingPoint) -> ScopfSolution {
+        let contingencies = instance
+            .outages
+            .iter()
+            .map(|outage| {
+                let mut point = base.clone();
+                for &k in &outage.generators {
+                    point.pg_mw[k] = 0.0;
+                    point.qg_mvar[k] = 0.0;
+                }
+                ContingencySolution::new(point, 0.0)
+            })
+            .collect();
+        ScopfSolution::new(base, contingencies)
     }
 
     /// Checks that the solution fits `instance`: a response per contingency, and in the base

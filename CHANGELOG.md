@@ -55,6 +55,27 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   - Floats are written in their shortest form that reads back exactly. A value that isn't
     finite is refused with the new `PowerflowError::WriteFailed`, which also reports I/O
     errors.
+- **The competition's evaluator, ported** (`scopf::evaluation`): `evaluate`, or an
+  `Evaluator` set up once per instance, scores a `ScopfSolution` as `evaluation.py` did.
+  - It returns the objective, cost and penalty, feasibility, and the largest soft and hard
+    violations. It also gives the base case's and each contingency's penalty and largest
+    violation of each kind, and where it is.
+  - It follows `evaluation.py` where the formulation document differs. A contingency's
+    participating generators are those in the areas it touches. Table 50's blocks are sizes
+    of 2 and 50, so the top price starts past 52 MW.
+  - `evaluate_base`, `evaluate_contingency` and `contingency_real_power` score one part at
+    a time.
+  - It agrees with `evaluation.py` on all 240 Original Dataset scenarios, for both
+    `c_slack` and the baseline: objectives within 3e-11 relative. A data-gated test checks
+    `c_slack` against `evaluation.py`'s recorded numbers. The new `scopf_evaluate`
+    example scores one scenario, and `scripts/benchmark-scopf.sh` scores every scenario
+    (`docs/benchmarks/scopf-s2-evaluation-2026-12-25.md`). There, every baseline is
+    feasible, and scores at most 1.4e-2 of `c_slack`.
+- **`c_slack` and the score** (`scopf`): `ScopfSolution::c_slack` builds the competition's
+  WorstCase solution, which meets every hard constraint, and `Evaluator::c_slack` evaluates
+  it. `ScopfSolution::carry_over` carries any base case over to the contingencies the same
+  way. From an AC OPF's base case, that's S2's baseline. `Evaluation::score` then gives a scenario's score: `c_slack` for an infeasible
+  solution, and otherwise the smaller of its objective and `c_slack`.
 
 ### Changed
 

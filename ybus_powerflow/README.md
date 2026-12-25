@@ -20,7 +20,8 @@ Power flow for electrical grids, validated against
   (`opf::batch`).
 - **GO Challenge 1 instances,** ARPA-E's security-constrained AC OPF data, read into a case
   and its contingencies (`case::go::GoInstance`; see below), and the solutions the
-  competition scored (`scopf::ScopfSolution`), toward its security-constrained OPF.
+  competition scored (`scopf::ScopfSolution`), with its evaluator ported
+  (`scopf::evaluation`), toward its security-constrained OPF.
 - **Islands and bridges** of a network (`islands::find_islands`, `islands::find_bridges`).
 
 The linear algebra is [`ybus_sparse`](https://crates.io/crates/ybus_sparse)'s.

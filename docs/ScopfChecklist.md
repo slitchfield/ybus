@@ -393,6 +393,10 @@ discrete switching for voltage control is a power flow control loop. Discrete st
 
 ## Phase S2: The evaluator
 
+**Complete (2026-12-25):** the port agrees with `evaluation.py` on all 240 scenarios, and the
+survey met its bar
+([`scopf-s2-evaluation-2026-12-25.md`](benchmarks/scopf-s2-evaluation-2026-12-25.md)).
+
 Planned 2026-12-24. Our port of the competition's evaluation (F.1), so every later phase is
 judged as the competition judged it, before there's anything to judge.
 
@@ -403,10 +407,15 @@ judged as the competition judged it, before there's anything to judge.
   - recomputes the flows from the voltages, taps and shunts;
   - takes each soft constraint's slack as its residual: a bus's power imbalance, or a branch's
     excess over its rating;
-  - prices each slack in Table 50's three blocks (`eval_piecewise_linear_penalty`).
+  - prices each slack in Table 50's three blocks (`eval_piecewise_linear_penalty`). The
+    blocks' bounds, `[2, 50]` MW, are their sizes, so the top price starts past 52 MW, not
+    50. (Found while porting, 2026-12-25.)
 - **The contingency's real power** is recomputed, overwriting the file's `p_gk`
   (`eval_ctg_gen_pow_real`): `max(pmin, min(pmax, p_g + α_g·Δ_k))` for a participating
-  generator, the base output for the others, and 0 for one out of service.
+  generator, the base output for the others, and 0 for one out of service. A **participating
+  generator** is an in-service one in an area the contingency touches (`set_ctg_data`): its
+  generator's bus's area, or both of its branch's buses' areas. A contingency with no event
+  has none. (Found while porting, 2026-12-25.)
 - **The PV/PQ conditions** are checked as `min(max(0, qmax − q_k), max(0, v − v_k))` and its
   mirror (`eval_ctg_gen_pvpq_viol`).
 - **Infeasibility:** a solution is infeasible if a hard constraint is violated by more than
@@ -422,6 +431,8 @@ judged as the competition judged it, before there's anything to judge.
 - each bus at the midpoint of the tighter of its normal and emergency voltage bounds, with
   angle 0 and switched shunt susceptance 0, in the base case and every contingency;
 - each in-service generator at the midpoints of its real and reactive ranges;
+- in a contingency, the generator it takes out at 0 real and reactive power
+  (`k_g_num_out_map`), since its limits there are 0;
 - `Δ_k = 0`.
 
 The voltages don't move between the base case and a contingency, so the PV/PQ conditions hold,
@@ -516,28 +527,374 @@ and every hard constraint is met. Our port builds this solution itself and write
           2,402 contingencies), `solution2.txt` is 20,553,914 lines and 1.2 GB. It round
           trips exactly, writing in 16.7 s and reading in 14.5 s on the development laptop.
           This is fast enough next to the solves, so it isn't optimised.
-- [ ] **The evaluator:** the base case and each contingency, ported from `evaluation.py`'s
+- [x] **The evaluator:** the base case and each contingency, ported from `evaluation.py`'s
       `eval_base` and `eval_ctg`. It returns a summary (the objective, the cost, the base case
       and contingency penalties, the largest violation of each kind and where it is, and
       feasibility) and each contingency's penalty and violations. Unit tests on hand-built
       instances with penalties computed by hand: each of Table 50's blocks, each kind of soft
       and hard constraint, the projection of `p_gk`, the PV/PQ conditions, and an
       out-of-service element.
-- [ ] **`c_slack`:** WorstCase's construction, as above, and the score. Tested on a hand-built
+      - **Done:** `scopf::evaluation`.
+        - **The API:**
+          - `evaluate(instance, solution)`, or `Evaluator::new(instance)`, set up once, then
+            `evaluate`.
+          - `Evaluation` has `run`'s six numbers (objective, cost, penalty, infeasibility,
+            and the largest soft and hard violations), plus a `CaseEvaluation` for the base
+            case and each contingency. A `CaseEvaluation` is a row of the detail file: its
+            weighted penalty, its infeasibility, and the largest `Violation` of each of the
+            16 kinds, with its value in p.u. and its row.
+          - `evaluate_base`, `evaluate_contingency` and `contingency_real_power` work on one
+            part, for S4.
+        - **It mirrors `evaluation.py`:**
+          - it works in per unit, from the `RawCase`;
+          - its arithmetic follows the Python's operations in order, so the cross-check can be
+            tight;
+          - the largest violation's row is the first of equal ones, as `np.argmax` gives
+            it.
+        - **Found while porting** (recorded above):
+          - participation is by area;
+          - Table 50's bounds are block sizes;
+          - `c_slack`'s solution zeroes the generator a contingency takes out.
+        - **Cost tables:** `evaluation.py` drops a repeated `p`, keeping the first point,
+          though our `case.rop` reader already refuses one. A table that isn't piecewise
+          linear, has fewer than two distinct points, or has a decreasing `p` is refused with
+          `UnsupportedCost`, where `evaluation.py` would assert.
+        - **Tests:** `tests/scopf_evaluation_test.rs`, 11 tests on a hand-built four-bus,
+          two-area network. They cover:
+          - the cost's interpolation and extension;
+          - each block, either side of 52 MW;
+          - both shunts in the reactive balance;
+          - a line's rating on current (R·v);
+          - a transformer's rating on power, with its ratio, shift and magnetizing
+            susceptance;
+          - the contingency ratings;
+          - the hard bounds and their tolerance;
+          - the projection of `p_gk` onto the participants;
+          - both PV/PQ conditions;
+          - out-of-service elements;
+          - the objective's weights.
+          - Four mutation checks each failed one or two tests: every generator
+            participating, no contingency ratings, a line rating not scaled by v, and an
+            outaged generator keeping its reactive limits.
+        - **On the data** (a throwaway probe): `c_slack`'s construction is feasible, with a
+          largest hard violation of 0, on one scenario of each network. Its objective runs
+          from 2.7e9 to 2.7e11. The full Network 10 scenario, with 2,402 contingencies,
+          evaluates in 2.2 s.
+- [x] **`c_slack`:** WorstCase's construction, as above, and the score. Tested on a hand-built
       instance: every hard constraint met.
-- [ ] **The baseline** (the base case carried over), from an `AcOpfSolution`.
-- [ ] **The cross-check against `evaluation.py`,** local, in a virtual environment with numpy,
+      - **Done:**
+        - `ScopfSolution::c_slack(instance)` builds WorstCase's solution, zeroing the generator
+          a contingency takes out.
+        - `Evaluator::c_slack()` evaluates it.
+        - `Evaluation::score(c_slack)` gives F.2's score: `c_slack` if infeasible, otherwise
+          `min(objective, c_slack)`.
+        - **Tests:** two more in `tests/scopf_evaluation_test.rs`.
+          - The construction, with asymmetric reactive ranges and emergency limits tighter
+            than the normal ones; every hard constraint is met.
+          - `c_slack`'s objective on the four-bus network, worked out by hand, and the
+            score's three cases.
+          - Mutation checks: not zeroing the outaged generator's reactive output, and a score
+            that ignores infeasibility, each fail a test. The first survived until the
+            outaged generator's reactive range was made asymmetric, since a symmetric range's
+            midpoint is already 0. The same blind spot hid the probe's mistake on Network 07.
+- [x] **The baseline** (the base case carried over), from an `AcOpfSolution`.
+      - **Done:** `ScopfSolution::carry_over(instance, base)` copies a base case into every
+        contingency with `Δ_k = 0`. Like `c_slack`'s construction, it zeroes the generator a
+        contingency takes out, since that generator's limits there are 0 and any other value
+        would make every generator contingency infeasible. `c_slack` is now `carry_over` of
+        its midpoint base case. The baseline is
+        `carry_over(instance, OperatingPoint::from_ac_opf(instance, &ac_opf(&instance.case)?)?)`.
+        - **Test:** `tests/scopf_evaluation_test.rs` checks the responses, the base case's
+          balance and cost, that every contingency is feasible, and that taking line 1–2 out
+          strands the cheap generator's output.
+        - **On the data** (a throwaway probe, one scenario per network): the baseline is
+          feasible on all five, scoring 7.9e6 to 5.0e7 against `c_slack`'s 2.7e9 to 2.7e11.
+          Two of the base cases pay penalties of their own:
+          - **Network 07 ($37,970/h):** a line at its MVA rating in the OPF is 6.76 MVA over
+            Challenge 1's current rating, R·v at 0.9755 p.u. This is S3's soft limits and
+            current ratings.
+          - **Network 03 ($2,946/h):** the AC OPF returns "Converged" with an absolute
+            feasibility residual of 8.9e-3 p.u., 0.14 MW out at bus 487 by its own flows.
+            MIPS, as MATPOWER's does, scales feasibility by
+            `1 + max(‖x‖∞, ‖z‖∞)`. Here `‖x‖∞` is 2,471, from the piecewise-linear cost
+            epigraph variables in $/h, so the residual passes as about 3.6e-6. At Table 50's
+            prices, S4's SCOPF needs absolute balance, so this is for S4 and goal 7's solver
+            (recorded 2026-12-25; no change made).
+- [x] **The cross-check against `evaluation.py`,** local, in a virtual environment with numpy,
       scipy and pandas, with the commands and script recorded here (throwaway, as `data.py`'s
       was). It covers both solutions, on the trimmed lists of all 240 scenarios and the 5 full
       scenarios. It compares the objective, cost, penalties, largest violations and
       feasibility, to a tolerance that allows for pandas's float reading. A planted
       difference must be found.
-- [ ] **The reference CSV and its test:** `evaluation.py`'s numbers for `c_slack` on the
+      - **Done (2026-12-25): the two evaluators agree.**
+        - **Our side:** `examples/scopf_evaluate.rs` (kept, for the survey). For one scenario,
+          it scores `c_slack` and the baseline. It writes each solution's files and a
+          `detail.csv` in the columns of `evaluation.py`'s detail file. With `--trim N`, it
+          writes the trimmed `case.con` that both evaluators read.
+        - **GO's side:** `evaluation.run` from GOCompetition/Evaluation at `6449d3c`, fetched
+          into a work folder outside the repository, under Python 3.10.7 with numpy 1.26.4,
+          scipy 1.13.1 and pandas 2.2.3 in a virtual environment. None of its code is committed.
+        - **Compared:** the summary (objective, cost and penalty, relative to the larger and 1;
+          the largest soft and hard violations, absolutely; feasibility). Also every row of
+          the two detail files: each contingency's penalty, cost, running objective,
+          feasibility, and the 16 largest violations, value and location.
+        - **Trimmed, 240 scenarios × 2 solutions:**
+
+          | | `c_slack` | Baseline |
+          |---|---|---|
+          | Objective, relative | 2.0e-14 | 2.9e-11 |
+          | Cost, relative | 2.7e-15 | 2.6e-15 |
+          | Largest soft violation, p.u. | 0 | 8.3e-13 |
+          | Largest hard violation, p.u. | 0 | 4.9e-32 |
+          | Largest detail difference: money, relative / violation, p.u. | 2.0e-14 / 2.5e-14 | 6.6e-7 / 2.7e-12 |
+          | Feasibility or violation locations that differ | none | none |
+
+          Every solution is feasible in both. The baseline's largest money difference,
+          6.6e-7 $/h, is on a base-case penalty of $0.0116/h (Real-Time Network 05R-10,
+          scenario 8): a residual near zero, where the order of the additions shows. Six of
+          the baselines come from an AC OPF that stopped at its iteration limit (bundle 1's
+          Network 05 Offline scenario 2 and Real-Time scenario 5; bundle 2's Network 05
+          scenarios 6 and 7, Offline and Real-Time). They evaluate alike all the same.
+        - **Full, scenario 1 of each of bundle 1's Offline networks** (91 to 3,150
+          contingencies), both solutions: objectives within 1.3e-13 relative, violations within
+          3.6e-12 p.u., detail rows within 1.4e-7 relative, and nothing else differs. Every
+          baseline AC OPF converged. `evaluation.py` took 0.9 to 87 s per solution (Network
+          10's baseline the longest), ours 0.007 to 2.8 s.
+        - **The comparison finds differences:** our evaluator rebuilt with the penalty's second
+          block at 48 MW instead of 50, run through the same scripts on three scenarios
+          (Networks 01, 05 and 10, scenario 2): all six objectives differ, by 0.76% to 5.4%.
+- [x] **The reference CSV and its test:** `evaluation.py`'s numbers for `c_slack` on the
       trimmed lists, committed with attribution, and a data-gated test that evaluates the same
       solutions and compares.
-- [ ] **The survey's bar,** written before it runs, then **the survey:** the evaluator on all 240
-      scenarios, every contingency, scoring `c_slack` and the baseline, with times. Recorded in
-      `docs/benchmarks/`, with the CHANGELOG entry.
+      - **Done (2026-12-25):** `tests/data/go-c1-evaluation/c_slack_trimmed.csv` (240 rows,
+        48 KB) holds `evaluation.run`'s six numbers for each scenario. Its README says where
+        they came from and how they were made.
+        `tests/go_evaluation_data_test.rs` trims each scenario's list the same way, scores
+        `c_slack` with `Evaluator::c_slack`, and compares within 1e-12, relative for money and
+        in p.u. for violations. It also checks that the CSV lists every scenario once. It
+        catches a 1 $/h change to one objective (4e-10 relative) and a flipped feasibility
+        flag, and runs in about 7 s (release).
+
+<details>
+<summary>The cross-check's commands and scripts (throwaway)</summary>
+
+```sh
+# A work folder outside the repository
+mkdir -p <work>/go-eval <work>/xcheck && cd <work>
+for f in evaluation.py data.py; do
+  gh api "repos/GOCompetition/Evaluation/contents/$f?ref=6449d3c" --jq .content \
+      | base64 -d > go-eval/$f
+done
+python3 -m venv venv-go
+./venv-go/bin/pip install numpy==1.26.4 scipy==1.13.1 pandas==2.2.3
+# The scripts below saved into <work>/xcheck; then, from the repository:
+cargo build --release -p ybus_powerflow --example scopf_evaluate
+<work>/xcheck/run_all.sh target/scopf-crosscheck/trimmed trim
+B=testdata/go-c1/Challenge_1_Original_Dataset_1_Scenarios/Original_Dataset_Offline_Edition_1
+<work>/xcheck/run_all.sh target/scopf-crosscheck/full full \
+    $B/Network_{03,01,07,10,05}O-10/scenario_1
+<work>/xcheck/reference.sh target/scopf-crosscheck/trimmed \
+    ybus_powerflow/tests/data/go-c1-evaluation/c_slack_trimmed.csv
+```
+
+`run_go.py`:
+
+```python
+"""Runs GO's evaluation.py (GOCompetition/Evaluation at 6449d3c) on one solution, for ybus's
+phase S2 cross-check. Usage: run_go.py <go-eval-dir> <scenario-dir> <con> <solution-dir> <detail-out>
+Prints: objective,cost,penalty,max_obj_viol,max_nonobj_viol,infeas,seconds"""
+import configparser, contextlib, os, sys, time
+
+go, scenario, con, solution, detail = sys.argv[1:6]
+sys.path.insert(0, go)
+import evaluation  # noqa: E402
+
+network = os.path.dirname(os.path.abspath(scenario))
+ini = configparser.ConfigParser()
+ini.read(os.path.join(network, 'inputfiles.ini'))
+where = {k.upper(): v.strip() for k, v in ini['INPUTS'].items()}
+path = lambda key, name: os.path.join(scenario if where[key] == 'x' else network, name)
+started = time.time()
+with open(os.devnull, 'w') as quiet, contextlib.redirect_stdout(quiet):
+    result = evaluation.run(
+        path('RAW', 'case.raw'), path('ROP', 'case.rop'), con, path('INL', 'case.inl'),
+        os.path.join(solution, 'solution1.txt'), os.path.join(solution, 'solution2.txt'),
+        os.path.join(solution, 'go-summary.csv'), detail)
+obj, cost, penalty, max_obj, max_nonobj, infeas = result
+print(','.join(repr(float(x)) for x in (obj, cost, penalty, max_obj, max_nonobj)) + ',%d,%.3f' % (int(infeas), time.time() - started))
+```
+
+`compare.py`:
+
+```python
+"""Compares ybus's scopf_evaluate output with GO's evaluation.py on one solution.
+Usage: compare.py <ours-summary-row> <go-summary-row> <ours-detail> <go-detail>
+Prints one CSV row: summary diffs, then detail diffs and location mismatches."""
+import ast, csv, sys
+
+ours_row, go_row, ours_detail, go_detail = sys.argv[1:5]
+o = ours_row.split(',')
+g = go_row.split(',')
+# ours: scenario,solution,contingencies,objective,cost,penalty,infeasible,max_soft,max_hard,...
+# go: objective,cost,penalty,max_obj_viol,max_nonobj_viol,infeas,seconds
+rel = lambda a, b: abs(a - b) / max(abs(a), abs(b), 1.0)
+summary = [rel(float(o[3]), float(g[0])), rel(float(o[4]), float(g[1])), rel(float(o[5]), float(g[2])),
+           abs(float(o[7]) - float(g[3])), abs(float(o[8]) - float(g[4]))]
+infeas_match = int(o[6]) == int(g[5])
+
+def key(text):
+    text = text.strip()
+    if not text:
+        return ''
+    if text.startswith('('):
+        parts = ast.literal_eval(text)
+    else:
+        parts = text.split('/')
+    return '/'.join(str(p).replace("'", '').replace(' ', '') for p in parts)
+
+def rows(path):
+    with open(path) as f:
+        return {r['ctg']: r for r in csv.DictReader(f)}
+
+ours, go = rows(ours_detail), rows(go_detail)
+assert ours.keys() == go.keys(), (len(ours), len(go))
+money = ['pen', 'cost', 'obj']
+pu = [c for c in next(iter(ours.values())) if c.endswith('-val')]
+max_money = max_pu = 0.0
+infeas_rows = 0
+idx_real = idx_tie = 0
+worst = ''
+for label, a in ours.items():
+    b = go[label]
+    infeas_rows += a['infeas'] != b['infeas']
+    for c in money:
+        d = rel(float(a[c]), float(b[c]))
+        if d > max_money:
+            max_money, worst = d, '%s %s' % (label or 'base', c)
+    for c in pu:
+        va, vb = float(a[c]), float(b[c])
+        max_pu = max(max_pu, abs(va - vb))
+        i = c.replace('-val', '-idx')
+        if key(a[i]) != key(b[i]):
+            # a tie within the values' agreement, or a real difference
+            if abs(va - vb) <= 1e-12:
+                idx_tie += 1
+            else:
+                idx_real += 1
+print('%d,%.3e,%.3e,%.3e,%.3e,%.3e,%d,%d,%.3e,%.3e,%d,%d,%s' % (
+    len(ours) - 1, *summary, int(infeas_match), infeas_rows, max_money, max_pu, idx_tie, idx_real, worst))
+```
+
+`run_all.sh`:
+
+```sh
+#!/bin/bash
+# Phase S2's cross-check: every scenario on a trimmed contingency list (or the scenarios given),
+# ybus's scopf_evaluate against GO's evaluation.py, for c_slack and the baseline.
+# Usage: run_all.sh <out-root> <trim|full> [scenario...]
+set -u
+J=<work>
+ROOT=$1; MODE=$2; shift 2
+cd <repository>
+mkdir -p "$ROOT"
+RESULTS=$ROOT/results.csv
+echo "scenario,solution,ctgs,obj_rel,cost_rel,pen_rel,max_soft_abs,max_hard_abs,infeas_match,infeas_rows,detail_money_rel,detail_pu_abs,idx_ties,idx_real,worst,ours_eval_s,go_s,opf_status" > "$RESULTS"
+if [ $# -eq 0 ]; then set -- $(find testdata/go-c1 -type d -name 'scenario_*' | sort); fi
+for S in "$@"; do
+  ID=$(echo "$S" | sed 's|testdata/go-c1/||; s|/|_|g')
+  O=$ROOT/$ID
+  if [ "$MODE" = trim ]; then
+    ./target/release/examples/scopf_evaluate "$S" "$O" --trim 20 > "$O.ours" 2> "$O.err" || { echo "$S,ours-failed" >> "$RESULTS"; continue; }
+    CON=$O/case.con
+  else
+    ./target/release/examples/scopf_evaluate "$S" "$O" > "$O.ours" 2> "$O.err" || { echo "$S,ours-failed" >> "$RESULTS"; continue; }
+    CON=$(python3 -I -c "
+import configparser,os,sys
+s=sys.argv[1]; n=os.path.dirname(os.path.abspath(s)); c=configparser.ConfigParser(); c.read(os.path.join(n,'inputfiles.ini'))
+w={k.upper():v.strip() for k,v in c['INPUTS'].items()}; print(os.path.join(s if w['CON']=='x' else n,'case.con'))" "$S")
+  fi
+  for K in c_slack baseline; do
+    G=$($J/venv-go/bin/python -I $J/xcheck/run_go.py $J/go-eval "$S" "$CON" "$O/$K" "$O/$K/go-detail.csv" 2>> "$O.err") || { echo "$S,$K,go-failed" >> "$RESULTS"; continue; }
+    OURS=$(grep ",$K," "$O.ours")
+    C=$(python3 -I $J/xcheck/compare.py "$OURS" "$G" "$O/$K/detail.csv" "$O/$K/go-detail.csv" 2>> "$O.err") || C="compare-failed"
+    echo "$S,$K,$C,$(echo "$OURS" | cut -d, -f14),$(echo "$G" | cut -d, -f7),$(echo "$OURS" | cut -d, -f12)" >> "$RESULTS"
+    if [ "$MODE" = full ]; then rm -f "$O/$K/solution2.txt"; fi
+  done
+done
+echo done >> "$ROOT/finished"
+```
+
+`reference.sh`:
+
+```sh
+#!/bin/bash
+# The reference CSV: evaluation.py's numbers for every scenario's c_slack solution on its trimmed
+# list, from the cross-check's files. Usage: reference.sh <trimmed-root> <out.csv>
+set -eu
+J=<work>
+ROOT=$1; OUT=$2
+cd <repository>
+echo "scenario,contingencies,objective,cost,penalty,max_soft_violation,max_hard_violation,infeasible" > "$OUT"
+for S in $(find testdata/go-c1 -type d -name 'scenario_*' | sort); do
+  ID=$(echo "$S" | sed 's|testdata/go-c1/||; s|/|_|g')
+  O=$ROOT/$ID
+  G=$($J/venv-go/bin/python -I $J/xcheck/run_go.py $J/go-eval "$S" "$O/case.con" "$O/c_slack" "$J/xcheck/ref-detail.csv")
+  N=$(grep -c '^CONTINGENCY' "$O/case.con")
+  echo "$G" | awk -F, -v s="${S#testdata/go-c1/}" -v n="$N" '{print s "," n "," $1 "," $2 "," $3 "," $4 "," $5 "," $6}' >> "$OUT"
+done
+```
+
+</details>
+
+- [x] **Write the survey's bar,** before the survey runs. Written 2026-12-25 with the
+      maintainer, after the cross-check's runs: no solution infeasible in either evaluator on
+      the 480 trimmed runs; at most 2.8 s an evaluation on the full scenarios (Network 10);
+      six Network 05 baselines from an AC OPF at its iteration limit.
+
+      **The bar.** `scripts/benchmark-scopf.sh` on all 240 scenarios. Each scenario runs in
+      its own process, `scopf_evaluate --no-files`, limited to 3600 s and 10 GiB. It scores
+      `c_slack` and the baseline on every contingency, with the AC OPF's defaults (fall-back
+      on). Items 1 to 3 are hard: a miss goes to the maintainer before anything else is done,
+      and the bar changes only with them. Items 4 to 6 are recorded, and each failure in them is
+      diagnosed.
+      1. **Every scenario is scored:** both solutions, every contingency, all 240 scenarios,
+         within the limits. An AC OPF that returns an error leaves the baseline scored as
+         `c_slack`, the competition's rule, and is diagnosed under item 4.
+      2. **`c_slack` is feasible everywhere:** its largest hard violation is at most 1e-4 p.u.
+         on all 240.
+      3. **The port still scores as `evaluation.py` did:** the script first runs
+         `go_evaluation_data_test` with `YBUS_REQUIRE_CASES=1`, and stops if it fails.
+      4. **The baseline,** per scenario: its feasibility, its score against `c_slack`'s, how its
+         objective splits (cost, base case penalty, contingency penalties), and the AC OPF's
+         status, iterations and any fall-back. It's expected to be feasible wherever its base
+         case is within its limits, since a contingency keeps the base case's voltages and
+         reactive outputs; any infeasible one is diagnosed.
+      5. **Base case penalties over $1/h,** each put down to its cause:
+         - current ratings, S3's (Network 07's in the probe): a flow violation where the OPF
+           holds the MVA rating;
+         - the AC OPF's balance residual, for S4 and goal 7 (Network 03's): a balance
+           violation;
+         - anything else.
+      6. **Times:** reading, the AC OPF and each evaluation, and peak memory. Recorded, not
+         targeted, as S0 decided.
+- [x] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
+      CHANGELOG entry.
+      - **Done (2026-12-25), the bar met**
+        ([`scopf-s2-evaluation-2026-12-25.md`](benchmarks/scopf-s2-evaluation-2026-12-25.md)):
+        - **Items 1 to 3:**
+          - all 480 solutions are scored on every contingency, within the limits;
+          - `c_slack`'s largest hard violation is 0 in all 240;
+          - the data test passed first.
+        - **The baseline:** feasible in all 240, with no infeasible contingency, and scoring
+          7.8e-5 to 1.4e-2 of `c_slack`. Its AC OPF matches S1's survey: the same iterations
+          and fall-backs, and the same 6 Network 05 failures.
+        - **Base case penalties over $1/h:** 146, every one put down to a cause.
+          - 121 are current ratings, for S3. A line the OPF holds at its MVA rating is over
+            `R·v`; the largest is 26.8 MVA, on Network 10.
+          - 25 are balance residuals. 6 are the Network 05 base cases at the iteration limit.
+            19 are "converged" ones, Network 03's above all, whose residual passes MIPS's
+            scaled feasibility test. These are for S4 and goal 7.
+        - **Times:** an evaluation at most 2.3 s; the AC OPFs 26 min of the 28-min run.
 
 ## Phase S3: Soft limits and current ratings
 
