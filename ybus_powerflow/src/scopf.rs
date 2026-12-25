@@ -194,6 +194,30 @@ impl ScopfSolution {
                 base.qg_mvar[k] = 0.5 * (g.qt_mvar + g.qb_mvar);
             }
         }
+        ScopfSolution::carry_over(instance, base)
+    }
+
+    /// `base` carried over to each of `instance`'s contingencies: each response holds the
+    /// base case's voltages, angles, switched shunts and outputs, with `Δ_k = 0`, except that
+    /// the generator a contingency takes out is at 0, as its limits there are. This is
+    /// [`ScopfSolution::c_slack`]'s response, and S2's baseline from an AC OPF:
+    ///
+    /// ```no_run
+    /// # use ybus_powerflow::case::go::GoInstance;
+    /// # use ybus_powerflow::opf::ac::ac_opf;
+    /// # use ybus_powerflow::scopf::{OperatingPoint, ScopfSolution};
+    /// # fn main() -> Result<(), ybus_powerflow::PowerflowError> {
+    /// let instance = GoInstance::from_scenario_dir("Network_01O-10/scenario_1")?;
+    /// let base = OperatingPoint::from_ac_opf(&instance, &ac_opf(&instance.case)?)?;
+    /// let baseline = ScopfSolution::carry_over(&instance, base);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The voltages don't move, so the PV/PQ conditions hold, and with `Δ_k = 0` no generator
+    /// moves. What's left to fail is the flows, which no longer balance where a contingency
+    /// took something out.
+    pub fn carry_over(instance: &GoInstance, base: OperatingPoint) -> ScopfSolution {
         let contingencies = instance
             .outages
             .iter()

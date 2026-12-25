@@ -593,7 +593,29 @@ and every hard constraint is met. Our port builds this solution itself and write
             that ignores infeasibility, each fail a test. The first survived until the
             outaged generator's reactive range was made asymmetric, since a symmetric range's
             midpoint is already 0. The same blind spot hid the probe's mistake on Network 07.
-- [ ] **The baseline** (the base case carried over), from an `AcOpfSolution`.
+- [x] **The baseline** (the base case carried over), from an `AcOpfSolution`.
+      - **Done:** `ScopfSolution::carry_over(instance, base)` copies a base case into every
+        contingency with `Δ_k = 0`. Like `c_slack`'s construction, it zeroes the generator a
+        contingency takes out, since that generator's limits there are 0 and any other value
+        would make every generator contingency infeasible. `c_slack` is now `carry_over` of
+        its midpoint base case. The baseline is
+        `carry_over(instance, OperatingPoint::from_ac_opf(instance, &ac_opf(&instance.case)?)?)`.
+        - **Test:** `tests/scopf_evaluation_test.rs` checks the responses, the base case's
+          balance and cost, that every contingency is feasible, and that taking line 1–2 out
+          strands the cheap generator's output.
+        - **On the data** (a throwaway probe, one scenario per network): the baseline is
+          feasible on all five, scoring 7.9e6 to 5.0e7 against `c_slack`'s 2.7e9 to 2.7e11.
+          Two of the base cases pay penalties of their own:
+          - **Network 07 ($37,970/h):** a line at its MVA rating in the OPF is 6.76 MVA over
+            Challenge 1's current rating, R·v at 0.9755 p.u. This is S3's soft limits and
+            current ratings.
+          - **Network 03 ($2,946/h):** the AC OPF returns "Converged" with an absolute
+            feasibility residual of 8.9e-3 p.u., 0.14 MW out at bus 487 by its own flows.
+            MIPS, as MATPOWER's does, scales feasibility by
+            `1 + max(‖x‖∞, ‖z‖∞)`. Here `‖x‖∞` is 2,471, from the piecewise-linear cost
+            epigraph variables in $/h, so the residual passes as about 3.6e-6. At Table 50's
+            prices, S4's SCOPF needs absolute balance, so this is for S4 and goal 7's solver
+            (recorded 2026-12-25; no change made).
 - [ ] **The cross-check against `evaluation.py`,** local, in a virtual environment with numpy,
       scipy and pandas, with the commands and script recorded here (throwaway, as `data.py`'s
       was). It covers both solutions, on the trimmed lists of all 240 scenarios and the 5 full

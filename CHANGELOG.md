@@ -67,7 +67,8 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
     a time.
 - **`c_slack` and the score** (`scopf`): `ScopfSolution::c_slack` builds the competition's
   WorstCase solution, which meets every hard constraint, and `Evaluator::c_slack` evaluates
-  it. `Evaluation::score` then gives a scenario's score: `c_slack` for an infeasible
+  it. `ScopfSolution::carry_over` carries any base case over to the contingencies the same
+  way. From an AC OPF's base case, that's S2's baseline. `Evaluation::score` then gives a scenario's score: `c_slack` for an infeasible
   solution, and otherwise the smaller of its objective and `c_slack`.
 
 ### Changed

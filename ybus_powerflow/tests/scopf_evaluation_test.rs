@@ -26,6 +26,7 @@ use std::path::PathBuf;
 
 use ybus_powerflow::case::go::GoInstance;
 use ybus_powerflow::case::GenCost;
+use ybus_powerflow::opf::ac::ac_opf;
 use ybus_powerflow::scopf::evaluation::{
     evaluate, Evaluator, Violation, BASE_CASE_WEIGHT, HARD_TOLERANCE,
 };
@@ -766,4 +767,40 @@ fn c_slack_caps_the_score() {
     assert!(infeasible.infeasible);
     assert_eq!(infeasible.score(objective), objective);
     assert_eq!(infeasible.score(1.0), 1.0);
+}
+
+#[test]
+fn the_baseline_carries_an_ac_opf_s_base_case_over() {
+    let instance = network("baseline");
+    let opf = ac_opf(&instance.case).unwrap();
+    assert!(opf.converged());
+    let base = OperatingPoint::from_ac_opf(&instance, &opf).unwrap();
+    let baseline = ScopfSolution::carry_over(&instance, base.clone());
+    for (c, response) in baseline.contingencies.iter().enumerate() {
+        assert_eq!(response.delta_mw, 0.0);
+        let mut expected = base.clone();
+        if c == GEN_3_1_OUT {
+            expected.pg_mw[2] = 0.0;
+            expected.qg_mvar[2] = 0.0;
+        }
+        assert_eq!(response.point, expected, "contingency {c}");
+    }
+
+    let evaluation = evaluate(&instance, &baseline).unwrap();
+    // The OPF meets the base case's limits and balances its buses, to its tolerances. Its
+    // cost tables are the evaluator's, used within their range, though its objective is its
+    // cost epigraph's variables, which meet the tables only to its tolerance.
+    assert!(!evaluation.base.infeasible);
+    assert!(evaluation.base.violations.p_balance.value < 1e-6);
+    assert!((evaluation.cost - opf.objective).abs() < 1e-4);
+    // Nothing hard moves in a contingency, so every one is feasible. (1, '1') is cheapest, at
+    // 10 $/MWh, and (2, '1') has to make 50 MW, so the OPF sends (1, '1')'s 50 MW over line
+    // 1–2, which, taken out, strands it at bus 1 and leaves bus 2 short by as much: the line
+    // is lossless, so either may hold the largest imbalance.
+    assert!(!evaluation.infeasible);
+    let stranded = &evaluation.contingencies[LINE_1_2];
+    assert!(matches!(stranded.violations.p_balance.row, Some(0 | 1)));
+    assert!(stranded.violations.p_balance.value > 0.4);
+    // With nothing out, the contingency is the base case with wider limits
+    assert!(evaluation.contingencies[NO_EVENT].penalty < 1.0);
 }
