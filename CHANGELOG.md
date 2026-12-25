@@ -78,10 +78,20 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   scenario's score: `c_slack` for an infeasible solution, and otherwise the smaller of its
   objective and `c_slack`.
 
+- **Current ratings in the AC OPF** (goal 3, phase S3): a branch whose `rating_kind` is
+  `RatingKind::Current` is limited to `|S| ≤ R·Vm` at each end, the limit MATPOWER's
+  `opf.flow_lim = 'I'` sets for a whole case, `|I| ≤ R`. On case30 with every branch so rated,
+  the optimum agrees with MATPOWER's within 1.2e-8 of the objective. `mu_sf` and `mu_st` stay
+  per MVA of rating. A kept `AcOpfModel` refuses a case whose current-rated branches differ
+  from its own.
+
 ### Changed
 
 #### `ybus_powerflow`
 
+- **The AC OPF's results change for GO cases,** whose lines are now limited by current, as
+  Challenge 1 limits them (see `rating_kind` and current ratings above). A case read from a
+  MATPOWER file is unchanged, bit for bit.
 - **The AC OPF's results change for GO cases with switched shunts,** which are now variables
   by default (see `SwitchedShunts` above). `SwitchedShunts::Fixed` gives the earlier results,
   bit for bit. On the 240 GO Challenge 1 scenarios, with the fall-back below, the AC OPF fails

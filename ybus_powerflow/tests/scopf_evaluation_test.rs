@@ -787,12 +787,25 @@ fn the_baseline_carries_an_ac_opf_s_base_case_over() {
     }
 
     let evaluation = evaluate(&instance, &baseline).unwrap();
-    // The OPF meets the base case's limits and balances its buses, to its tolerances. Its
-    // cost tables are the evaluator's, used within their range, though its objective is its
-    // cost epigraph's variables, which meet the tables only to its tolerance.
+    // The OPF meets the base case's limits and balances its buses, to its tolerances: the
+    // largest imbalance is the OPF's own feasibility residual (4.7e-6 p.u. here, within MIPS's
+    // 5e-6). Its cost tables are the evaluator's, used within their range, though its
+    // objective is its cost epigraph's variables, which meet the tables only to its tolerance.
     assert!(!evaluation.base.infeasible);
-    assert!(evaluation.base.violations.p_balance.value < 1e-6);
-    assert!((evaluation.cost - opf.objective).abs() < 1e-4);
+    let balance = evaluation.base.violations.p_balance.value;
+    let residual = opf.residuals.feasibility;
+    assert!(
+        balance <= residual * (1.0 + 1e-9) && residual <= 5e-6,
+        "{balance} {residual}"
+    );
+    // The helpers sit above their segments by the interior point's slack, so the objective is
+    // above the cost by about its complementarity residual (2.3e-4 $/h on 1,000 here)
+    let gap = opf.objective - evaluation.cost;
+    assert!(
+        (-1e-9..=1e-6 * evaluation.cost).contains(&gap),
+        "{gap} {}",
+        opf.residuals.complementarity
+    );
     // Nothing hard moves in a contingency, so every one is feasible. (1, '1') is cheapest, at
     // 10 $/MWh, and (2, '1') has to make 50 MW, so the OPF sends (1, '1')'s 50 MW over line
     // 1–2, which, taken out, strands it at bus 1 and leaves bus 2 short by as much: the line

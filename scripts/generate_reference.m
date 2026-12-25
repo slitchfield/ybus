@@ -70,6 +70,12 @@
 %                           with voltage magnitudes (p.u.), reactive power and its price LAM_Q,
 %                           the multipliers of the voltage magnitude and reactive power limits,
 %                           and flows at both ends; the summary has no default-solver columns
+%   case30_opf_current_*.csv
+%                           the same AC optimal power flow with every branch's rating limiting
+%                           current (opf.flow_lim = 'I'), for case30 only, the committed case
+%                           where it binds (one branch). ybus_powerflow rates a branch by
+%                           current with RatingKind::Current, the same limit written as
+%                           |S|^2 <= R^2 Vm^2, so its iterates differ and its optimum agrees
 %   <case>_dcopf_legacy_*.csv, <case>_opf_legacy_*.csv
 %                           the same two runs through MATPOWER's legacy implementation
 %                           (exp.use_legacy_core), only when chosen by name, for local
@@ -85,7 +91,8 @@
 % Values are printed with 17 significant digits, enough to round-trip a double exactly.
 %
 % YBUS_REFERENCE_RUNS, if set, chooses which of the runs islands, ptdf, dcpf, acpf, fdxb,
-%   fdbx, qlim1, qlim2, dcopf, opf, dcopf_legacy and opf_legacy to make, separated by commas
+%   fdbx, qlim1, qlim2, dcopf, opf, opf_current, dcopf_legacy and opf_legacy to make, separated
+%   by commas
 %   (default: all but the legacy OPF runs), so that new results don't need the slow ones again.
 %   The AC runs follow dcpf only if it's chosen and succeeds.
 
@@ -137,7 +144,7 @@ mpopt = mpoption('verbose', 0, 'out.all', 0);
 chosen = getenv('YBUS_REFERENCE_RUNS');
 if isempty(chosen)
     chosen = {'islands', 'ptdf', 'dcpf', 'acpf', 'fdxb', 'fdbx', 'qlim1', 'qlim2', 'dcopf', ...
-        'opf'};
+        'opf', 'opf_current'};
 else
     chosen = strsplit(chosen, ',');
 end
@@ -233,13 +240,14 @@ for k = 1:numel(cases)
         write_matrix(fullfile(out_dir, [name '_lodf.csv']), rows(outages), rows, LODF);
     end
 
-    % The optimal power flows: DC with MIPS forced, then AC with MATPOWER's default, MIPS
-    %   (and, chosen by name, both again through MATPOWER's legacy implementation)
-    for run = {{'dcopf', true, 0}, {'opf', false, 0}, {'dcopf_legacy', true, 1}, ...
-               {'opf_legacy', false, 1}}
-        [prefix, dc, legacy] = deal(run{1}{1}, run{1}{2}, run{1}{3});
-        opf_opt = mpoption(mpopt, 'exp.use_legacy_core', legacy);
-        if ~wanted(prefix)
+    % The optimal power flows: DC with MIPS forced, then AC with MATPOWER's default, MIPS,
+    %   then AC with current limits (case30 only), and, chosen by name, both again through
+    %   MATPOWER's legacy implementation
+    for run = {{'dcopf', true, 0, 'S'}, {'opf', false, 0, 'S'}, {'opf_current', false, 0, 'I'}, ...
+               {'dcopf_legacy', true, 1, 'S'}, {'opf_legacy', false, 1, 'S'}}
+        [prefix, dc, legacy, flow_lim] = deal(run{1}{1}, run{1}{2}, run{1}{3}, run{1}{4});
+        opf_opt = mpoption(mpopt, 'exp.use_legacy_core', legacy, 'opf.flow_lim', flow_lim);
+        if ~wanted(prefix) || (strcmp(prefix, 'opf_current') && ~strcmp(name, 'case30'))
             continue;
         end
         lastwarn('');

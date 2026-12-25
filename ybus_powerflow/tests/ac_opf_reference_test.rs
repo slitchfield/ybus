@@ -9,7 +9,7 @@ use std::path::Path;
 use common::reference::{
     acopf_deviation, committed_dir, read_acopf, relative_difference, AcOpfReference,
 };
-use ybus_powerflow::case::Case;
+use ybus_powerflow::case::{Case, RatingKind};
 use ybus_powerflow::opf::ac::{ac_opf, ac_opf_with_options, AcOpfOptions};
 use ybus_powerflow::opf::ties::identical_generators;
 use ybus_powerflow::opf::IdenticalGenerators;
@@ -48,6 +48,88 @@ fn committed_cases_match_runopf() {
                 "{name}: {quantity} differs by {deviation:e}"
             );
         }
+    }
+}
+
+#[test]
+fn current_ratings_match_runopf_limiting_current() {
+    // case30 with every branch rated by current, against runopf with opf.flow_lim = 'I'. The
+    //   limit is the same, |I| ≤ R, but MATPOWER writes it |I|² ≤ R² and ybus_powerflow
+    //   |S|² ≤ R²·Vm², so the iterates differ and the optima agree to the solvers' tolerance.
+    //   Measured: the objective within 1.2e-8 (relative), voltages 9.5e-5 p.u., bus prices
+    //   5.9e-4 $/MWh, outputs and flows 4.2e-2 MW or MVAr. Bounds here are about 5 to 10 times
+    //   those
+    let Some(path) = common::matpower_case("case30") else {
+        return;
+    };
+    let mut case = Case::from_path(&path).unwrap();
+    for branch in &mut case.branch {
+        branch.rating_kind = RatingKind::Current;
+    }
+    let reference = read_acopf(&committed_dir(), "case30", "opf_current").unwrap();
+    let solution = ac_opf(&case).unwrap();
+    assert!(solution.converged() && reference.success);
+    let bounds = [
+        ("vm_pu", 5e-4),
+        ("va_deg", 5e-3),
+        ("lam_p", 5e-3),
+        ("lam_q", 5e-3),
+        ("pg_mw", 1e-2),
+        ("qg_mvar", 0.2),
+        ("pf_mw", 2e-2),
+        ("qf_mvar", 0.2),
+        ("pt_mw", 2e-2),
+        ("qt_mvar", 0.2),
+    ];
+    let deviations = acopf_deviation(&solution, &reference);
+    for (quantity, bound) in bounds {
+        let (_, deviation) = deviations.iter().find(|(q, _)| *q == quantity).unwrap();
+        assert!(*deviation <= bound, "{quantity} differs by {deviation:e}");
+    }
+    let (_, objective) = deviations
+        .iter()
+        .find(|(q, _)| q.starts_with("objective"))
+        .unwrap();
+    assert!(*objective <= 1e-7, "the objective differs by {objective:e}");
+
+    // Each branch's limit holds at both ends: |S| ≤ R·Vm, within MIPS's feasibility
+    //   tolerance. Branch 10 (row 9) binds in both
+    let bus_row = |label: usize| case.bus.iter().position(|b| b.bus_label == label).unwrap();
+    let mut binding = Vec::new();
+    for (k, branch) in case.branch.iter().enumerate() {
+        let rate = branch.rate_a_mva;
+        if rate == 0.0 {
+            continue;
+        }
+        for (p, q, label) in [
+            (solution.pf_mw[k], solution.qf_mvar[k], branch.from_label),
+            (solution.pt_mw[k], solution.qt_mvar[k], branch.to_label),
+        ] {
+            let excess = p.hypot(q) - rate * solution.vm_pu[bus_row(label)];
+            assert!(
+                excess <= 1e-3,
+                "branch row {k} is over its current rating by {excess}"
+            );
+            if excess > -1e-3 {
+                binding.push(k);
+            }
+        }
+    }
+    binding.dedup();
+    assert_eq!(binding, [9]);
+    assert!(reference.mu_sf[9] > 0.0);
+
+    // Its price, per MVA of rating: the two ends' limits are nearly the same constraint, since
+    //   the branch carries almost the same current at both, so MIPS splits the price between
+    //   them as its iterates fall (2.21 at each end in MATPOWER's, 1.17 and 3.25 here). Their
+    //   sums agree, within 8.8e-4 measured
+    for k in 0..case.branch.len() {
+        let ours = solution.mu_sf[k] + solution.mu_st[k];
+        let theirs = reference.mu_sf[k] + reference.mu_st[k];
+        assert!(
+            (ours - theirs).abs() <= 1e-2,
+            "branch row {k}'s price: {ours} against {theirs}"
+        );
     }
 }
 

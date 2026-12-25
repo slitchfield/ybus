@@ -19,7 +19,10 @@
 //!   shunt variable's bus.
 //! - **Nonlinear inequalities** `Sf` and `St`: the squared apparent power at each end of the
 //!   branches with `0 < |rate_a| < 1e10` (MATPOWER tests `rate_a ≠ 0`), at most
-//!   `(rate_a/baseMVA)²` (`opf.flow_lim = 'S'`).
+//!   `(rate_a/baseMVA)²` (`opf.flow_lim = 'S'`). Not MATPOWER's: a branch rated by current
+//!   ([`RatingKind::Current`]) has `|S|² ≤ (rate_a/baseMVA)²·Vm²` at each end instead, at that
+//!   end's voltage magnitude, the same limit as MATPOWER's `opf.flow_lim = 'I'`, `|I| ≤ rate_a`,
+//!   which MATPOWER applies to every branch or none.
 //! - **Linear constraints,** in `opf_setup`'s order: `vl`, `makeAvl`'s constant power factor of
 //!   each dispatchable load (a generator with `Pmin < 0 = Pmax` and a nonzero reactive limit),
 //!   `ang`, `makeAang`'s angle difference limits, and `ycon`, `makeAy`'s segment constraints.
@@ -53,7 +56,7 @@ use ybus_sparse::compressed_matrix::{concurrently, AssemblyMap, CsrMatrix, SumPl
 use ybus_sparse::Complex;
 
 use crate::ac::{check_impedance, Admittances};
-use crate::case::Case;
+use crate::case::{Case, RatingKind};
 use crate::opf::cost::{CostVariable, OpfCosts, QuadraticCosts};
 use crate::opf::derivatives::{
     squared_magnitude_hessian, weighted_hessian, Flows, FlowsPlan, SquaredMagnitudeHessianPlan,
@@ -193,8 +196,9 @@ pub struct AcOpfSolution {
     /// Each branch's real and reactive power flowing in at the to end (MW, MVAr)
     pub pt_mw: Vec<f64>,
     pub qt_mvar: Vec<f64>,
-    /// The multipliers of each branch's apparent power limit at the from and to ends, `MU_SF`
-    /// and `MU_ST` ($/MVA-hr)
+    /// The multipliers of each branch's flow limit at the from and to ends, `MU_SF` and `MU_ST`
+    /// ($/MVA-hr): the objective's sensitivity to the rating, per MVA, whether it limits
+    /// apparent power or current ([`RatingKind`]), as MATPOWER reports both
     pub mu_sf: Vec<f64>,
     pub mu_st: Vec<f64>,
     /// The multipliers of each branch's angle difference limits ($/degree)
@@ -255,6 +259,10 @@ struct AcOpfProblem {
     yt: CsrMatrix<C64>,
     /// Each limited branch's `(rate_a/baseMVA)²`
     flow_max: Vec<f64>,
+    /// The limited branches whose ratings limit current ([`RatingKind::Current`]): for each,
+    /// its index among the limited branches and its from and to buses (internal). Their
+    /// limits are `|S|² − R²·Vm² ≤ 0` at each end, the others' `|S|² − R² ≤ 0`
+    current: Vec<CurrentLimit>,
     /// Each connected bus's constant-power load (p.u.)
     load: Vec<C64>,
     /// Each in-service generator's bus
@@ -265,6 +273,16 @@ struct AcOpfProblem {
     /// is (`ConstraintPlans::new`, `HessianPlans::new`)
     constraint_plans: Option<ConstraintPlans>,
     hessian: Option<HessianPlans>,
+}
+
+/// A limited branch rated by current (see `AcOpfProblem::current`)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CurrentLimit {
+    /// Its index among the limited branches: its rows of the flow limits are this one, for
+    /// its from end, and this plus the number of limited branches, for its to end
+    n: usize,
+    from: usize,
+    to: usize,
 }
 
 /// The plans of `AcOpfProblem::constraints`, which compute the constraints and their Jacobians
@@ -318,6 +336,9 @@ impl ConstraintPlans {
                 triplets.extend(magnitudes.pattern().iter().map(|(i, j, v)| (row + i, j, v)));
             }
         }
+        // Then the current limits' entries, `−2·R²·Vm` by each end's own magnitude, which sum
+        //   into the magnitudes' pattern
+        triplets.extend(problem.current_jacobian().map(|(i, j)| (i, j, 1.0)));
         let (dh, dh_map) = CsrMatrix::from_triplets_mapped(2 * nl2, problem.nx(), triplets)
             .expect("indices in range");
         ConstraintPlans {
@@ -390,7 +411,8 @@ impl HessianPlans {
             }
         });
         // widen's triplets, in its order: the costs' entries, then the voltage block's, then
-        //   the switched shunts', which sum into the magnitudes' diagonal
+        //   the switched shunts', then the current limits', which sum into the magnitudes'
+        //   diagonal
         let mut triplets = problem.cost_hessian();
         triplets.extend(voltage.iter());
         let ones = vec![1.0; problem.nb];
@@ -400,6 +422,8 @@ impl HessianPlans {
                 .into_iter()
                 .map(|(i, j, _)| (i, j, 1.0)),
         );
+        let ones = vec![1.0; 2 * problem.flow_max.len()];
+        triplets.extend(problem.current_hessian(&ones).map(|(i, j, _)| (i, j, 1.0)));
         let (widened, widen) =
             CsrMatrix::from_triplets_mapped(problem.nx(), problem.nx(), triplets)
                 .expect("indices in range");
@@ -463,6 +487,43 @@ impl AcOpfProblem {
             ]);
         }
         entries
+    }
+
+    /// The current limits' entries in the flow limits' Jacobian, from `−R²·Vm²` at each end:
+    /// for each current-rated branch, its from end's row and magnitude column, then its to
+    /// end's, in `ConstraintPlans::new`'s order
+    fn current_jacobian(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let (nb, nl2) = (self.nb, self.flow_max.len());
+        self.current
+            .iter()
+            .flat_map(move |c| [(c.n, nb + c.from), (nl2 + c.n, nb + c.to)])
+    }
+
+    /// The values at `x` of `current_jacobian`'s entries: `−2·R²·Vm`
+    fn current_jacobian_values<'a>(&'a self, x: &'a [f64]) -> impl Iterator<Item = f64> + 'a {
+        let nb = self.nb;
+        self.current.iter().flat_map(move |c| {
+            let max = self.flow_max[c.n];
+            [-2.0 * max * x[nb + c.from], -2.0 * max * x[nb + c.to]]
+        })
+    }
+
+    /// The current limits' entries in the Lagrangian Hessian, from `μ·(−R²·Vm²)` at each end,
+    /// with the flow limits' multipliers `mu` (the from ends', then the to ends'): `−2·R²·μ`
+    /// on that end's magnitude's diagonal
+    fn current_hessian<'a>(
+        &'a self,
+        mu: &'a [f64],
+    ) -> impl Iterator<Item = (usize, usize, f64)> + 'a {
+        let (nb, nl2) = (self.nb, self.flow_max.len());
+        self.current.iter().flat_map(move |c| {
+            let max = self.flow_max[c.n];
+            let (f, t) = (nb + c.from, nb + c.to);
+            [
+                (f, f, -2.0 * max * mu[c.n]),
+                (t, t, -2.0 * max * mu[nl2 + c.n]),
+            ]
+        })
     }
 
     fn voltages(&self, x: &[f64]) -> Vec<C64> {
@@ -629,8 +690,19 @@ impl Problem for AcOpfProblem {
                         .zip(self.flow_max.iter().chain(&self.flow_max))
                         .map(|(a, max)| a - max),
                 );
-                // widen's assembly: the from ends' rows, then the to ends'
-                let values: Vec<f64> = daf.values().iter().chain(dat.values()).copied().collect();
+                // A current-rated end's limit is R²·Vm², at that end's magnitude
+                let nl2 = self.flow_max.len();
+                for c in &self.current {
+                    let max = self.flow_max[c.n];
+                    let (vf, vt) = (x[nb + c.from], x[nb + c.to]);
+                    out.h[c.n] = af[c.n] - max * (vf * vf);
+                    out.h[nl2 + c.n] = at[c.n] - max * (vt * vt);
+                }
+                // widen's assembly: the from ends' rows, then the to ends', then the current
+                //   limits' entries
+                let values: Vec<f64> = (daf.values().iter().chain(dat.values()).copied())
+                    .chain(self.current_jacobian_values(x))
+                    .collect();
                 refill(&mut out.dh, &plans.dh, &plans.dh_map, &values);
             }
             None => refill(&mut out.dh, &plans.dh, &plans.dh_map, &[]),
@@ -744,6 +816,7 @@ impl AcOpfProblem {
             .map(|(_, _, q)| cost_mult * q)
             .chain(voltage.values().iter().copied())
             .chain(self.shunt_hessian(x, lam_q).into_iter().map(|(_, _, h)| h))
+            .chain(self.current_hessian(multipliers.ineq).map(|(_, _, h)| h))
             .collect();
         Some(values)
     }
@@ -778,6 +851,7 @@ impl AcOpfProblem {
             .collect();
         triplets.extend(voltage.iter());
         triplets.extend(self.shunt_hessian(x, lam_q));
+        triplets.extend(self.current_hessian(multipliers.ineq));
         CsrMatrix::from_triplets(self.nx(), self.nx(), triplets).expect("indices in range")
     }
 }
@@ -831,6 +905,8 @@ struct Inputs {
     /// The branches (internal) with a flow limit
     limited: Vec<usize>,
     flow_max: Vec<f64>,
+    /// The indices among `limited` of the branches rated by current
+    current: Vec<usize>,
     load: Vec<C64>,
 }
 
@@ -907,6 +983,11 @@ impl Inputs {
             .iter()
             .map(|&k| (case.branch[network.branch_rows[k]].rate_a_mva / base).powi(2))
             .collect();
+        let current = (0..limited.len())
+            .filter(|&n| {
+                case.branch[network.branch_rows[limited[n]]].rating_kind == RatingKind::Current
+            })
+            .collect();
         let load = network
             .bus_rows
             .iter()
@@ -926,6 +1007,7 @@ impl Inputs {
             ties,
             limited,
             flow_max,
+            current,
             load,
         })
     }
@@ -951,7 +1033,8 @@ impl Inputs {
 ///   [`SwitchedShunts::Fixed`], the switched shunts' settings.
 /// - **Refused** with [`PowerflowError::TopologyMismatch`]: a changed topology (as
 ///   [`AcModel::solve`](crate::ac::AcModel::solve) refuses), or a change to which branches are
-///   limited (`rate_a_mva` becoming 0 or not), which branches have angle limits, which
+///   limited (`rate_a_mva` becoming 0 or not) or rated by current (`rating_kind`), which
+///   branches have angle limits, which
 ///   generators are dispatchable loads, a piecewise cost's number of points, or which
 ///   generators' quadratic cost coefficients are 0. Each of those fixes a matrix's pattern; a
 ///   case that changes one needs a new model. So does a switched shunt's bus or status, or the
@@ -1187,6 +1270,14 @@ impl AcOpfModel {
             ct: incidence(|&(_, t)| t),
             yt: select(&admittances.yt),
             flow_max: inputs.flow_max.clone(),
+            current: inputs
+                .current
+                .iter()
+                .map(|&n| {
+                    let (from, to) = network.ends[limited[n]];
+                    CurrentLimit { n, from, to }
+                })
+                .collect(),
             load: inputs.load.clone(),
             gen_buses: network.gen_buses.clone(),
             active: inputs.costs.active.clone(),
@@ -1419,13 +1510,21 @@ impl AcOpfModel {
             (pf_mw[row], qf_mvar[row]) = (sf.re, sf.im);
             (pt_mw[row], qt_mvar[row]) = (st.re, st.im);
         }
-        // MATPOWER's MU_SF for squared apparent power limits: 2 μ rate_a/baseMVA, per MVA
+        // MATPOWER's MU_SF for squared apparent power limits: 2 μ rate_a/baseMVA, per MVA.
+        //   A current limit's, |S|² ≤ R²·Vm², is the objective's sensitivity to its rating
+        //   too: 2 μ R Vm² per MVA, at that end's magnitude
         let nl2 = limited.len();
         for (n, &k) in limited.iter().enumerate() {
             let row = network.branch_rows[k];
             let rate = case.branch[row].rate_a_mva / base;
             mu_sf[row] = 2.0 * multipliers.ineq_nonlin[n] * rate / base;
             mu_st[row] = 2.0 * multipliers.ineq_nonlin[nl2 + n] * rate / base;
+        }
+        for c in &problem.current {
+            let row = network.branch_rows[limited[c.n]];
+            let (vf, vt) = (x[vm + c.from], x[vm + c.to]);
+            mu_sf[row] *= vf * vf;
+            mu_st[row] *= vt * vt;
         }
         for (n, &k) in angle_limited.iter().enumerate() {
             let row = network.branch_rows[k];
@@ -1498,6 +1597,12 @@ impl AcOpfModel {
         };
         if let Some(k) = first_difference(&self.limited, &inputs.limited) {
             return Err(mismatch("branch", network.branch_rows[k], "rate_a_mva"));
+        }
+        // With the same branches limited, their indices among them name the same branches
+        let current: Vec<usize> = self.problem.current.iter().map(|c| c.n).collect();
+        if let Some(n) = first_difference(&current, &inputs.current) {
+            let k = self.limited[n];
+            return Err(mismatch("branch", network.branch_rows[k], "rating_kind"));
         }
         if let Some(k) = first_difference(&self.angle_limited, &inputs.angle_limited) {
             return Err(mismatch("branch", network.branch_rows[k], "angmin_deg"));
@@ -1674,7 +1779,15 @@ mpc.gencost = [
 
     /// The case with switched shunts at buses 2 and 4, two at bus 4, and the model's problem
     fn problem() -> AcOpfProblem {
+        problem_rating(&[])
+    }
+
+    /// `problem()`'s, with the branches at `current` (case rows) rated by current
+    fn problem_rating(current: &[usize]) -> AcOpfProblem {
         let mut case = Case::parse(CASE).unwrap();
+        for &row in current {
+            case.branch[row].rating_kind = RatingKind::Current;
+        }
         for (bus, bs_mvar) in [(2, 10.0), (4, -5.0), (4, 15.0)] {
             case.switched_shunt.push(SwitchedShunt {
                 bus_label: bus,
@@ -1784,6 +1897,121 @@ mpc.gencost = [
     #[test]
     fn the_planned_hessian_matches_the_direct_one_bit_for_bit_with_switched_shunts() {
         let problem = problem();
+        let x = point(&problem);
+        let v = problem.voltages(&x);
+        let constraints = problem.constraints(&x);
+        let lam: Vec<f64> = (0..constraints.g.len())
+            .map(|i| 0.3 - 0.07 * i as f64)
+            .collect();
+        let mu: Vec<f64> = (0..constraints.h.len())
+            .map(|i| 0.4 + 0.1 * i as f64)
+            .collect();
+        let multipliers = NonlinearMultipliers {
+            eq: &lam,
+            ineq: &mu,
+        };
+        let mut planned = CsrMatrix::from_triplets(0, 0, vec![]).unwrap();
+        assert!(problem.planned_lagrangian_hessian(&x, &v, &multipliers, 1e-4, &mut planned));
+        let direct = problem.direct_lagrangian_hessian(&x, &v, &multipliers, 1e-4);
+        assert_eq!(planned, direct);
+    }
+
+    /// Branch 1–2 (case row 0) rated by current and branch 3–4 (row 2) by apparent power, the
+    /// two limited branches
+    fn current_problem() -> AcOpfProblem {
+        let problem = problem_rating(&[0]);
+        assert_eq!(
+            problem.current,
+            [CurrentLimit {
+                n: 0,
+                from: 0,
+                to: 1
+            }]
+        );
+        problem
+    }
+
+    #[test]
+    // Each column is a finite difference of its own, indexing every row
+    #[allow(clippy::needless_range_loop)]
+    fn the_current_limits_and_their_derivatives_match_finite_differences() {
+        let problem = current_problem();
+        let x = point(&problem);
+        let (nb, nx, h) = (problem.nb, problem.nx(), 1e-6);
+        let constraints = problem.constraints(&x);
+
+        // The limits: |S|² − R²·Vm² at the current-rated branch's ends, |S|² − R² at the other's
+        let v = problem.voltages(&x);
+        let apparent = problem_rating(&[]).constraints(&x);
+        let (nl2, rate) = (2, (80.0_f64 / 100.0).powi(2));
+        for (row, bus) in [(0, 0), (nl2, 1)] {
+            let s2 = apparent.h[row] + rate;
+            assert_close(
+                constraints.h[row],
+                s2 - rate * v[bus].norm_sqr(),
+                "a current limit",
+            );
+        }
+        for row in [1, nl2 + 1] {
+            assert_eq!(
+                constraints.h[row], apparent.h[row],
+                "an apparent power limit"
+            );
+        }
+
+        // Their Jacobian, every column
+        let dh = dense(&constraints.dh);
+        let moved = |j: usize, step: f64| {
+            let mut x = x.clone();
+            x[j] += step;
+            x
+        };
+        for j in 0..nx {
+            let (up, down) = (
+                problem.constraints(&moved(j, h)),
+                problem.constraints(&moved(j, -h)),
+            );
+            for i in 0..constraints.h.len() {
+                let fd = (up.h[i] - down.h[i]) / (2.0 * h);
+                assert_close(dh[i][j], fd, &format!("dh[{i}][{j}]"));
+            }
+        }
+        // The current limits add to their ends' magnitudes' columns only
+        let apparent_dh = dense(&apparent.dh);
+        for (i, row) in dh.iter().enumerate() {
+            for (j, &value) in row.iter().enumerate() {
+                let own = (i == 0 && j == nb) || (i == nl2 && j == nb + 1);
+                if !own {
+                    assert_eq!(value, apparent_dh[i][j], "dh[{i}][{j}]");
+                }
+            }
+        }
+
+        // The Lagrangian's Hessian, by the gradient's finite differences
+        let lam: Vec<f64> = (0..constraints.g.len())
+            .map(|i| 1.0 + 0.1 * i as f64)
+            .collect();
+        let mu: Vec<f64> = (0..constraints.h.len())
+            .map(|i| 0.5 + 0.2 * i as f64)
+            .collect();
+        let multipliers = NonlinearMultipliers {
+            eq: &lam,
+            ineq: &mu,
+        };
+        let hessian = dense(&problem.lagrangian_hessian(&x, multipliers, 1.0));
+        for j in 0..nx {
+            let up = lagrangian_gradient(&problem, &moved(j, h), &lam, &mu);
+            let down = lagrangian_gradient(&problem, &moved(j, -h), &lam, &mu);
+            for i in 0..nx {
+                let fd = (up[i] - down[i]) / (2.0 * h);
+                assert_close(hessian[i][j], fd, &format!("H[{i}][{j}]"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_planned_hessian_matches_the_direct_one_bit_for_bit_with_current_limits() {
+        let problem = current_problem();
         let x = point(&problem);
         let v = problem.voltages(&x);
         let constraints = problem.constraints(&x);

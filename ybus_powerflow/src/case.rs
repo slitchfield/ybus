@@ -195,9 +195,9 @@ pub struct Branch {
     pub rate_c_mva: f64,
     /// What the ratings limit: the apparent power at each end ([`RatingKind::ApparentPower`],
     /// the default, as MATPOWER reads them), or the current ([`RatingKind::Current`], as the GO
-    /// Competition's Challenge 1 rates lines). Nothing reads it yet: the AC OPF will
-    /// (`docs/ScopfChecklist.md`, phase S3). A MATPOWER file can't hold it, so a case read from
-    /// one rates every branch by apparent power.
+    /// Competition's Challenge 1 rates lines). The AC OPF reads it; the power flows and the DC
+    /// OPF, which has no voltage magnitudes, don't. A MATPOWER file can't hold it, so a case
+    /// read from one rates every branch by apparent power.
     pub rating_kind: RatingKind,
     /// Transformer off-nominal turns ratio as in the file, where 0 means a line (equivalent to
     /// 1). See [`Branch::effective_tap`].

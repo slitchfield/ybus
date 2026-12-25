@@ -978,11 +978,36 @@ scored. S2's survey measured what they cost
       - **Tests:** the GO fixture's branches (`go_case_test`), and a MATPOWER file's
         (`data_model_test`). Setting lines to `ApparentPower` in the converter fails the
         first.
-- [ ] **Current ratings in the AC OPF,** hard: `|S|² ≤ R²·v²` at each end, with its Jacobian
+- [x] **Current ratings in the AC OPF,** hard: `|S|² ≤ R²·v²` at each end, with its Jacobian
       and Hessian terms. A case with no current rating solves bit for bit as before. Checked by
       hand-worked derivatives and finite differences. MATPOWER's `opf.flow_lim = 'I'` is the
       same limit for a whole case, so a reference run with it agrees at the optimum within the
       solvers' tolerance.
+      - **Done:** a current-rated end's limit is `|S|² − R²·Vm²`. It adds `−2R²·Vm` to the
+        Jacobian at the end's own magnitude, and `−2R²·μ` to the Hessian's diagonal there,
+        both as extra triplets summed into the existing assemblies, as the switched shunts'
+        are. A case with none adds none, so the committed MATPOWER comparisons still match
+        iteration for iteration. A kept model refuses a case whose current-rated branches
+        differ (`rating_kind`). `mu_sf` and `mu_st` stay the objective's sensitivity per MVA
+        of rating, `2μR·Vm²/base`, which is MATPOWER's `MU_SF` under `'I'`: our limit is its
+        `|I|² − R²` times `Vm²`, so our `μ` is its divided by `Vm²`.
+      - **Tests:**
+        - Finite differences of the limits, their Jacobian and the Hessian, with one branch
+          rated each way. The planned Hessian equals the direct one, bit for bit. A sign
+          flipped in the Jacobian, or the Hessian term dropped from either path, fails them.
+        - **Against MATPOWER:** a new committed reference run, `case30_opf_current_*`
+          (`runopf` with `opf.flow_lim = 'I'`, Octave 6.4.0), the committed case where it
+          binds (branch 10). The objective agrees within 1.2e-8 relative, voltages within
+          9.5e-5 p.u., and branch 10's price summed over its ends within 8.8e-4 $/MVA.
+          Its ends carry almost the same current, so the two limits are nearly one
+          constraint, and the solvers split its price differently (2.21 at each end in
+          MATPOWER's, 1.17 and 3.25 here). An OPF that ignores current ratings fails it.
+        - A kept model refuses a change of rating kind (`opf_model_test`).
+      - **On GO cases,** lines are now current-rated, so their AC results change. The
+        evaluator test's baseline no longer binds line 1–2 (1.06 p.u. lets it carry 53 MVA),
+        and its bounds on the base case's balance and cost were tighter than MIPS guarantees.
+        They are now the OPF's own feasibility residual (4.7e-6 p.u.) and 1e-6 of the cost
+        (the gap, 2.3e-4 $/h, is its complementarity residual).
 - [ ] **The soft limit options:** per kind, with blocks and prices, off by default. Whether
       `AcOpfOptions` stays `Copy` (a fixed number of blocks) or holds the blocks in a `Vec`
       is settled here.
