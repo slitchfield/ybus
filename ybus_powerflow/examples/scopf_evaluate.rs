@@ -15,6 +15,11 @@
 //!   of `evaluation.py`'s detail file. Locations are bus numbers, `bus/id` for generators and
 //!   `from/to/circuit` for branches.
 //! - **On standard output,** a summary row per solution, in the columns `--header` prints.
+//!   Besides the totals, each has the base case's penalty, its largest balance and flow
+//!   violations (p.u.), and how many contingencies are infeasible. The baseline's adds the AC
+//!   OPF's status, iterations and time, and the status of the first solver where it fell back.
+//!   If the AC OPF returns an error, the baseline's row has its message as the status and
+//!   `c_slack`'s objective as its score, the competition's rule, and nothing else.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -26,7 +31,9 @@ use ybus_powerflow::scopf::evaluation::{CaseEvaluation, Evaluation, Evaluator, V
 use ybus_powerflow::scopf::{OperatingPoint, ScopfSolution};
 
 const HEADER: &str = "scenario,solution,contingencies,objective,cost,penalty,infeasible,\
-    max_soft_violation,max_hard_violation,c_slack,score,opf_status,opf_seconds,eval_seconds";
+    max_soft_violation,max_hard_violation,c_slack,score,opf_status,opf_seconds,eval_seconds,\
+    read_seconds,base_penalty,base_max_balance,base_max_flow,infeasible_contingencies,\
+    opf_iterations,opf_first_attempt";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -62,7 +69,9 @@ fn fail(message: &str) -> ! {
 }
 
 fn run(scenario: &Path, out: &Path, trim: Option<usize>, files: bool) -> Result<(), String> {
+    let started = Instant::now();
     let mut instance = GoInstance::from_scenario_dir(scenario).map_err(|e| e.to_string())?;
+    let read_seconds = started.elapsed().as_secs_f64();
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     if let Some(n) = trim {
         trim_contingencies(&mut instance, n);
@@ -76,38 +85,34 @@ fn run(scenario: &Path, out: &Path, trim: Option<usize>, files: bool) -> Result<
         .map_err(|e| e.to_string())?;
     let c_slack_seconds = started.elapsed().as_secs_f64();
 
-    let started = Instant::now();
-    let opf = ac_opf(&instance.case).map_err(|e| e.to_string())?;
-    let opf_seconds = started.elapsed().as_secs_f64();
-    let base = OperatingPoint::from_ac_opf(&instance, &opf).map_err(|e| e.to_string())?;
-    let baseline_solution = ScopfSolution::carry_over(&instance, base);
-    let started = Instant::now();
-    let baseline = evaluator
-        .evaluate(&baseline_solution)
-        .map_err(|e| e.to_string())?;
-    let baseline_seconds = started.elapsed().as_secs_f64();
-
     let name = scenario.display();
     let count = instance.contingencies.contingencies.len();
     let cap = c_slack.objective;
-    for (label, solution, evaluation, status, opf_time, seconds) in [
-        (
-            "c_slack",
-            &c_slack_solution,
-            &c_slack,
-            String::new(),
-            String::new(),
-            c_slack_seconds,
-        ),
-        (
-            "baseline",
-            &baseline_solution,
-            &baseline,
-            format!("{:?}", opf.status),
-            format!("{opf_seconds:.3}"),
-            baseline_seconds,
-        ),
-    ] {
+    let row = |label: &str, evaluation: &Evaluation, opf: &str, seconds: f64, tail: &str| {
+        let v = &evaluation.base.violations;
+        let balance = v.p_balance.value.max(v.q_balance.value);
+        let flow = [v.line_from, v.line_to, v.transformer_from, v.transformer_to]
+            .iter()
+            .fold(0.0_f64, |m, x| m.max(x.value));
+        let infeasible = evaluation
+            .contingencies
+            .iter()
+            .filter(|c| c.infeasible)
+            .count();
+        println!(
+            "{name},{label},{count},{:?},{:?},{:?},{},{:?},{:?},{cap:?},{:?},{opf},{seconds:.3},\
+             {read_seconds:.3},{:?},{balance:?},{flow:?},{infeasible},{tail}",
+            evaluation.objective,
+            evaluation.cost,
+            evaluation.penalty,
+            u8::from(evaluation.infeasible),
+            evaluation.max_soft_violation,
+            evaluation.max_hard_violation,
+            evaluation.score(cap),
+            evaluation.base.penalty,
+        );
+    };
+    let write = |label: &str, solution: &ScopfSolution, evaluation: &Evaluation| {
         let folder = out.join(label);
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         if files {
@@ -120,19 +125,47 @@ fn run(scenario: &Path, out: &Path, trim: Option<usize>, files: bool) -> Result<
                 .map_err(|e| e.to_string())?;
         }
         std::fs::write(folder.join("detail.csv"), detail(&instance, evaluation))
-            .map_err(|e| e.to_string())?;
-        println!(
-            "{name},{label},{count},{:?},{:?},{:?},{},{:?},{:?},{cap:?},{:?},{status},{opf_time},\
-             {seconds:.3}",
-            evaluation.objective,
-            evaluation.cost,
-            evaluation.penalty,
-            u8::from(evaluation.infeasible),
-            evaluation.max_soft_violation,
-            evaluation.max_hard_violation,
-            evaluation.score(cap),
-        );
-    }
+            .map_err(|e| e.to_string())
+    };
+    write("c_slack", &c_slack_solution, &c_slack)?;
+    // c_slack has no OPF: its status, time, iterations and first attempt are empty
+    row("c_slack", &c_slack, ",", c_slack_seconds, ",");
+
+    let started = Instant::now();
+    let opf = match ac_opf(&instance.case) {
+        Ok(opf) => opf,
+        Err(err) => {
+            // The baseline scores c_slack's objective, as the competition scored a failure
+            let message = err.to_string().replace([',', '\n'], ";");
+            println!(
+                "{name},baseline,{count},,,,,,,{cap:?},{cap:?},error: {message},{:.3},,\
+                 {read_seconds:.3},,,,,,",
+                started.elapsed().as_secs_f64()
+            );
+            return Ok(());
+        }
+    };
+    let opf_seconds = started.elapsed().as_secs_f64();
+    let base = OperatingPoint::from_ac_opf(&instance, &opf).map_err(|e| e.to_string())?;
+    let baseline_solution = ScopfSolution::carry_over(&instance, base);
+    let started = Instant::now();
+    let baseline = evaluator
+        .evaluate(&baseline_solution)
+        .map_err(|e| e.to_string())?;
+    let baseline_seconds = started.elapsed().as_secs_f64();
+    write("baseline", &baseline_solution, &baseline)?;
+    let first = opf
+        .first_attempt
+        .as_ref()
+        .map(|s| format!("{:?}", s.status))
+        .unwrap_or_default();
+    row(
+        "baseline",
+        &baseline,
+        &format!("{:?},{opf_seconds:.3}", opf.status),
+        baseline_seconds,
+        &format!("{},{first}", opf.iterations),
+    );
     Ok(())
 }
 

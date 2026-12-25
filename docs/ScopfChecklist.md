@@ -842,9 +842,39 @@ done
 
 </details>
 
-- [ ] **The survey's bar,** written before it runs, then **the survey:** the evaluator on all 240
-      scenarios, every contingency, scoring `c_slack` and the baseline, with times. Recorded in
-      `docs/benchmarks/`, with the CHANGELOG entry.
+- [x] **Write the survey's bar,** before the survey runs. Written 2026-12-25 with the
+      maintainer, after the cross-check's runs: no solution infeasible in either evaluator on
+      the 480 trimmed runs; at most 2.8 s an evaluation on the full scenarios (Network 10);
+      six Network 05 baselines from an AC OPF at its iteration limit.
+
+      **The bar.** `scripts/benchmark-scopf.sh` on all 240 scenarios. Each scenario runs in
+      its own process, `scopf_evaluate --no-files`, limited to 3600 s and 10 GiB. It scores
+      `c_slack` and the baseline on every contingency, with the AC OPF's defaults (fall-back
+      on). Items 1 to 3 are hard: a miss goes to the maintainer before anything else is done,
+      and the bar changes only with them. Items 4 to 6 are recorded, and each failure in them is
+      diagnosed.
+      1. **Every scenario is scored:** both solutions, every contingency, all 240 scenarios,
+         within the limits. An AC OPF that returns an error leaves the baseline scored as
+         `c_slack`, the competition's rule, and is diagnosed under item 4.
+      2. **`c_slack` is feasible everywhere:** its largest hard violation is at most 1e-4 p.u.
+         on all 240.
+      3. **The port still scores as `evaluation.py` did:** the script first runs
+         `go_evaluation_data_test` with `YBUS_REQUIRE_CASES=1`, and stops if it fails.
+      4. **The baseline,** per scenario: its feasibility, its score against `c_slack`'s, how its
+         objective splits (cost, base case penalty, contingency penalties), and the AC OPF's
+         status, iterations and any fall-back. It's expected to be feasible wherever its base
+         case is within its limits, since a contingency keeps the base case's voltages and
+         reactive outputs; any infeasible one is diagnosed.
+      5. **Base case penalties over $1/h,** each put down to its cause:
+         - current ratings, S3's (Network 07's in the probe): a flow violation where the OPF
+           holds the MVA rating;
+         - the AC OPF's balance residual, for S4 and goal 7 (Network 03's): a balance
+           violation;
+         - anything else.
+      6. **Times:** reading, the AC OPF and each evaluation, and peak memory. Recorded, not
+         targeted, as S0 decided.
+- [ ] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
+      CHANGELOG entry.
 
 ## Phase S3: Soft limits and current ratings
 
