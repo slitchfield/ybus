@@ -5,7 +5,9 @@
 mod common;
 use common::ac_fixture::{ac_fixture, AcBranch as L, AcBus as B, AcGen as G};
 use common::reference::{ac_deviation, committed_dir, read_ac};
-use ybus_powerflow::ac::{ac_power_flow, AcModel, AcOptions, AcSolution};
+use ybus_powerflow::ac::{
+    ac_power_flow, ac_power_flow_distributed, AcModel, AcOptions, AcSolution, DistributedSlack,
+};
 use ybus_powerflow::case::{BusType, Case};
 use ybus_powerflow::powerflow_error::PowerflowError;
 use ybus_sparse::Complex;
@@ -555,4 +557,194 @@ fn one_at_a_time_converts_the_largest_violation_first() {
             assert_eq!(solution.qg_mvar[row], case.generator[row].qmax_mvar);
         }
     }
+}
+
+/// The distributed slack's solution against the reference bus's: the same voltages and
+/// reactive outputs, and the same real outputs, the reference's generator taking up the slack
+/// either way, within the solves' tolerance.
+fn assert_same_solution(single: &AcSolution, distributed: &AcSolution, label: &str) {
+    let close = |a: &[f64], b: &[f64], tolerance: f64, what: &str| {
+        for (row, (x, y)) in a.iter().zip(b).enumerate() {
+            assert!(
+                (x - y).abs() <= tolerance,
+                "{label}: {what} row {row}: {x} against {y}"
+            );
+        }
+    };
+    close(&single.vm_pu, &distributed.vm_pu, 1e-9, "vm");
+    close(&single.va_deg, &distributed.va_deg, 1e-7, "va");
+    close(&single.pg_mw, &distributed.pg_mw, 1e-5, "pg");
+    close(&single.qg_mvar, &distributed.qg_mvar, 1e-5, "qg");
+    close(&single.pf_mw, &distributed.pf_mw, 1e-5, "pf");
+}
+
+#[test]
+fn a_distributed_slack_on_the_reference_generator_alone_is_the_single_slack() {
+    let mut cases = vec![("network", network())];
+    if let Some(path) = common::matpower_case("case30") {
+        cases.push(("case30", Case::from_path(&path).unwrap()));
+    }
+    for (label, case) in cases {
+        let single = ac_power_flow(&case).unwrap();
+        assert_eq!(single.delta_mw, None);
+        // The first generator at the reference bus, weighted alone
+        let model = AcModel::new(&case).unwrap();
+        let reference = model.bus_rows()[model.ref_buses()[0]];
+        let first = case
+            .generator
+            .iter()
+            .position(|g| g.status && g.bus_label == case.bus[reference].bus_label)
+            .unwrap();
+        let mut weights = vec![0.0; case.generator.len()];
+        weights[first] = 1.0;
+        let distributed = model
+            .solve_distributed(
+                &case,
+                &AcOptions::default(),
+                &DistributedSlack::new(weights),
+            )
+            .unwrap();
+        assert_same_solution(&single, &distributed, label);
+        let delta = distributed.delta_mw.unwrap();
+        assert!(
+            (case.generator[first].pg_mw + delta - single.pg_mw[first]).abs() < 1e-5,
+            "{label}: Δ {delta}"
+        );
+        assert_physical(&case, &distributed);
+    }
+}
+
+#[test]
+fn a_distributed_slack_spreads_the_losses_by_weight_and_balances() {
+    let case = network();
+    let weights = vec![1.0, 3.0];
+    let solution = ac_power_flow_distributed(
+        &case,
+        &AcOptions::default(),
+        &DistributedSlack::new(weights),
+    )
+    .unwrap();
+    assert_physical(&case, &solution);
+    let delta = solution.delta_mw.unwrap();
+    // Each generator's output is its schedule plus its weight times Δ, exactly
+    assert_eq!(solution.pg_mw[0], case.generator[0].pg_mw + delta);
+    assert_eq!(solution.pg_mw[1], case.generator[1].pg_mw + 3.0 * delta);
+    // The load is 105 MW and the schedule 40, so Δ covers the rest and the losses
+    let losses: f64 = solution
+        .pf_mw
+        .iter()
+        .zip(&solution.pt_mw)
+        .map(|(f, t)| f + t)
+        .sum();
+    assert!(losses > 0.0);
+    assert!(
+        (4.0 * delta - (105.0 - 40.0 + losses)).abs() < 1e-6,
+        "Δ {delta}"
+    );
+}
+
+#[test]
+fn a_distributed_slack_can_leave_the_reference_generator_at_its_schedule() {
+    let case = network();
+    let solution = ac_power_flow_distributed(
+        &case,
+        &AcOptions::default(),
+        &DistributedSlack::new(vec![0.0, 1.0]),
+    )
+    .unwrap();
+    assert_physical(&case, &solution);
+    // The reference holds the angle, but its generator keeps its scheduled 0 MW
+    assert_eq!(solution.pg_mw[0], 0.0);
+    assert!(solution.pg_mw[1] > 105.0);
+    assert_eq!(solution.va_deg[0], case.bus[0].va_deg);
+}
+
+#[test]
+fn a_distributed_slack_makes_a_second_reference_a_pv_bus() {
+    let mut case = network();
+    case.bus[1].bus_type = BusType::Ref;
+    let solution = ac_power_flow_distributed(
+        &case,
+        &AcOptions::default(),
+        &DistributedSlack::new(vec![1.0, 1.0]),
+    )
+    .unwrap();
+    assert_physical(&case, &solution);
+    // The first reference fixes the angles; the second holds its voltage, but not its angle
+    assert_eq!(solution.va_deg[0], case.bus[0].va_deg);
+    assert_ne!(solution.va_deg[1], case.bus[1].va_deg);
+    assert!((solution.vm_pu[1] - case.generator[1].vg_pu).abs() < 1e-12);
+    let delta = solution.delta_mw.unwrap();
+    assert_eq!(solution.pg_mw[1], case.generator[1].pg_mw + delta);
+}
+
+#[test]
+fn a_distributed_slack_refuses_what_it_cannot_use() {
+    let case = network();
+    let refused =
+        |case: &Case, options: AcOptions, weights: Vec<f64>| match ac_power_flow_distributed(
+            case,
+            &options,
+            &DistributedSlack::new(weights),
+        ) {
+            Err(PowerflowError::InvalidSlack { reason }) => reason,
+            other => panic!("expected InvalidSlack, got {other:?}"),
+        };
+    let newton = AcOptions::default();
+    assert_eq!(
+        refused(&case, newton, vec![1.0]),
+        "the weights need one per generator"
+    );
+    for bad in [-1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            refused(&case, newton, vec![1.0, bad]),
+            "a weight is negative or not finite"
+        );
+    }
+    assert_eq!(
+        refused(&case, newton, vec![0.0, 0.0]),
+        "no generator in service has a positive weight"
+    );
+    let mut out = network();
+    out.generator[1].status = false;
+    assert_eq!(
+        refused(&out, newton, vec![0.0, 1.0]),
+        "no generator in service has a positive weight"
+    );
+    assert_eq!(
+        refused(
+            &case,
+            AcOptions::for_method(AcMethod::FastDecoupledXb),
+            vec![1.0, 1.0]
+        ),
+        "a distributed slack needs Newton's method"
+    );
+    let mut limits = newton;
+    limits.reactive_limits = ReactiveLimits::AllAtOnce;
+    assert_eq!(
+        refused(&case, limits, vec![1.0, 1.0]),
+        "a distributed slack ignores reactive limits"
+    );
+    // Two islands, each with its own reference, would each need their own Δ
+    let islands = ac_fixture(
+        &[
+            B(1, 3, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0),
+            B(2, 1, 20.0, 5.0, 0.0, 0.0, 1.0, 0.0),
+            B(3, 3, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0),
+            B(4, 1, 30.0, 8.0, 0.0, 0.0, 1.0, 0.0),
+        ],
+        &[
+            G(1, 0.0, 0.0, 100.0, -100.0, 1.0, true),
+            G(3, 0.0, 0.0, 100.0, -100.0, 1.0, true),
+        ],
+        &[
+            L(1, 2, 0.02, 0.06, 0.03, 0.0, 0.0, true),
+            L(3, 4, 0.02, 0.06, 0.03, 0.0, 0.0, true),
+        ],
+    );
+    assert!(ac_power_flow(&islands).is_ok());
+    assert_eq!(
+        refused(&islands, newton, vec![1.0, 1.0]),
+        "the network has more than one island"
+    );
 }

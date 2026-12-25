@@ -108,6 +108,14 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   is feasible. With the soft limits, though, MIPS converges on none: the predictor-corrector
   fall-back converges on 205 and fails on 35 of Network 05's 40. Their robustness is left to
   goal 7's solver.
+- **A distributed slack in the AC power flow, `AcModel::solve_distributed`** (goal 3, phase
+  S4), and `ac_power_flow_distributed`: the slack spread over generators by a
+  `DistributedSlack`'s weights, one per generator, as pandapower's `distributed_slack`
+  spreads it. Newton's method gains one unknown, `Δ`, and the reference bus's real power
+  balance. Each weighted generator's output is its schedule plus its weight times `Δ`, which
+  the solution reports as `delta_mw`. With GO Challenge 1's participation factors as the
+  weights, `Δ` is the formulation's `Δ_k`. Newton's method only, with reactive limits ignored,
+  on a network of one island; the other cases are refused as `InvalidSlack`.
 
 ### Changed
 
@@ -145,6 +153,9 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   by struct literal needs the field, or `..` from an existing branch. MATPOWER files read as
   `ApparentPower`. A GO case's lines read as `Current` and its transformers as
   `ApparentPower`, as Challenge 1 rates them.
+- **Breaking: `AcSolution` is `#[non_exhaustive]`, with a new field, `delta_mw`** (goal 3,
+  phase S4): the distributed slack's `Δ`, `None` with the reference bus's slack. Code outside
+  the crate can no longer build one by struct literal, or match it without `..`.
 
 ## [0.5.0](https://github.com/slitchfield/ybus/compare/v0.4.2...v0.5.0) - 2026-12-24
 

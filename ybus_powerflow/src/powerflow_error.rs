@@ -186,8 +186,11 @@ pub enum PowerflowError {
         /// The 0-based case branch row.
         row: usize,
     },
-    /// A PTDF slack can't be used: a slack bus that isn't connected, or weights of the wrong
-    /// length, summing to zero, or on a bus that isn't connected.
+    /// A slack can't be used. A PTDF slack: a slack bus that isn't connected, or weights of
+    /// the wrong length, summing to zero, or on a bus that isn't connected. An AC power flow's
+    /// [`DistributedSlack`](crate::ac::DistributedSlack): weights of the wrong length,
+    /// negative or not finite, none positive on a generator in service, a network of more
+    /// than one island, or options it doesn't support.
     InvalidSlack {
         /// What is wrong with it.
         reason: &'static str,

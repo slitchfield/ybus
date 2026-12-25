@@ -1266,13 +1266,41 @@ MATPOWER's `enforce_q_lims`, only switches a bus from PV to PQ, never back.
   evaluator's, so the response's real outputs are the ones it recomputes from `Δ_k`.
 
 **The items:**
-- [ ] **A distributed slack in the AC power flow:** the slack's real power spread over chosen
+- [x] **A distributed slack in the AC power flow:** the slack's real power spread over chosen
       generators by weights, with one unknown, `Δ`, beside the voltages. The reference bus's
       angle stays fixed, and its real power balance joins the equations. Its API is settled in
       this item, from how mature tools weight theirs. `AcOptions` is `Copy`, so the weights may
       go in an argument rather than in it. The power flow without it solves bit for bit as
       before. Tested by finite differences on the Jacobian's new column and row, and on case30
       against the single slack with one weight.
+      - **How pandapower does it** (`pypower/newtonpf.py`, develop branch, read 2026-12-25):
+        `runpp(distributed_slack=True)`, with a `slack_weight` per generator, not normalized.
+        `newtonpf` adds one unknown, the slack, and the reference bus's real mismatch, with
+        `mis = V·conj(Ybus·V) − Sbus + weights·slack`. With several reference buses, the
+        first keeps the angle and the rest become PV buses.
+      - **Done:** `AcModel::solve_distributed(case, options, &DistributedSlack)`, and
+        `ac_power_flow_distributed`. `DistributedSlack` (`#[non_exhaustive]`, for items 2 and
+        3) holds one weight per generator row, as pandapower's column, unnormalized, so
+        Challenge 1's `α_g` give `Δ_k` itself. It is an argument, so `AcOptions` stays
+        `Copy`. Each weighted generator's output is its schedule plus its weight times `Δ`,
+        reported as `AcSolution::delta_mw` (`AcSolution` is now `#[non_exhaustive]`, a
+        breaking change in 0.6.0). Several references are handled as pandapower does.
+      - **Refused, as `InvalidSlack`:** a weight per generator missing, negative or not finite;
+        no positive weight on a generator in service (one out of service takes no part,
+        whatever its weight); a network of more than one island, which would need a `Δ`
+        each; and methods other than Newton's, or reactive limits, until items 2 and 3.
+      - **The single slack is untouched:** `Unknowns` gains an optional slack, and the
+        Jacobian's layout adds its row and column only when it's there. The existing tests,
+        MATPOWER's references included, pass unchanged.
+      - **Tests:** the new row and column against central differences on the three-bus
+        triangle; on the four-bus network and case30 (data-gated), one weight on the
+        reference's generator gives the single slack's solution (measured: the voltages
+        identical on case30 and within 1.8e-13 degrees on case118, the outputs within 6.1e-9
+        MW, in the same 3 iterations); weights 1 and 3 spread the load and losses, every bus
+        balancing; an unweighted reference keeping its schedule; a second reference made PV;
+        and each refusal. Five mutations (the column's sign, the mismatch's sign, the
+        reference row's magnitude entries, the outputs' report, the extra reference made PQ)
+        are each caught.
 - [ ] **Real power limits in the distributed slack:** a generator whose output passes a limit
       is held at it and drops out of the weights, and the flow solved again, until none
       passes, so the outputs are (86)'s projection. If every weighted generator is held, the

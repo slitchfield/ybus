@@ -7,7 +7,8 @@
 //! or those attached to an isolated bus.
 //!
 //! [`AcModel::solve`] follows `runpf`, `newtonpf` or `fdpf` with `makeB`, and `pfsoln`, written
-//! with reference to their (BSD-licensed) source. The bus injections follow the User's Manual's
+//! with reference to their (BSD-licensed) source. [`AcModel::solve_distributed`] spreads the
+//! slack over generators, as pandapower's distributed slack does. The bus injections follow the User's Manual's
 //! definition (what MATPOWER's `makeSbus` computes), and the Newton Jacobian's derivatives
 //! follow MATPOWER Technical Note 2's formulas (what its `dSbus_dV` computes); the source of
 //! those two wasn't consulted.
@@ -409,8 +410,34 @@ impl Default for AcOptions {
     }
 }
 
+/// A slack distributed over generators, for [`AcModel::solve_distributed`]: instead of one
+/// reference bus's generator taking up the losses and any imbalance, each weighted generator
+/// takes a share in proportion to its weight.
+///
+/// Each generator's output is its scheduled `pg_mw` plus its weight times one unknown, `Δ`
+/// (MW per unit of weight), which the power flow solves for beside the voltages. The weights
+/// aren't normalized, as pandapower's `slack_weight`s aren't, so with GO Challenge 1's
+/// participation factors `Δ` is the formulation's `Δ_k` (equation 86, without its projection
+/// onto the generators' limits).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct DistributedSlack {
+    /// One weight per case generator row, finite and at least 0. A generator out of service,
+    /// or at a bus that isn't connected, takes no part, whatever its weight; at least one that
+    /// is in service must have a positive weight.
+    pub weights: Vec<f64>,
+}
+
+impl DistributedSlack {
+    /// A slack spread over the generators by `weights`, one per case generator row.
+    pub fn new(weights: Vec<f64>) -> DistributedSlack {
+        DistributedSlack { weights }
+    }
+}
+
 /// The result of an AC power flow, indexed like the case's tables.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct AcSolution {
     /// Each bus's voltage magnitude (p.u.), one per case bus row. An isolated bus keeps its
     /// value from the case.
@@ -419,8 +446,9 @@ pub struct AcSolution {
     /// angle from the case.
     pub va_deg: Vec<f64>,
     /// Each generator's real power output (MW), one per case generator row: its scheduled
-    /// output, except that the first generator at each reference bus takes up the slack. 0.0
-    /// for a generator that's out of service or at an isolated bus.
+    /// output, except that the first generator at each reference bus takes up the slack, or
+    /// with a [`DistributedSlack`], each weighted generator its share. 0.0 for a generator
+    /// that's out of service or at an isolated bus.
     pub pg_mw: Vec<f64>,
     /// Each generator's reactive power output (MVAr): at a REF or PV bus, what holds its
     /// voltage, shared among the bus's generators as MATPOWER's `pfsoln` shares it; at a PQ
@@ -452,18 +480,36 @@ pub struct AcSolution {
     /// refactored the Jacobian with the first factorization's pivots. Fast-decoupled: 2, B′ and
     /// B″. 0 when no iteration was needed.
     pub full_factorizations: usize,
+    /// With a [`DistributedSlack`], `Δ`: each generator's output is its scheduled output plus
+    /// its weight times `Δ` (MW per unit of weight). `None` with the reference bus's slack.
+    pub delta_mw: Option<f64>,
 }
 
-/// The unknowns of a power flow: the PV buses, the PQ buses, and both, in MATPOWER's order.
+/// The unknowns of a power flow: the PV buses, the PQ buses, and both, in MATPOWER's order,
+/// and a distributed slack's `Δ` if there is one.
 struct Unknowns {
     pv: Vec<usize>,
     pq: Vec<usize>,
     pv_pq: Vec<usize>,
+    slack: Option<SlackUnknown>,
+}
+
+/// A distributed slack's place in Newton's method, as pandapower's `newtonpf` adds it: one
+/// more unknown, `Δ` (p.u.), the last column, and one more equation, the reference bus's real
+/// power balance, the last row. Each bus's real injection is its scheduled one plus its
+/// weight times `Δ`.
+struct SlackUnknown {
+    /// The reference bus (internal), whose angle stays fixed
+    reference: usize,
+    /// Each internal bus's weight: the sum of its in-service generators'
+    weights: Vec<f64>,
 }
 
 /// A converged iteration: the voltages, and what the solution reports about getting there.
 struct Solved {
     v: Vec<Complex<f64>>,
+    /// A distributed slack's `Δ` (p.u.), 0 without one
+    delta: f64,
     iterations: usize,
     mismatch_pu: f64,
     full_factorizations: usize,
@@ -513,6 +559,96 @@ impl AcModel {
             ReactiveLimits::AllAtOnce => self.solve_with_limits(case, *options, false),
             ReactiveLimits::OneAtATime => self.solve_with_limits(case, *options, true),
         }
+    }
+
+    /// Solves the AC power flow as [`AcModel::solve`] does, but with the slack distributed over
+    /// generators by `slack`'s weights, as pandapower's `runpp(distributed_slack=True)` does.
+    ///
+    /// Newton's method gains one unknown, `Δ`, and one equation, the reference bus's real power
+    /// balance; each bus's real injection is its scheduled one plus its generators' weights
+    /// times `Δ`. The reference bus still fixes the angles. With several reference buses, the
+    /// first fixes them and the rest become PV buses, as in pandapower. Each generator's
+    /// `pg_mw` in the solution is its scheduled output plus its weight times `Δ`, which the
+    /// solution reports as `delta_mw`.
+    ///
+    /// Returns the errors [`AcModel::solve`] does, and `PowerflowError::InvalidSlack` if
+    /// `slack` doesn't have one weight per generator, if a weight is negative or not finite,
+    /// if no generator in service has a positive weight, if the network has more than one
+    /// island (each would need its own `Δ`), or if `options` asks for a method other than
+    /// Newton's or for reactive limits to be enforced, which this solve doesn't do.
+    pub fn solve_distributed(
+        &self,
+        case: &Case,
+        options: &AcOptions,
+        slack: &DistributedSlack,
+    ) -> Result<AcSolution, PowerflowError> {
+        let invalid = |reason| Err(PowerflowError::InvalidSlack { reason });
+        self.topology.check_case(case)?;
+        if options.method != AcMethod::Newton {
+            return invalid("a distributed slack needs Newton's method");
+        }
+        if options.reactive_limits != ReactiveLimits::Ignore {
+            return invalid("a distributed slack ignores reactive limits");
+        }
+        if slack.weights.len() != case.generator.len() {
+            return invalid("the weights need one per generator");
+        }
+        if slack.weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
+            return invalid("a weight is negative or not finite");
+        }
+        let topology = &self.topology;
+        let mut weights = vec![0.0; topology.bus_rows.len()];
+        for (&row, &bus) in topology.gen_rows.iter().zip(&topology.gen_buses) {
+            weights[bus] += slack.weights[row];
+        }
+        if weights.iter().all(|&weight| weight == 0.0) {
+            return invalid("no generator in service has a positive weight");
+        }
+        if self.island_count() > 1 {
+            return invalid("the network has more than one island");
+        }
+        // The first reference fixes the angles, and the others become PV buses, first among
+        //   them, as pandapower's newtonpf moves them
+        let mut roles = topology.roles();
+        let others: Vec<usize> = roles.ref_buses.drain(1..).collect();
+        roles.pv_buses.splice(0..0, others);
+        let v = self.start(case, &roles);
+        let mut unknowns = Unknowns::from(&roles);
+        unknowns.slack = Some(SlackUnknown {
+            reference: roles.ref_buses[0],
+            weights,
+        });
+        let sbus = self.sbus_pu(case);
+        let solved = self.newton(case, v, &sbus, &unknowns, *options)?;
+        let mut result = self.results(case, &roles, &solved);
+        let delta_mw = solved.delta * self.base_mva;
+        for &row in &topology.gen_rows {
+            result.pg_mw[row] = case.generator[row].pg_mw + slack.weights[row] * delta_mw;
+        }
+        result.delta_mw = Some(delta_mw);
+        Ok(result)
+    }
+
+    /// How many islands the connected buses form through the in-service branches.
+    fn island_count(&self) -> usize {
+        let topology = &self.topology;
+        let mut parent: Vec<usize> = (0..topology.bus_rows.len()).collect();
+        fn root(parent: &mut [usize], mut bus: usize) -> usize {
+            while parent[bus] != bus {
+                parent[bus] = parent[parent[bus]];
+                bus = parent[bus];
+            }
+            bus
+        }
+        let mut count = parent.len();
+        for &(from, to) in &topology.ends {
+            let (a, b) = (root(&mut parent, from), root(&mut parent, to));
+            if a != b {
+                parent[a] = b;
+                count -= 1;
+            }
+        }
+        count
     }
 
     /// `runpf`'s enforcement of reactive power limits (`pf.enforce_q_lims` 1, or 2 if
@@ -773,7 +909,8 @@ impl AcModel {
         let (npv, npq) = (unknowns.pv.len(), unknowns.pq.len());
         let mut vm: Vec<f64> = v.iter().map(|value| value.norm()).collect();
         let mut va: Vec<f64> = v.iter().map(|value| value.arg()).collect();
-        let (mut f, mut norm_f) = self.mismatch(&v, sbus, unknowns);
+        let mut delta = 0.0;
+        let (mut f, mut norm_f) = self.mismatch(&v, delta, sbus, unknowns);
         let mut iterations = 0;
         let mut full_factorizations = 0;
         let mut lu: Option<Lu<f64>> = None;
@@ -827,6 +964,9 @@ impl AcModel {
                 va[bus] += dx[npv + k];
                 vm[bus] += dx[npv + npq + k];
             }
+            if unknowns.slack.is_some() {
+                delta += dx[npv + 2 * npq];
+            }
             for ((value, &magnitude), &angle) in v.iter_mut().zip(&vm).zip(&va) {
                 *value = Complex::from_polar(magnitude, angle);
             }
@@ -834,7 +974,7 @@ impl AcModel {
                 *magnitude = value.norm();
                 *angle = value.arg();
             }
-            (f, norm_f) = self.mismatch(&v, sbus, unknowns);
+            (f, norm_f) = self.mismatch(&v, delta, sbus, unknowns);
             converged = norm_f < options.tolerance;
         }
         if !converged {
@@ -845,6 +985,7 @@ impl AcModel {
         }
         Ok(Solved {
             v,
+            delta,
             iterations,
             mismatch_pu: norm_f,
             full_factorizations,
@@ -875,7 +1016,7 @@ impl AcModel {
         }
         let mut vm: Vec<f64> = v.iter().map(|value| value.norm()).collect();
         let mut va: Vec<f64> = v.iter().map(|value| value.arg()).collect();
-        let (mut f, mut norm_f) = self.mismatch(&v, sbus, unknowns);
+        let (mut f, mut norm_f) = self.mismatch(&v, 0.0, sbus, unknowns);
         let mut iterations = 0;
         let mut full_factorizations = 0;
         let mut converged = norm_f < options.tolerance;
@@ -935,7 +1076,7 @@ impl AcModel {
                 *magnitude = value.norm();
                 *angle = value.arg();
             }
-            (f, norm_f) = self.mismatch(&v, sbus, unknowns);
+            (f, norm_f) = self.mismatch(&v, 0.0, sbus, unknowns);
             converged = norm_f < options.tolerance;
         }
         if !converged {
@@ -946,6 +1087,7 @@ impl AcModel {
         }
         Ok(Solved {
             v,
+            delta: 0.0,
             iterations,
             mismatch_pu: norm_f,
             full_factorizations,
@@ -972,6 +1114,7 @@ impl AcModel {
         if norm < options.tolerance {
             return Ok(Solved {
                 v,
+                delta: 0.0,
                 iterations: 0,
                 mismatch_pu: norm,
                 full_factorizations: 0,
@@ -1034,6 +1177,7 @@ impl AcModel {
         }
         Ok(Solved {
             v,
+            delta: 0.0,
             iterations,
             mismatch_pu: norm,
             full_factorizations: 2,
@@ -1126,25 +1270,34 @@ impl AcModel {
     }
 
     /// `newtonpf`'s mismatch vector `[Re mis[pv]; Re mis[pq]; Im mis[pq]]`, with
-    /// `mis = V ∘ conj(Ybus V) − Sbus`, and its infinity norm.
+    /// `mis = V ∘ conj(Ybus V) − Sbus`, and its infinity norm. With a distributed slack, each
+    /// bus's weight times `delta` is taken from its real mismatch too, and the reference bus's
+    /// real mismatch is appended.
     fn mismatch(
         &self,
         v: &[Complex<f64>],
+        delta: f64,
         sbus: &[Complex<f64>],
         unknowns: &Unknowns,
     ) -> (Vec<f64>, f64) {
         let current = self.ybus.mul_vec(v).expect("one voltage per bus");
-        let mis: Vec<Complex<f64>> = v
+        let mut mis: Vec<Complex<f64>> = v
             .iter()
             .zip(&current)
             .zip(sbus)
             .map(|((&v, &i), &s)| v * i.conj() - s)
             .collect();
+        if let Some(slack) = &unknowns.slack {
+            for (value, &weight) in mis.iter_mut().zip(&slack.weights) {
+                value.re -= weight * delta;
+            }
+        }
         let f: Vec<f64> = unknowns
             .pv_pq
             .iter()
             .map(|&bus| mis[bus].re)
             .chain(unknowns.pq.iter().map(|&bus| mis[bus].im))
+            .chain(unknowns.slack.iter().map(|slack| mis[slack.reference].re))
             .collect();
         let norm = f
             .iter()
@@ -1176,6 +1329,7 @@ impl AcModel {
     fn results(&self, case: &Case, roles: &Roles, solved: &Solved) -> AcSolution {
         let Solved {
             v,
+            delta: _,
             iterations,
             mismatch_pu,
             full_factorizations,
@@ -1264,6 +1418,7 @@ impl AcModel {
             mismatch_pu,
             limited_generators: vec![],
             full_factorizations,
+            delta_mw: None,
         }
     }
 }
@@ -1274,17 +1429,23 @@ impl From<&Roles> for Unknowns {
             pv: roles.pv_buses.clone(),
             pq: roles.pq_buses.clone(),
             pv_pq: roles.pv_pq(),
+            slack: None,
         }
     }
 }
 
 impl Unknowns {
     /// The bus (internal index) whose angle (the first `pv_pq.len()` columns) or magnitude (the
-    /// rest) Jacobian column `column` stands for.
+    /// next `pq.len()`) Jacobian column `column` stands for, or for a distributed slack's `Δ`
+    /// (the last), the reference bus.
     fn column_bus(&self, column: usize) -> usize {
         match self.pv_pq.get(column) {
             Some(&bus) => bus,
-            None => self.pq[column - self.pv_pq.len()],
+            None => match (self.pq.get(column - self.pv_pq.len()), &self.slack) {
+                (Some(&bus), _) => bus,
+                (None, Some(slack)) => slack.reference,
+                (None, None) => unreachable!("a column past the unknowns"),
+            },
         }
     }
 }
@@ -1320,10 +1481,15 @@ struct Source {
 /// Ybus's pattern (which includes its whole diagonal). Each Ybus entry `(i, j)` feeds up to one
 /// position in each block, depending on whether `i` and `j` are PV or PQ buses, so the pattern
 /// is the one `select` and stacking would give, stored zeros included.
+///
+/// With a distributed slack, the reference bus's real power row is appended, from Ybus's
+/// entries as the others are, and so is `Δ`'s column: minus each bus's weight in its real power
+/// row, constant.
 struct JacobianAssembly {
     jacobian: CscMatrix<f64>,
     map: AssemblyMap<Csc>,
     sources: Vec<Source>,
+    /// The values from `sources`, then the constants of a distributed slack's column
     values: Vec<f64>,
 }
 
@@ -1341,6 +1507,12 @@ impl JacobianAssembly {
         for (k, &bus) in unknowns.pq.iter().enumerate() {
             in_pq[bus] = Some(k);
         }
+        // A distributed slack's row and column, both last
+        let last = npvpq + unknowns.pq.len();
+        let slack_row = |i: usize| match &unknowns.slack {
+            Some(slack) if slack.reference == i => Some(last),
+            _ => None,
+        };
         let mut positions = vec![];
         let mut sources = vec![];
         for i in 0..nb {
@@ -1357,6 +1529,8 @@ impl JacobianAssembly {
                         in_pq[j].map(|c| npvpq + c),
                         Part::ImVm,
                     ),
+                    (slack_row(i), in_pvpq[j], Part::ReVa),
+                    (slack_row(i), in_pq[j].map(|c| npvpq + c), Part::ReVm),
                 ];
                 for (row, col, part) in blocks {
                     if let (Some(row), Some(col)) = (row, col) {
@@ -1366,10 +1540,28 @@ impl JacobianAssembly {
                 }
             }
         }
-        let n = npvpq + unknowns.pq.len();
+        let mut values = vec![0.0; sources.len()];
+        let n = match &unknowns.slack {
+            None => last,
+            Some(slack) => {
+                let rows = (0..nb).filter_map(|bus| {
+                    let row = if bus == slack.reference {
+                        Some(last)
+                    } else {
+                        in_pvpq[bus]
+                    };
+                    row.filter(|_| slack.weights[bus] != 0.0)
+                        .map(|row| (row, -slack.weights[bus]))
+                });
+                for (row, value) in rows {
+                    positions.push((row, last, 0.0));
+                    values.push(value);
+                }
+                last + 1
+            }
+        };
         let (jacobian, map) = CscMatrix::from_triplets_mapped(n, n, positions)
             .expect("Jacobian positions are in range");
-        let values = vec![0.0; sources.len()];
         JacobianAssembly {
             jacobian,
             map,
@@ -1402,6 +1594,7 @@ impl JacobianAssembly {
         let shapes_match_message = "v has one entry per bus, matching Ybus";
         let current = ybus.mul_vec(v).expect(shapes_match_message);
         let y = ybus.values();
+        // A distributed slack's constants follow the sources' values, and stay as they are
         for (value, source) in self.values.iter_mut().zip(&self.sources) {
             *value = source_value(source, y, v, &current);
         }
@@ -1629,13 +1822,22 @@ pub fn ac_power_flow_with_options(
     AcModel::new(case)?.solve(case, options)
 }
 
+/// Solves the AC power flow of `case` with the slack distributed over its generators by
+/// `slack`'s weights. Builds an [`AcModel`] and calls [`AcModel::solve_distributed`].
+pub fn ac_power_flow_distributed(
+    case: &Case,
+    options: &AcOptions,
+    slack: &DistributedSlack,
+) -> Result<AcSolution, PowerflowError> {
+    AcModel::new(case)?.solve_distributed(case, options, slack)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_refill_equals_a_fresh_assembly() {
-        // A three-bus triangle: reference, PV and PQ, so every block of the Jacobian is used
+    /// A three-bus triangle: reference, PV and PQ, so every block of the Jacobian is used
+    fn triangle() -> Case {
         let text = "function mpc = t\nmpc.version = '2';\nmpc.baseMVA = 100;\nmpc.bus = [\n\
             1 3 0 0 0 0 1 1 0 135 1 1.1 0.9;\n2 2 20 5 0 0 1 1 0 135 1 1.1 0.9;\n\
             3 1 40 15 0 8 1 1 0 135 1 1.1 0.9;\n];\nmpc.gen = [\n\
@@ -1643,7 +1845,12 @@ mod tests {
             2 30 0 50 -50 1.01 100 1 1000 0 0 0 0 0 0 0 0 0 0 0 0;\n];\nmpc.branch = [\n\
             1 2 0.02 0.06 0.03 0 0 0 0 0 1 -360 360;\n2 3 0.03 0.09 0.02 0 0 0 0 0 1 -360 360;\n\
             1 3 0.01 0.05 0.02 0 0 0 0.98 2 1 -360 360;\n];\n";
-        let case = Case::parse(text).unwrap();
+        Case::parse(text).unwrap()
+    }
+
+    #[test]
+    fn a_refill_equals_a_fresh_assembly() {
+        let case = triangle();
         let model = AcModel::new(&case).unwrap();
         let unknowns = Unknowns::from(&model.topology.roles());
         let first: Vec<Complex<f64>> = (0..3)
@@ -1666,6 +1873,69 @@ mod tests {
             (3, 3),
             "PV and PQ angles, PQ magnitude"
         );
+    }
+
+    #[test]
+    fn the_distributed_slack_s_row_and_column_match_finite_differences() {
+        let case = triangle();
+        let model = AcModel::new(&case).unwrap();
+        let roles = model.topology.roles();
+        let mut unknowns = Unknowns::from(&roles);
+        // Weighted at the reference and the PV bus, so Δ's column has both kinds of entry
+        unknowns.slack = Some(SlackUnknown {
+            reference: roles.ref_buses[0],
+            weights: vec![0.6, 0.4, 0.0],
+        });
+        let (npvpq, n) = (
+            unknowns.pv_pq.len(),
+            unknowns.pv_pq.len() + unknowns.pq.len() + 1,
+        );
+        let sbus = model.sbus_pu(&case);
+        let base: Vec<Complex<f64>> = (0..3)
+            .map(|k| Complex::from_polar(1.0 + 0.01 * k as f64, -0.05 * k as f64))
+            .collect();
+        let voltages = |x: &[f64]| {
+            let mut vm: Vec<f64> = base.iter().map(|value| value.norm()).collect();
+            let mut va: Vec<f64> = base.iter().map(|value| value.arg()).collect();
+            for (k, &bus) in unknowns.pv_pq.iter().enumerate() {
+                va[bus] = x[k];
+            }
+            for (k, &bus) in unknowns.pq.iter().enumerate() {
+                vm[bus] = x[npvpq + k];
+            }
+            vm.iter()
+                .zip(&va)
+                .map(|(&m, &a)| Complex::from_polar(m, a))
+                .collect::<Vec<_>>()
+        };
+        let mismatch = |x: &[f64]| model.mismatch(&voltages(x), x[n - 1], &sbus, &unknowns).0;
+        let x: Vec<f64> = vec![-0.05, -0.1, 1.02, 0.07];
+        assert_eq!(x.len(), n);
+        let mut assembly = JacobianAssembly::new(&model.ybus, &unknowns);
+        assembly.refill(&model.ybus, &voltages(&x));
+        let mut dense = vec![vec![0.0; n]; n];
+        for (row, col, value) in assembly.jacobian.iter() {
+            dense[row][col] = value;
+        }
+        let h = 1e-6;
+        for col in 0..n {
+            let (mut up, mut down) = (x.clone(), x.clone());
+            up[col] += h;
+            down[col] -= h;
+            let (fu, fd) = (mismatch(&up), mismatch(&down));
+            for row in 0..n {
+                let numeric = (fu[row] - fd[row]) / (2.0 * h);
+                assert!(
+                    (dense[row][col] - numeric).abs() <= 1e-6 * numeric.abs().max(1.0),
+                    "({row}, {col}): {} against {numeric}",
+                    dense[row][col]
+                );
+            }
+        }
+        // Δ's column is minus the weights, in the reference's and the PV bus's real rows
+        assert_eq!(dense[n - 1][n - 1], -0.6);
+        assert_eq!(dense[0][n - 1], -0.4);
+        assert_eq!(dense[1][n - 1], 0.0);
     }
 
     #[test]
@@ -1697,6 +1967,7 @@ mod tests {
                 pv_pq: pv.iter().chain(&pq).copied().collect(),
                 pv,
                 pq,
+                slack: None,
             };
             let mut own = JacobianAssembly::new(&model.ybus, &unknowns);
             own.refill(&model.ybus, &v);
