@@ -9,13 +9,15 @@
 //! [`GoInstance`] for the problem, with [`crate::case::go`].
 //!
 //! [`solution_files`] reads and writes the two files ([`ScopfSolution::read_files`],
-//! [`ScopfSolution::write_files`]).
+//! [`ScopfSolution::write_files`]), and [`evaluation`] scores a solution as the competition's
+//! evaluator did ([`evaluation::evaluate`]).
 //!
 //! Solutions are in the files' units (MW, MVAr, degrees and per unit), indexed by the
 //! instance's rows: bus row `i` is `instance.raw.buses[i]`, generator row `k` is
 //! `instance.case.generator[k]`, and contingency `c` is
 //! `instance.contingencies.contingencies[c]`.
 
+pub mod evaluation;
 pub mod solution_files;
 
 use crate::case::go::GoInstance;

@@ -403,10 +403,15 @@ judged as the competition judged it, before there's anything to judge.
   - recomputes the flows from the voltages, taps and shunts;
   - takes each soft constraint's slack as its residual: a bus's power imbalance, or a branch's
     excess over its rating;
-  - prices each slack in Table 50's three blocks (`eval_piecewise_linear_penalty`).
+  - prices each slack in Table 50's three blocks (`eval_piecewise_linear_penalty`). The
+    blocks' bounds, `[2, 50]` MW, are their sizes, so the top price starts past 52 MW, not
+    50. (Found while porting, 2026-12-25.)
 - **The contingency's real power** is recomputed, overwriting the file's `p_gk`
   (`eval_ctg_gen_pow_real`): `max(pmin, min(pmax, p_g + α_g·Δ_k))` for a participating
-  generator, the base output for the others, and 0 for one out of service.
+  generator, the base output for the others, and 0 for one out of service. A **participating
+  generator** is an in-service one in an area the contingency touches (`set_ctg_data`): its
+  generator's bus's area, or both of its branch's buses' areas. A contingency with no event
+  has none. (Found while porting, 2026-12-25.)
 - **The PV/PQ conditions** are checked as `min(max(0, qmax − q_k), max(0, v − v_k))` and its
   mirror (`eval_ctg_gen_pvpq_viol`).
 - **Infeasibility:** a solution is infeasible if a hard constraint is violated by more than
@@ -422,6 +427,8 @@ judged as the competition judged it, before there's anything to judge.
 - each bus at the midpoint of the tighter of its normal and emergency voltage bounds, with
   angle 0 and switched shunt susceptance 0, in the base case and every contingency;
 - each in-service generator at the midpoints of its real and reactive ranges;
+- in a contingency, the generator it takes out at 0 real and reactive power
+  (`k_g_num_out_map`), since its limits there are 0;
 - `Δ_k = 0`.
 
 The voltages don't move between the base case and a contingency, so the PV/PQ conditions hold,
@@ -516,13 +523,59 @@ and every hard constraint is met. Our port builds this solution itself and write
           2,402 contingencies), `solution2.txt` is 20,553,914 lines and 1.2 GB. It round
           trips exactly, writing in 16.7 s and reading in 14.5 s on the development laptop.
           This is fast enough next to the solves, so it isn't optimised.
-- [ ] **The evaluator:** the base case and each contingency, ported from `evaluation.py`'s
+- [x] **The evaluator:** the base case and each contingency, ported from `evaluation.py`'s
       `eval_base` and `eval_ctg`. It returns a summary (the objective, the cost, the base case
       and contingency penalties, the largest violation of each kind and where it is, and
       feasibility) and each contingency's penalty and violations. Unit tests on hand-built
       instances with penalties computed by hand: each of Table 50's blocks, each kind of soft
       and hard constraint, the projection of `p_gk`, the PV/PQ conditions, and an
       out-of-service element.
+      - **Done:** `scopf::evaluation`.
+        - **The API:**
+          - `evaluate(instance, solution)`, or `Evaluator::new(instance)`, set up once, then
+            `evaluate`.
+          - `Evaluation` has `run`'s six numbers (objective, cost, penalty, infeasibility,
+            and the largest soft and hard violations), plus a `CaseEvaluation` for the base
+            case and each contingency. A `CaseEvaluation` is a row of the detail file: its
+            weighted penalty, its infeasibility, and the largest `Violation` of each of the
+            16 kinds, with its value in p.u. and its row.
+          - `evaluate_base`, `evaluate_contingency` and `contingency_real_power` work on one
+            part, for S4.
+        - **It mirrors `evaluation.py`:**
+          - it works in per unit, from the `RawCase`;
+          - its arithmetic follows the Python's operations in order, so the cross-check can be
+            tight;
+          - the largest violation's row is the first of equal ones, as `np.argmax` gives
+            it.
+        - **Found while porting** (recorded above):
+          - participation is by area;
+          - Table 50's bounds are block sizes;
+          - `c_slack`'s solution zeroes the generator a contingency takes out.
+        - **Cost tables:** `evaluation.py` drops a repeated `p`, keeping the first point,
+          though our `case.rop` reader already refuses one. A table that isn't piecewise
+          linear, has fewer than two distinct points, or has a decreasing `p` is refused with
+          `UnsupportedCost`, where `evaluation.py` would assert.
+        - **Tests:** `tests/scopf_evaluation_test.rs`, 11 tests on a hand-built four-bus,
+          two-area network. They cover:
+          - the cost's interpolation and extension;
+          - each block, either side of 52 MW;
+          - both shunts in the reactive balance;
+          - a line's rating on current (R·v);
+          - a transformer's rating on power, with its ratio, shift and magnetizing
+            susceptance;
+          - the contingency ratings;
+          - the hard bounds and their tolerance;
+          - the projection of `p_gk` onto the participants;
+          - both PV/PQ conditions;
+          - out-of-service elements;
+          - the objective's weights.
+          - Four mutation checks each failed one or two tests: every generator
+            participating, no contingency ratings, a line rating not scaled by v, and an
+            outaged generator keeping its reactive limits.
+        - **On the data** (a throwaway probe): `c_slack`'s construction is feasible, with a
+          largest hard violation of 0, on one scenario of each network. Its objective runs
+          from 2.7e9 to 2.7e11. The full Network 10 scenario, with 2,402 contingencies,
+          evaluates in 2.2 s.
 - [ ] **`c_slack`:** WorstCase's construction, as above, and the score. Tested on a hand-built
       instance: every hard constraint met.
 - [ ] **The baseline** (the base case carried over), from an `AcOpfSolution`.
