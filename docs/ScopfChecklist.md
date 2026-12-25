@@ -576,8 +576,23 @@ and every hard constraint is met. Our port builds this solution itself and write
           largest hard violation of 0, on one scenario of each network. Its objective runs
           from 2.7e9 to 2.7e11. The full Network 10 scenario, with 2,402 contingencies,
           evaluates in 2.2 s.
-- [ ] **`c_slack`:** WorstCase's construction, as above, and the score. Tested on a hand-built
+- [x] **`c_slack`:** WorstCase's construction, as above, and the score. Tested on a hand-built
       instance: every hard constraint met.
+      - **Done:**
+        - `ScopfSolution::c_slack(instance)` builds WorstCase's solution, zeroing the generator
+          a contingency takes out.
+        - `Evaluator::c_slack()` evaluates it.
+        - `Evaluation::score(c_slack)` gives F.2's score: `c_slack` if infeasible, otherwise
+          `min(objective, c_slack)`.
+        - **Tests:** two more in `tests/scopf_evaluation_test.rs`.
+          - The construction, with asymmetric reactive ranges and emergency limits tighter
+            than the normal ones; every hard constraint is met.
+          - `c_slack`'s objective on the four-bus network, worked out by hand, and the
+            score's three cases.
+          - Mutation checks: not zeroing the outaged generator's reactive output, and a score
+            that ignores infeasibility, each fail a test. The first survived until the
+            outaged generator's reactive range was made asymmetric, since a symmetric range's
+            midpoint is already 0. The same blind spot hid the probe's mistake on Network 07.
 - [ ] **The baseline** (the base case carried over), from an `AcOpfSolution`.
 - [ ] **The cross-check against `evaluation.py`,** local, in a virtual environment with numpy,
       scipy and pandas, with the commands and script recorded here (throwaway, as `data.py`'s

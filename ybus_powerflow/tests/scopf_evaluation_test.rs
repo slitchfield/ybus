@@ -695,3 +695,75 @@ fn a_solution_that_doesn_t_fit_is_refused() {
         Err(PowerflowError::RowOutOfRange { .. })
     ));
 }
+
+#[test]
+fn the_c_slack_solution_meets_every_hard_constraint() {
+    let mut instance = network("c_slack");
+    // asymmetric reactive ranges, so no midpoint is 0 by chance, and emergency limits tighter
+    // than the normal ones
+    instance.raw.generators[0].qb_mvar = -50.0;
+    instance.raw.generators[2].qb_mvar = -20.0;
+    instance.raw.buses[2].evhi_pu = 1.05;
+    instance.raw.buses[3].evlo_pu = 0.95;
+    let solution = ScopfSolution::c_slack(&instance);
+    let base = &solution.base;
+    // the midpoints of [max(NVLO, EVLO), min(NVHI, EVHI)]: [0.9, 1.1], [0.9, 1.05], [0.95, 1.1],
+    // computed as solver.py computes them
+    assert_eq!(
+        base.vm_pu,
+        [1.0, 1.0, 0.5 * (1.05 + 0.9), 0.5 * (1.1 + 0.95)]
+    );
+    assert_eq!(base.va_deg, [0.0; 4]);
+    assert_eq!(base.bs_mvar, [0.0; 4]);
+    // the midpoints of each in-service generator's ranges; (3, '2') is out of service
+    assert_eq!(base.pg_mw, [100.0, 100.0, 50.0, 0.0]);
+    assert_eq!(base.qg_mvar, [25.0, 0.0, 10.0, 0.0]);
+    assert_eq!(solution.contingencies.len(), 4);
+    for (c, response) in solution.contingencies.iter().enumerate() {
+        assert_eq!(response.delta_mw, 0.0);
+        let mut expected = base.clone();
+        if c == GEN_3_1_OUT {
+            // the generator the contingency takes out is at 0
+            expected.pg_mw[2] = 0.0;
+            expected.qg_mvar[2] = 0.0;
+        }
+        assert_eq!(response.point, expected, "contingency {c}");
+    }
+
+    let evaluation = Evaluator::new(&instance).unwrap().c_slack();
+    assert!(!evaluation.infeasible);
+    assert_eq!(evaluation.max_hard_violation, 0.0);
+    for contingency in &evaluation.contingencies {
+        assert_eq!(contingency.violations.max_hard(), 0.0);
+    }
+}
+
+#[test]
+fn c_slack_caps_the_score() {
+    let instance = network("score");
+    let evaluator = Evaluator::new(&instance).unwrap();
+    let c_slack = evaluator.c_slack();
+    // At c_slack's solution, 1 p.u. at angle 0 throughout, no branch carries anything. In the
+    // base case, (1, '1') injects 100 MW at bus 1 and (3, '1') 50 MW at bus 3 that nothing
+    // takes; bus 2's 20 MVAr load is unserved; and bus 4's fixed shunt injects 5 MVAr.
+    let base = price(100.0) + price(50.0) + price(20.0) + price(5.0);
+    // Each contingency the same, as Δ = 0 moves nothing, except that taking (3, '1') out
+    // removes its 50 MW
+    let contingencies = 4.0 * base - price(50.0);
+    // the cost: $1000 for (1, '1') at 100 MW, $1500 each for (2, '1') at 100 MW and (3, '1')
+    // at 50 MW
+    let objective = 4000.0 + 0.5 * base + 0.5 / 4.0 * contingencies;
+    close(c_slack.cost, 4000.0);
+    close(c_slack.objective, objective);
+
+    // a feasible solution scores its objective, capped at c_slack; an infeasible one c_slack
+    let balanced = evaluate(&instance, &balanced_solution()).unwrap();
+    close(balanced.score(objective), 1500.0);
+    assert_eq!(balanced.score(1000.0), 1000.0);
+    let mut short = balanced_solution();
+    short.base.pg_mw[1] = 40.0;
+    let infeasible = evaluate(&instance, &short).unwrap();
+    assert!(infeasible.infeasible);
+    assert_eq!(infeasible.score(objective), objective);
+    assert_eq!(infeasible.score(1.0), 1.0);
+}

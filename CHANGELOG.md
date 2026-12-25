@@ -65,6 +65,10 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
     of 2 and 50, so the top price starts past 52 MW.
   - `evaluate_base`, `evaluate_contingency` and `contingency_real_power` score one part at
     a time.
+- **`c_slack` and the score** (`scopf`): `ScopfSolution::c_slack` builds the competition's
+  WorstCase solution, which meets every hard constraint, and `Evaluator::c_slack` evaluates
+  it. `Evaluation::score` then gives a scenario's score: `c_slack` for an infeasible
+  solution, and otherwise the smaller of its objective and `c_slack`.
 
 ### Changed
 

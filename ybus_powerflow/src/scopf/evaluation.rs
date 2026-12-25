@@ -203,6 +203,19 @@ pub struct Evaluation {
     pub contingencies: Vec<CaseEvaluation>,
 }
 
+impl Evaluation {
+    /// The competition's score of a scenario (F.2), given its `c_slack`
+    /// ([`Evaluator::c_slack`]): `c_slack` if the solution is infeasible, and otherwise the
+    /// smaller of its objective and `c_slack`. Lower is better.
+    pub fn score(&self, c_slack: f64) -> f64 {
+        if self.infeasible {
+            c_slack
+        } else {
+            self.objective.min(c_slack)
+        }
+    }
+}
+
 /// Scores `solution` of `instance`, as [`Evaluator::evaluate`] does.
 ///
 /// # Errors
@@ -480,6 +493,13 @@ impl<'a> Evaluator<'a> {
             base,
             contingencies,
         })
+    }
+
+    /// The evaluation of the instance's `c_slack` solution ([`ScopfSolution::c_slack`]), whose
+    /// objective is the scenario's `c_slack`, for [`Evaluation::score`].
+    pub fn c_slack(&self) -> Evaluation {
+        self.evaluate(&ScopfSolution::c_slack(self.instance))
+            .expect("the c_slack solution fits its instance")
     }
 
     /// The generators' cost ($/h) at `base`'s real outputs (`evaluation.py`'s `eval_cost`).
