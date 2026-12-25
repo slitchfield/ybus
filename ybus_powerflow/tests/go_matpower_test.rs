@@ -9,9 +9,10 @@
 //! 1. **The magnetizing admittance:** `psse_convert_xfmr.m` doesn't read MAG1 or MAG2, so our
 //!    `g_mag` and `b_mag` have no counterpart. `go_base_case_test.rs` checks them against the
 //!    formulation's equations instead.
-//! 2. **Out-of-service switched shunts:** `psse2mpc` adds every switched shunt's BINIT to BS,
-//!    whatever its STAT. C.9 reads only those in service. So `psse2mpc`'s BS is expected to be
-//!    ours plus the BINIT of any out-of-service switched shunts at the bus.
+//! 2. **Switched shunts:** `psse2mpc` adds every switched shunt's BINIT to BS, whatever its
+//!    STAT. Ours keeps them apart, in `Case::switched_shunt`, with their STAT and C.9's range.
+//!    So `psse2mpc`'s BS is expected to be ours plus the BINIT of every switched shunt at the
+//!    bus, in service or not.
 //! 3. **VG:** `psse2mpc` takes it from VS, which Challenge 1 doesn't use and `RawGenerator`
 //!    doesn't hold. Ours is the bus's VM. It isn't compared.
 //! 4. **Bus order:** `psse2mpc` sorts the buses by number, while ours follow the file. Buses are
@@ -121,14 +122,14 @@ fn the_conversion_matches_psse2mpc_but_for_the_known_differences() {
             }
         }
 
-        // Buses, by number. Known difference 2: BS gains out-of-service switched shunts' BINIT.
+        // Buses, by number. Known difference 2: BS gains every switched shunt's BINIT.
         let bus = read_matrix(&converted.join("bus.csv"));
         let theirs: HashMap<usize, &Vec<f64>> =
             bus.iter().map(|row| (row[0] as usize, row)).collect();
         assert_eq!(theirs.len(), case.bus.len(), "{name}: buses");
-        let mut binit_off: HashMap<usize, f64> = HashMap::new();
-        for shunt in raw.switched_shunts.iter().filter(|w| !w.status) {
-            *binit_off.entry(shunt.bus_label).or_default() += shunt.binit_mvar;
+        let mut binit: HashMap<usize, f64> = HashMap::new();
+        for shunt in &case.switched_shunt {
+            *binit.entry(shunt.bus_label).or_default() += shunt.bs_mvar;
         }
         for ours in &case.bus {
             let label = ours.bus_label;
@@ -144,7 +145,7 @@ fn the_conversion_matches_psse2mpc_but_for_the_known_differences() {
                     ours.bus_type, row[1]
                 ));
             }
-            let bs = ours.bs_mvar + binit_off.get(&label).copied().unwrap_or(0.0);
+            let bs = ours.bs_mvar + binit.get(&label).copied().unwrap_or(0.0);
             for (column, field, value) in [
                 (2, "PD", ours.pd_mw),
                 (3, "QD", ours.qd_mvar),

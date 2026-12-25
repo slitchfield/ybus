@@ -42,8 +42,8 @@ use crate::dc::Bdc;
 use crate::opf::cost::OpfCosts;
 use crate::opf::ties::ties;
 use crate::opf::{
-    helper_start, per_degree, reference_buses, starting_point, tie_rows, IdenticalGenerators, Key,
-    Layout, LinearRows, OpfSolver, OpfStart, WarmStart,
+    helper_start, per_degree, reference_buses, solve_with_fallback, starting_point, tie_rows,
+    IdenticalGenerators, Key, Layout, LinearRows, OpfSolver, OpfStart, WarmStart,
 };
 use crate::powerflow_error::PowerflowError;
 use crate::topology::{Network, Signature};
@@ -58,6 +58,13 @@ pub struct DcOpfOptions {
     /// Whether identical generators' outputs are tied equal ([`IdenticalGenerators::Tied`],
     /// the default) or left as MATPOWER leaves them (see [`crate::opf::ties`])
     pub identical_generators: IdenticalGenerators,
+    /// The solver a solve falls back to when `solver` ends without converging, started cold
+    /// whatever the first solve's start, or `None` to report the failure as it is. The default
+    /// is the predictor-corrector method, as [`DcOpfOptions::mehrotra`] sets it, which
+    /// converged on every case MIPS did and more, so a solve MIPS converges on stays
+    /// MATPOWER's, bit for bit (`docs/ScopfChecklist.md`, phase S1). The solution keeps the
+    /// first attempt ([`DcOpfSolution::first_attempt`]). `mehrotra()` sets `None`.
+    pub fallback: Option<OpfSolver>,
 }
 
 impl Default for DcOpfOptions {
@@ -67,6 +74,7 @@ impl Default for DcOpfOptions {
         DcOpfOptions {
             solver: OpfSolver::Mips(mips),
             identical_generators: IdenticalGenerators::Tied,
+            fallback: Some(DcOpfOptions::mehrotra().solver),
         }
     }
 }
@@ -91,6 +99,7 @@ impl DcOpfOptions {
         DcOpfOptions {
             solver: OpfSolver::Mehrotra(mehrotra),
             identical_generators: IdenticalGenerators::Tied,
+            fallback: None,
         }
     }
 }
@@ -102,7 +111,10 @@ impl DcOpfOptions {
 /// quantity, as MATPOWER's `opf` sets them. An isolated bus keeps its angle from the case and
 /// has no prices. Results are reported whether or not the solver converged: see
 /// [`DcOpfSolution::status`].
+///
+/// It's `#[non_exhaustive]`, so results can be added without breaking code that reads it.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct DcOpfSolution {
     /// Each bus's voltage angle (degrees)
     pub va_deg: Vec<f64>,
@@ -136,8 +148,12 @@ pub struct DcOpfSolution {
     /// solver
     pub residuals: KktResiduals,
     /// The solver's own result, on the model's variables `[Va, Pg, y]` and constraints, with
-    /// each iteration's record
+    /// each iteration's record. `status`, `iterations` and the results above are this solver's:
+    /// the fall-back's, when one ran.
     pub solver: Solution,
+    /// The first solver's result when it ended without converging and the solve fell back
+    /// ([`DcOpfOptions::fallback`]), `None` when no fall-back ran
+    pub first_attempt: Option<Solution>,
 }
 
 impl DcOpfSolution {
@@ -487,14 +503,19 @@ impl DcOpfModel {
         let start = trimmed.as_ref().map_or(start, OpfStart::Mapped);
         let warm = start.warm_start();
         let start = start.solver_start(&x0, &warm);
-        let solution = match &options.solver {
-            OpfSolver::Mips(mips) => {
-                qps_mips_from(&qp, &constraints, start, mips).map_err(refused)?
-            }
-            OpfSolver::Mehrotra(mehrotra) => {
-                qps_mehrotra_from(&qp, &constraints, start, mehrotra).map_err(refused)?
-            }
-        };
+        let (solution, first_attempt) = solve_with_fallback(
+            &options.solver,
+            options.fallback.as_ref(),
+            start,
+            &x0,
+            |solver, start| match solver {
+                OpfSolver::Mips(mips) => qps_mips_from(&qp, &constraints, start, mips),
+                OpfSolver::Mehrotra(mehrotra) => {
+                    qps_mehrotra_from(&qp, &constraints, start, mehrotra)
+                }
+            },
+        )
+        .map_err(refused)?;
         let residuals = kkt_residuals(&qp, &constraints, &solution.x, &solution.multipliers)
             .expect("the solver's multipliers fit its problem");
 
@@ -551,6 +572,7 @@ impl DcOpfModel {
             iterations: solution.iterations,
             residuals,
             solver: solution,
+            first_attempt,
         })
     }
 }

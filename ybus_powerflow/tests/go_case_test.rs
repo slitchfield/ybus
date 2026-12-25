@@ -5,9 +5,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use ybus_powerflow::ac::AcModel;
+use ybus_powerflow::ac::{AcMethod, AcModel, AcOptions};
 use ybus_powerflow::case::go::{GoFile, RawCase};
-use ybus_powerflow::case::{Branch, Bus, BusType, Gen};
+use ybus_powerflow::case::{Branch, Bus, BusType, Gen, SwitchedShunt};
 use ybus_powerflow::powerflow_error::PowerflowError;
 
 fn fixture_lines() -> Vec<String> {
@@ -101,7 +101,7 @@ fn the_fixture_converts_row_by_row() {
     assert_eq!(case.base_mva, 100.0);
 
     // Buses: bus 3 sums its two in-service loads and takes its in-service fixed shunt only;
-    //   bus 4's load is out of service, and its switched shunt adds BINIT
+    //   bus 4's load is out of service, and its switched shunt is kept apart, below
     let buses = [
         Bus {
             vm_pu: 1.04,
@@ -123,7 +123,6 @@ fn the_fixture_converts_row_by_row() {
             ..bus(3, BusType::PQ, 115.0, 1, 2)
         },
         Bus {
-            bs_mvar: 12.0,
             vm_pu: 0.985,
             va_deg: -6.0,
             ..bus(4, BusType::PQ, 115.0, 2, 2)
@@ -180,8 +179,47 @@ fn the_fixture_converts_row_by_row() {
     ];
     assert_eq!(case.branch, branches);
 
+    // Switched shunts: BINIT as the setting, and C.9's range: the block totals 2 × 10 and
+    //   1 × −5, up to the first block whose total is 0
+    let shunts = [SwitchedShunt {
+        bus_label: 4,
+        status: true,
+        bs_mvar: 12.0,
+        bmin_mvar: -5.0,
+        bmax_mvar: 20.0,
+    }];
+    assert_eq!(case.switched_shunt, shunts);
+
     // The case is one the AC model accepts
     AcModel::new(&case).unwrap();
+}
+
+#[test]
+fn a_switched_shunt_stamps_as_its_bus_shunt_would() {
+    let (case, _) = RawCase::parse(&fixture()).unwrap().to_case().unwrap();
+    let mut folded = case.clone();
+    folded.bus[3].bs_mvar += folded.switched_shunt[0].bs_mvar;
+    folded.switched_shunt.clear();
+    let mut off = case.clone();
+    off.switched_shunt[0].status = false;
+
+    let (model, folded_model) = (AcModel::new(&case).unwrap(), AcModel::new(&folded).unwrap());
+    assert_eq!(model.ybus(), folded_model.ybus());
+    assert_ne!(model.ybus(), AcModel::new(&off).unwrap().ybus());
+
+    // B″ too, which the fast-decoupled methods build apart from Ybus
+    for method in [
+        AcMethod::Newton,
+        AcMethod::FastDecoupledXb,
+        AcMethod::FastDecoupledBx,
+    ] {
+        let options = AcOptions::for_method(method);
+        assert_eq!(
+            model.solve(&case, &options).unwrap(),
+            folded_model.solve(&folded, &options).unwrap(),
+            "{method:?}"
+        );
+    }
 }
 
 #[test]

@@ -12,7 +12,8 @@ Power flow for electrical grids, validated against
   method or the fast-decoupled XB and BX methods, optionally enforcing generators' reactive
   limits.
 - **DC and AC optimal power flow** (`opf::dc::dc_opf`, `opf::ac::ac_opf`), as MATPOWER's
-  `rundcopf` and `runopf` compute them with MIPS, or by a predictor-corrector method. The
+  `rundcopf` and `runopf` compute them with MIPS, or by a predictor-corrector method. A solve
+  MIPS doesn't finish falls back to the predictor-corrector method by default (`fallback`). The
   solvers are [`ybus_ipm`](https://crates.io/crates/ybus_ipm)'s.
 - **Many OPF solves on one network:** kept models warm-started from an earlier solution
   (`opf::ac::AcOpfModel`, `opf::dc::DcOpfModel`), and batches of a case's outages
@@ -130,8 +131,10 @@ fn main() -> Result<(), PowerflowError> {
 
 - **Strict:** a field the format doesn't allow, a record that doesn't fit the others, and a
   file without its terminator are errors naming the file and the line.
-- **What the `Case` can't hold:** Challenge 1's switched shunts are continuous, and the `Case`
-  fixes each at its initial susceptance (BINIT). Its limits are the base case's;
+- **Switched shunts** are kept apart (`Case::switched_shunt`), each with its range. The AC
+  OPF chooses each one's susceptance within it, as Challenge 1 does (`SwitchedShunts`, which
+  can hold each at its initial susceptance instead), while the power flows hold it there.
+- **What the `Case` can't hold:** its limits are the base case's;
   `GoInstance::contingency_case` gives the emergency ratings and voltage limits. Challenge 1's
   penalties on overloads and its participation-factor response aren't modelled, so these OPFs
   aren't its SC-ACOPF.

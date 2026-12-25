@@ -106,7 +106,7 @@ trait BatchModel: Sized + Sync {
     type Options: Sync;
     type Solution: Send;
 
-    fn build(case: &Case) -> Result<Self, PowerflowError>;
+    fn build(case: &Case, options: &Self::Options) -> Result<Self, PowerflowError>;
     fn solve(
         &self,
         case: &Case,
@@ -127,8 +127,8 @@ impl BatchModel for AcOpfModel {
     type Options = AcOpfOptions;
     type Solution = AcOpfSolution;
 
-    fn build(case: &Case) -> Result<Self, PowerflowError> {
-        AcOpfModel::new(case)
+    fn build(case: &Case, options: &AcOpfOptions) -> Result<Self, PowerflowError> {
+        AcOpfModel::with_options(case, options)
     }
     fn solve(
         &self,
@@ -156,7 +156,7 @@ impl BatchModel for DcOpfModel {
     type Options = DcOpfOptions;
     type Solution = DcOpfSolution;
 
-    fn build(case: &Case) -> Result<Self, PowerflowError> {
+    fn build(case: &Case, _: &DcOpfOptions) -> Result<Self, PowerflowError> {
         DcOpfModel::new(case)
     }
     fn solve(
@@ -186,7 +186,7 @@ fn base<M: BatchModel>(
     case: &Case,
     options: &M::Options,
 ) -> Result<(M, M::Solution), PowerflowError> {
-    let model = M::build(case)?;
+    let model = M::build(case, options)?;
     let solution = model.solve(case, options, OpfStart::Cold)?;
     Ok((model, solution))
 }
@@ -200,7 +200,7 @@ fn outage<M: BatchModel>(
     options: &M::Options,
 ) -> Result<M::Solution, PowerflowError> {
     let changed = outage.apply(case)?;
-    let own = M::build(&changed)?;
+    let own = M::build(&changed, options)?;
     match previous {
         Some(previous) => {
             let mapped = own.map(&changed, model, case, previous)?;

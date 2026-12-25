@@ -53,7 +53,8 @@ struct Stamps {
 /// The stamp values of `case`'s in-service branches at case rows `branch_rows` and its bus
 /// shunts at case rows `bus_rows`, in the order [`Admittances::new`] lists their positions:
 /// four Ybus stamps per branch then one shunt per bus, and two Yf and two Yt stamps per branch.
-fn stamps(case: &Case, bus_rows: &[usize], branch_rows: &[usize]) -> Stamps {
+/// A bus's shunt includes its in-service switched shunts' settings if `switched`.
+fn stamps(case: &Case, bus_rows: &[usize], branch_rows: &[usize], switched: bool) -> Stamps {
     let nl = branch_rows.len();
     let mut stamps = Stamps {
         ybus: Vec::with_capacity(4 * nl + bus_rows.len()),
@@ -66,9 +67,18 @@ fn stamps(case: &Case, bus_rows: &[usize], branch_rows: &[usize]) -> Stamps {
         stamps.yf.extend([yff, yft]);
         stamps.yt.extend([ytf, ytt]);
     }
+    let switched = if switched {
+        case.switched_bs_mvar()
+    } else {
+        None
+    };
     stamps.ybus.extend(bus_rows.iter().map(|&row| {
         let bus = &case.bus[row];
-        Complex::new(bus.gs_mw, bus.bs_mvar) / case.base_mva
+        let bs_mvar = match &switched {
+            Some(switched) => bus.bs_mvar + switched[row],
+            None => bus.bs_mvar,
+        };
+        Complex::new(bus.gs_mw, bs_mvar) / case.base_mva
     }));
     stamps
 }
@@ -88,16 +98,18 @@ pub(crate) struct Admittances {
 impl Admittances {
     /// The matrices over the connected buses at case rows `bus_rows` and the in-service
     /// branches at case rows `branch_rows`, whose internal (from, to) buses are `ends`. Each
-    /// branch's impedance must be nonzero.
+    /// branch's impedance must be nonzero. The bus shunts include the in-service switched
+    /// shunts' settings if `switched`: the AC OPF leaves them out where they're variables.
     pub(crate) fn new(
         case: &Case,
         bus_rows: &[usize],
         branch_rows: &[usize],
         ends: &[(usize, usize)],
+        switched: bool,
     ) -> Admittances {
         let nb = bus_rows.len();
         let nl = branch_rows.len();
-        let stamps = stamps(case, bus_rows, branch_rows);
+        let stamps = stamps(case, bus_rows, branch_rows, switched);
 
         let mut ybus_positions = Vec::with_capacity(4 * nl + nb);
         let mut yf_positions = Vec::with_capacity(2 * nl);
@@ -187,7 +199,8 @@ impl AcModel {
     /// Row `k` of Yf holds
     /// `Yff` and `Yft`, and row `k` of Yt holds `Ytf` and `Ytt`, so `Yf V` and `Yt V` are the
     /// branch currents at each end. Each connected bus adds its shunt `(Gs + jBs) / baseMVA` on
-    /// the diagonal. Parallel branches sum, and every stamped position stays stored, so the
+    /// the diagonal, where `Bs` includes its in-service switched shunts' susceptance
+    /// ([`Case::switched_shunt`]), held at their settings. Parallel branches sum, and every stamped position stays stored, so the
     /// patterns depend only on the topology.
     ///
     /// Bus roles and the checks follow [`DcModel::new`](crate::dc::DcModel::new), except that
@@ -208,6 +221,7 @@ impl AcModel {
             &topology.bus_rows,
             &topology.branch_rows,
             &topology.ends,
+            true,
         );
         Ok(AcModel {
             base_mva: case.base_mva,
@@ -222,7 +236,8 @@ impl AcModel {
     }
 
     /// Re-stamps Ybus, Yf and Yt from `case`'s branch impedances, charging, taps and phase
-    /// shifts and its bus shunts, through the assembly maps, without rebuilding the matrices.
+    /// shifts and its bus shunts, switched shunts included, through the assembly maps, without
+    /// rebuilding the matrices.
     ///
     /// `case` must have the topology the model was built from: the same tables, bus labels and
     /// types, generator buses and statuses, and branch ends and statuses, since those decide
@@ -234,7 +249,12 @@ impl AcModel {
         for &row in &self.topology.branch_rows {
             check_impedance(row + 1, &case.branch[row])?;
         }
-        let stamps = stamps(case, &self.topology.bus_rows, &self.topology.branch_rows);
+        let stamps = stamps(
+            case,
+            &self.topology.bus_rows,
+            &self.topology.branch_rows,
+            true,
+        );
         let same_stamps_message = "the maps were built for these matrices from the same stamp list";
         self.ybus
             .refill(&self.ybus_map, &stamps.ybus)
@@ -1092,13 +1112,14 @@ impl AcModel {
                 ]);
             }
         }
-        double_prime.extend(
-            topology
-                .bus_rows
-                .iter()
-                .enumerate()
-                .map(|(i, &row)| (i, i, -case.bus[row].bs_mvar / case.base_mva)),
-        );
+        let switched = case.switched_bs_mvar();
+        double_prime.extend(topology.bus_rows.iter().enumerate().map(|(i, &row)| {
+            let bs_mvar = match &switched {
+                Some(switched) => case.bus[row].bs_mvar + switched[row],
+                None => case.bus[row].bs_mvar,
+            };
+            (i, i, -bs_mvar / case.base_mva)
+        }));
         let build =
             |triplets| CsrMatrix::from_triplets(nb, nb, triplets).expect("indices in range");
         Ok((build(prime), build(double_prime)))

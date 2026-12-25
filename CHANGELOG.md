@@ -11,6 +11,60 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 ## [Unreleased]
 
+### Added
+
+#### `ybus_powerflow`
+
+- **`Case::new(base_mva)`,** an empty case to push rows into, now that `Case` can't be built
+  by struct literal outside the crate.
+- **`Case::switched_shunt`, a list of `SwitchedShunt`s** (goal 3, phase S1): each with its bus,
+  status, setting and the range it can be set to, which an OPF will be able to choose within.
+  Empty for a MATPOWER case. `Case::validate` checks each one's bus. The AC power flow and AC
+  OPF hold each in-service one at its setting, as part of its bus's shunt.
+- **`SwitchedShunts`, in `AcOpfOptions`** (goal 3, phase S1): with `Continuous`, the default,
+  the AC OPF makes each in-service switched shunt a variable, its susceptance chosen within its
+  range and adding `b·Vm²` to its bus's reactive power, as Challenge 1's formulation does.
+  `Fixed` holds each at its setting, as before. `AcOpfSolution` reports each one's susceptance
+  (`switched_bs_mvar`) and its range's multipliers (`mu_bmin`, `mu_bmax`). A case without
+  switched shunts, every MATPOWER case, solves exactly as before.
+- **`AcOpfModel::with_options`,** a model built for the options' `switched_shunts`, which
+  decides its structure. `AcOpfModel::new` builds for the default, and a solve with options
+  that choose otherwise is refused with the new `PowerflowError::OptionsMismatch`. A kept
+  model also refuses a case whose switched shunts' buses, statuses or number differ, with
+  `TopologyMismatch`.
+- **A solver fall-back, `fallback` in `AcOpfOptions` and `DcOpfOptions`** (goal 3, phase S1):
+  when the OPF's solver ends without converging, the OPF solves the problem again, cold, with
+  the fall-back, by default the predictor-corrector method at its `mehrotra()` settings. Set it
+  to `None` for the failure as it ended, or to any `OpfSolver`, so either order is possible.
+  The solutions' new `first_attempt` holds the first solver's result when the solve fell back,
+  and `solver`, `status` and `iterations` are then the fall-back's. A refusal isn't retried.
+  The `mehrotra()` presets have no fall-back.
+
+### Changed
+
+#### `ybus_powerflow`
+
+- **The AC OPF's results change for GO cases with switched shunts,** which are now variables
+  by default (see `SwitchedShunts` above). `SwitchedShunts::Fixed` gives the earlier results,
+  bit for bit. On the 240 GO Challenge 1 scenarios, with the fall-back below, the AC OPF fails
+  on 6 base cases instead of 42, and every converged objective but 3 is lower, those 3 within
+  7.3e-8 (`docs/benchmarks/scopf-s1-shunts-2026-12-24.md`).
+- **A solve that MIPS doesn't finish now falls back to the predictor-corrector method by
+  default** (see `fallback` above), and returns its result. Where the fall-back converges, a
+  solve that used to fail now converges, with prices that may differ more from MATPOWER's than
+  MIPS's would. A solve MIPS converges on is unchanged, bit for bit. `fallback: None` gives the
+  earlier results, failures included.
+- **Breaking: `Case`, `AcOpfSolution` and `DcOpfSolution` are `#[non_exhaustive]`** (goal 3,
+  `docs/ScopfChecklist.md` phase S1), so later fields don't break code again. Code outside the
+  crate can no longer build them by struct literal, or match them without `..`. Build a case
+  with `Case::new` and push its rows, or read one from a file. Fields are still public, and
+  reading and changing them is unaffected.
+- **Breaking: a GO case's switched shunts are no longer in `Bus::bs_mvar`.**
+  `RawCase::to_case` puts each in `Case::switched_shunt` instead, with BINIT as its setting, and
+  `bs_mvar` holds the fixed shunts only. Power flow and OPF results are unchanged, bit for bit:
+  the admittances add each in-service switched shunt's setting where `bs_mvar` held it. Code
+  that reads a GO case's `bs_mvar` for the bus's whole shunt needs to add the switched shunts.
+
 ## [0.5.0](https://github.com/slitchfield/ybus/compare/v0.4.2...v0.5.0) - 2026-12-24
 
 The GO Competition Challenge 1 reader's last step (`docs/GoParserChecklist.md`, goal 4,

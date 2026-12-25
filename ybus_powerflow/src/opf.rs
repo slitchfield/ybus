@@ -6,9 +6,16 @@
 //!   prepared for the solver as `opf_setup` and `makeAy` prepare them.
 //! - [`dc`]: the DC optimal power flow ([`dc::dc_opf`]), as `rundcopf` computes it with MIPS.
 //! - [`ac`]: the AC optimal power flow ([`ac::ac_opf`]), as `runopf` computes it with MIPS.
+//!   Its switched shunts, which MATPOWER's format doesn't have, are variables by default
+//!   ([`SwitchedShunts`]).
 //! - [`ties`]: identical generators, whose outputs the OPF ties equal by default
-//!   ([`IdenticalGenerators`]), its one departure from MATPOWER's problem, and the tie analysis
-//!   of a failed solve.
+//!   ([`IdenticalGenerators`]), its one departure from MATPOWER's problem on MATPOWER's cases,
+//!   and the tie analysis of a failed solve.
+//!
+//! A solve whose solver ends without converging is solved again, cold, by a fall-back: the
+//! predictor-corrector method by default (`fallback` in [`ac::AcOpfOptions`] and
+//! [`dc::DcOpfOptions`]), whose result the solution then holds, with the first attempt in its
+//! `first_attempt`. A solve MIPS converges on is MATPOWER's, bit for bit, either way.
 //!
 //! The solvers' types this module's API names are re-exported here, from their options
 //! ([`MipsOptions`], [`MehrotraOptions`], [`KktFactorization`]) to their results ([`Solution`],
@@ -42,6 +49,7 @@ use ybus_ipm::start::Start;
 pub use ybus_ipm::start::WarmStart;
 use ybus_sparse::compressed_matrix::CsrMatrix;
 
+pub use self::ac::SwitchedShunts;
 pub use self::ties::IdenticalGenerators;
 use self::ties::Tie;
 use crate::case::{BusType, Case};
@@ -141,6 +149,8 @@ pub(crate) enum Key {
     Segment(usize, bool, usize),
     /// A dispatchable load's power factor
     PowerFactor(usize),
+    /// A switched shunt's susceptance (AC), by its row of `Case::switched_shunt`
+    Shunt(usize),
     /// An identical generator's tie to its group's lead, of its real and (AC) reactive output,
     /// by the member's row ([`ties`])
     TieP(usize),
@@ -289,6 +299,27 @@ impl OpfSolver {
                 OpfSolver::Mehrotra(options)
             }
         }
+    }
+}
+
+/// Solves by `solver` from `start` and, if that ends without converging and there's a
+/// `fallback`, again by the fall-back, cold from `x0` (`AcOpfOptions::fallback`,
+/// `DcOpfOptions::fallback`). Returns the result and, when the fall-back ran, the first
+/// attempt. A refusal by either solver is returned as it is: only options out of range or
+/// inputs of the wrong shape are refused, so a fall-back refusing is a mistake in its options.
+pub(crate) fn solve_with_fallback(
+    solver: &OpfSolver,
+    fallback: Option<&OpfSolver>,
+    start: Start<'_>,
+    x0: &[f64],
+    run: impl Fn(&OpfSolver, Start<'_>) -> Result<Solution, InteriorPointError>,
+) -> Result<(Solution, Option<Solution>), InteriorPointError> {
+    let first = run(solver, start)?;
+    match fallback {
+        Some(fallback) if first.status != Status::Converged => {
+            Ok((run(fallback, Start::Cold(x0))?, Some(first)))
+        }
+        _ => Ok((first, None)),
     }
 }
 

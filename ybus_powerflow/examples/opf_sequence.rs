@@ -369,20 +369,23 @@ impl Kept {
     fn new(model: Model, mehrotra: bool, case: &Case) -> Result<Kept, String> {
         Ok(match model {
             Model::Dc => {
-                let options = if mehrotra {
+                // The named solver alone, without the fall-back, as the earlier records ran
+                let mut options = if mehrotra {
                     DcOpfOptions::mehrotra()
                 } else {
                     DcOpfOptions::default()
                 };
+                options.fallback = None;
                 let model = DcOpfModel::new(case).map_err(|err| err.to_string())?;
                 Kept::Dc(Box::new(model), options)
             }
             Model::Ac => {
-                let options = if mehrotra {
+                let mut options = if mehrotra {
                     AcOpfOptions::mehrotra()
                 } else {
                     AcOpfOptions::default()
                 };
+                options.fallback = None;
                 let model = AcOpfModel::new(case).map_err(|err| err.to_string())?;
                 Kept::Ac(Box::new(model), options)
             }
@@ -416,11 +419,19 @@ impl Kept {
         }
         Some(match self {
             Kept::Dc(model, _) => model
-                .solve(case, &DcOpfOptions::default())
+                .solve(case, &{
+                    let mut mips = DcOpfOptions::default();
+                    mips.fallback = None;
+                    mips
+                })
                 .map(Fields::dc)
                 .map_err(|err| err.to_string()),
             Kept::Ac(model, _) => model
-                .solve(case, &AcOpfOptions::default())
+                .solve(case, &{
+                    let mut mips = AcOpfOptions::default();
+                    mips.fallback = None;
+                    mips
+                })
                 .map(Fields::ac)
                 .map_err(|err| err.to_string()),
         })

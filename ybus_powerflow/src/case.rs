@@ -6,10 +6,12 @@
 //! per-unit powers, radians) are derived from it when needed, as MATPOWER's `ext2int` does,
 //! so the case itself stays a faithful copy of the file.
 //!
-//! One field goes beyond MATPOWER's format: a branch's magnetizing admittance
-//! ([`Branch::g_mag`] and [`Branch::b_mag`]), which PSS/E-based data such as the GO
-//! Competition's has and MATPOWER can only fold into the bus shunts. It's 0 for a case read
-//! from a MATPOWER file.
+//! Two things go beyond MATPOWER's format, for PSS/E-based data such as the GO Competition's,
+//! which MATPOWER can only fold into the bus shunts:
+//! - **A branch's magnetizing admittance** ([`Branch::g_mag`] and [`Branch::b_mag`]), 0 for a
+//!   case read from a MATPOWER file.
+//! - **Switched shunts** ([`Case::switched_shunt`]), whose susceptance an optimal power flow can
+//!   choose within a range. None for a case read from a MATPOWER file.
 //!
 //! See `caseformat.m` in MATPOWER for the format's definition, and [`Case::parse`] for what
 //! the reader supports.
@@ -26,7 +28,11 @@ pub mod go;
 mod matpower;
 
 /// A power system case: buses, generators, branches and optional cost data.
+///
+/// It's `#[non_exhaustive]`, so fields can be added without breaking code that uses it: read
+/// one from a file, or start from [`Case::new`] and push its rows.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Case {
     /// The system MVA base that per-unit values are relative to.
     pub base_mva: f64,
@@ -41,6 +47,28 @@ pub struct Case {
     pub gencost: Option<Vec<GenCost>>,
     /// Bus names, if the file has them, parallel to `bus`.
     pub busnames: Option<Vec<String>>,
+    /// One entry per switched shunt, in file order: none for a case read from a MATPOWER file.
+    pub switched_shunt: Vec<SwitchedShunt>,
+}
+
+/// A switched shunt: a shunt susceptance at a bus that can be set within a range, as PSS/E's
+/// switched shunts are. Not part of MATPOWER's format.
+///
+/// The power flows hold it at [`bs_mvar`](SwitchedShunt::bs_mvar), adding it to its bus's
+/// [`Bus::bs_mvar`], which holds the bus's fixed shunts only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwitchedShunt {
+    /// The label of the bus it's at.
+    pub bus_label: usize,
+    /// Whether it's in service.
+    pub status: bool,
+    /// The susceptance it's set to, as the MVAr it injects at 1.0 p.u. voltage: PSS/E's BINIT.
+    /// It can lie outside the range.
+    pub bs_mvar: f64,
+    /// The lowest susceptance it can be set to (MVAr at 1.0 p.u. voltage).
+    pub bmin_mvar: f64,
+    /// The highest susceptance it can be set to (MVAr at 1.0 p.u. voltage).
+    pub bmax_mvar: f64,
 }
 
 /// A bus (node) of the network.
@@ -55,7 +83,8 @@ pub struct Bus {
     pub qd_mvar: f64,
     /// Shunt conductance, as the MW it draws at 1.0 p.u. voltage.
     pub gs_mw: f64,
-    /// Shunt susceptance, as the MVAr it injects at 1.0 p.u. voltage.
+    /// Shunt susceptance, as the MVAr it injects at 1.0 p.u. voltage. Switched shunts are
+    /// apart, in [`Case::switched_shunt`].
     pub bs_mvar: f64,
     pub area: usize,
     /// Voltage magnitude (p.u.).
@@ -219,6 +248,43 @@ pub enum GenCost {
 }
 
 impl Case {
+    /// An empty case on a system MVA base: no buses, generators or branches, and no costs or
+    /// bus names. Push the rows, then call [`Case::validate`], which refuses a case with no
+    /// buses.
+    ///
+    /// ```
+    /// use ybus_powerflow::case::{Bus, BusType, Case};
+    ///
+    /// let mut case = Case::new(100.0);
+    /// case.bus.push(Bus {
+    ///     bus_label: 1,
+    ///     bus_type: BusType::Ref,
+    ///     pd_mw: 0.0,
+    ///     qd_mvar: 0.0,
+    ///     gs_mw: 0.0,
+    ///     bs_mvar: 0.0,
+    ///     area: 1,
+    ///     vm_pu: 1.0,
+    ///     va_deg: 0.0,
+    ///     base_kv: 230.0,
+    ///     zone: 1,
+    ///     vmax_pu: 1.1,
+    ///     vmin_pu: 0.9,
+    /// });
+    /// assert!(case.validate().is_ok());
+    /// ```
+    pub fn new(base_mva: f64) -> Case {
+        Case {
+            base_mva,
+            bus: Vec::new(),
+            generator: Vec::new(),
+            branch: Vec::new(),
+            gencost: None,
+            busnames: None,
+            switched_shunt: Vec::new(),
+        }
+    }
+
     /// Reads and parses a MATPOWER case file; see [`Case::from_bytes`] for how its encoding is
     /// handled and [`Case::parse`] for what's supported.
     ///
@@ -263,8 +329,9 @@ impl Case {
     }
 
     /// Checks that the case is internally consistent: at least one bus, a positive, finite
-    /// `base_mva`, unique bus labels, generators and branches that refer to existing buses, and
-    /// bus names and generator costs that match the bus and generator counts.
+    /// `base_mva`, unique bus labels, generators, branches and switched shunts that refer to
+    /// existing buses, and bus names and generator costs that match the bus and generator
+    /// counts.
     ///
     /// [`Case::parse`] runs this; call it again after editing a case.
     pub fn validate(&self) -> Result<(), PowerflowError> {
@@ -302,6 +369,9 @@ impl Case {
             check("branch", row + 1, branch.from_label)?;
             check("branch", row + 1, branch.to_label)?;
         }
+        for (row, shunt) in self.switched_shunt.iter().enumerate() {
+            check("switched_shunt", row + 1, shunt.bus_label)?;
+        }
 
         if let Some(names) = &self.busnames {
             if names.len() != self.bus.len() {
@@ -323,6 +393,23 @@ impl Case {
             }
         }
         Ok(())
+    }
+
+    /// Each bus row's in-service switched shunts' total [`SwitchedShunt::bs_mvar`], or `None`
+    /// if the case has no switched shunts. A shunt at an unknown bus, which
+    /// [`Case::validate`] refuses, is skipped.
+    pub(crate) fn switched_bs_mvar(&self) -> Option<Vec<f64>> {
+        if self.switched_shunt.is_empty() {
+            return None;
+        }
+        let rows = self.bus_indices();
+        let mut total = vec![0.0; self.bus.len()];
+        for shunt in &self.switched_shunt {
+            if let (true, Some(&row)) = (shunt.status, rows.get(&shunt.bus_label)) {
+                total[row] += shunt.bs_mvar;
+            }
+        }
+        Some(total)
     }
 
     /// Maps each bus label to its position in `bus`, the index solvers use.

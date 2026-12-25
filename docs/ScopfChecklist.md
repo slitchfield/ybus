@@ -121,6 +121,9 @@ alternative is kept with it.
 
 ## Phase S1: Continuous switched shunts
 
+**Complete (2026-12-24):** the survey met its bar, with a solver fall-back added on the way
+([`scopf-s1-shunts-2026-12-24.md`](benchmarks/scopf-s1-shunts-2026-12-24.md)).
+
 Planned 2026-12-24. Each in-service switched shunt becomes an AC OPF variable: its susceptance,
 bounded by its C.9 range, adding `b_k·Vm_i²` to its bus's reactive balance (49, 75). Today
 `RawCase::to_case` adds BINIT into `bus.bs_mvar`, so each shunt is fixed at its starting value,
@@ -159,44 +162,232 @@ with V², and that's why it didn't rescue scenario 2.
       fields. Nothing outside `ybus_powerflow`'s own source builds them by struct literal: not
       its tests, examples or the C interface. Marking the solutions only, or neither, were the
       alternatives.
+- [x] **Decide how a kept model gets the option** (found while building it, and decided
+      2026-12-24). The option changes the model's structure: under `Fixed` the shunts are in
+      Ybus and there are no variables, and under `Continuous` they're out of Ybus with a
+      variable each, so the kept plans and KKT pattern differ. Decided: chosen at build, as
+      PowerModels and JuMP fix a model's structure when it's built.
+      `AcOpfModel::with_options(case, &options)` builds for the options' `switched_shunts`,
+      `AcOpfModel::new` for the default, and a solve with options that choose otherwise is
+      refused with a new `PowerflowError::OptionsMismatch`. The batches build with their
+      options. Building each mode's problem lazily on its first solve (a model holding two,
+      and `map_start` needing a mode), and `Fixed` as equal bounds in one model shape (no
+      longer today's results bit for bit) were the alternatives.
 
 **Settled by the scope above:** the power flows keep each shunt fixed at BINIT, since PSS/E's
 discrete switching for voltage control is a power flow control loop. Discrete steps
 (Challenge 2) are out of scope. The DC OPF and DC power flow don't read shunts.
 
 **Items:**
-- [ ] **`#[non_exhaustive]` and `Case::new`:** `Case`, `AcOpfSolution` and `DcOpfSolution`
-      marked, and `Case::new(base_mva)` added, with the crate's own literals moved to it where
-      they're outside the defining module. Its own commit, first, so the API break is reviewed
-      apart from the feature.
-- [ ] **The case model:** a `switched_shunt` list on `Case` (`SwitchedShunt`: bus, status,
+- [x] **`#[non_exhaustive]` and `Case::new`:** `Case`, `AcOpfSolution` and `DcOpfSolution`
+      marked, and `Case::new(base_mva)` added. Its own commit, first, so the API break is
+      reviewed apart from the feature. The crate's own literals (the MATPOWER and GO readers,
+      and the two OPFs' results) stay: the attribute doesn't apply inside the crate, and a
+      literal makes the compiler ask for each new field.
+- [x] **The case model:** a `switched_shunt` list on `Case` (`SwitchedShunt`: bus, status,
       BINIT, and the range in MVAr at 1 p.u.), empty from MATPOWER files, checked by
       `Case::validate`. `to_case` fills it from `RawCase` and stops adding BINIT to `bs_mvar`.
-- [ ] **The admittances:** the AC bus stamps and fast-decoupled B″ add each in-service switched
+- [x] **The admittances:** the AC bus stamps and fast-decoupled B″ add each in-service switched
       shunt's BINIT, so every power flow's results on GO cases are unchanged. The GO tests and
       the `psse2mpc` comparison (`go_matpower_test.rs`, whose known difference 2 changes) move
-      to the new home.
-- [ ] **The option:** `SwitchedShunts`, in `AcOpfOptions`, `Default` and `mehrotra()`,
+      to the new home. Done with the case model, in one commit, so that no commit changes a
+      result: a test checks that a switched shunt stamps Ybus and B″ exactly as the same
+      susceptance in `bs_mvar` does. The GO survey's shunt relaxation now takes the shunt out
+      of service rather than subtracting BINIT.
+- [x] **The option:** `SwitchedShunts`, in `AcOpfOptions`, `Default` and `mehrotra()`,
       re-exported from `opf`, reaching the batch and warm-start entry points through their
       options. `Fixed` stamps BINIT as the power flows do.
-- [ ] **The AC OPF's variables:** with `Continuous`, one susceptance per in-service shunt,
-      after the existing variables so a case without shunts keeps MATPOWER's layout bit for
-      bit, bounded by its range, and not stamped into Ybus. A cold start at BINIT, clamped into
-      the range. A layout `Key` per shunt, so `map_start` carries it across outages.
-- [ ] **The balance and its derivatives** (`opf/derivatives.rs`): the reactive balance gains
-      `b_k·Vm_i²`; the Jacobian `2·b_k·Vm_i` (by Vm) and `Vm_i²` (by b); the Hessian
-      `2·b_k·λq_i` on the Vm diagonal and `2·Vm_i·λq_i` across Vm and b. Through the kept
-      evaluation plans, their parallel form and the kept KKT patterns. Tested against finite
-      differences on a small case with shunts.
-- [ ] **The pattern and the results:** `AcOpfModel::check_patterns` takes the set of in-service
-      shunts and the option as part of the pattern. `AcOpfSolution` gains each shunt's MVAr and
-      its bound multipliers (BINIT under `Fixed`).
-- [ ] **Tests:** a hand-built case whose optimum needs a shunt inside its range; `Fixed`
-      reproducing today's results on GO cases; the MATPOWER reference cases bit for bit; a
-      warm start across an outage that keeps a shunt.
-- [ ] **The survey:** the GO survey's AC items rerun, under a bar written first. Expected from
-      the BINIT test: Offline Network 10's scenarios 2 to 4 converge. Recorded in
-      `docs/benchmarks/`, with the CHANGELOG entry for 0.6.0.
+- [x] **The AC OPF's variables:** with `Continuous`, one susceptance per in-service shunt at a
+      connected bus, after the existing variables so a case without shunts keeps MATPOWER's
+      layout bit for bit, bounded by its range, and not stamped into Ybus. A cold start at
+      BINIT, moved into the range. A layout `Key` per shunt, so `map_start` carries it across
+      outages.
+- [x] **The balance and its derivatives:** the mismatch `Qmis` gains `−b_k·Vm_i²`; its
+      Jacobian `−2·b_k·Vm_i` (by Vm) and `−Vm_i²` (by b); the Hessian `−2·b_k·λq_i` on the Vm
+      diagonal and `−2·Vm_i·λq_i` across Vm and b. (The plan had the injection's signs; the
+      mismatch's are its negatives.) In `opf/ac.rs`'s problem, not `opf/derivatives.rs`,
+      since they're per shunt rather than per bus or branch: appended after the existing
+      entries of the kept Jacobian and Hessian assemblies, which sum them into the diagonal,
+      so the planned and direct Hessians stay identical, bit for bit. Tested against finite
+      differences, and the test fails with a sign flipped.
+- [x] **The pattern and the results:** a kept model refuses a case whose switched shunts'
+      buses, statuses or number differ (`TopologyMismatch`, table `switched_shunt`), and
+      options that choose another mode (`OptionsMismatch`). `AcOpfSolution` gains each
+      shunt's MVAr (`switched_bs_mvar`, the held setting under `Fixed`) and its range's
+      multipliers (`mu_bmin`, `mu_bmax`).
+- [x] **Tests** (`tests/opf_switched_shunts_test.rs`): a hand-built case whose optimum puts a
+      shunt inside its range, below the fixed shunt's cost, with its bus's balance checked;
+      a range that binds, priced; `Fixed` reproducing the shunt folded into `bs_mvar` bit for
+      bit, with both solvers; cases without shunts identical in both modes, and the MATPOWER
+      reference tests unchanged; out-of-service and isolated shunts left out; the model's
+      option and pattern checks; a warm start across an outage that keeps a shunt. On the GO
+      data (`go_opf_data_test.rs`), bundle 1's offline Network 01, with 17 switched shunts:
+      `Fixed` exactly as the shunts folded into `bs_mvar`, as `to_case` folded them before,
+      and `Continuous` converging no costlier. These five items landed in one commit: apart,
+      each either changes nothing or doesn't build.
+- [x] **Write the survey's bar,** before the survey runs. Written 2026-12-24 with the
+      maintainer, after a trial on bundle 1's Offline Network 10 scenarios 2 to 4, which all
+      converged (AC base 568,190, 552,616 and 577,186, each just below its Real-Time twin's,
+      whose shunts are held inside their ranges; contingency bases and warm outages too; DC
+      unchanged).
+
+      **The bar.** `scripts/benchmark-go.sh` on all 240 scenarios, as the reader's survey ran
+      ([`go-c1-reader-2026-12-24.md`](benchmarks/go-c1-reader-2026-12-24.md)), with the AC
+      OPF's new default, `SwitchedShunts::Continuous`, and compared with that survey's rerun
+      (`go-c1-reader-2026-12-24.csv`). `Fixed` reproduces that run's results bit for bit, so
+      it stands for `Fixed`. Items 1 to 4 are hard: a miss goes to the maintainer before
+      anything else is done, and the bar changes only with them. Items 5 to 7 are recorded,
+      and each failure in them is diagnosed.
+      1. **The reader's survey's items 1 to 4 still hold** (`GoParserChecklist.md`, G5):
+         every scenario reads, G2's counts, G4's base case bar, and every base case's DC OPF
+         converges.
+      2. **The DC OPF is unchanged:** every scenario's DC objective and iterations equal the
+         earlier record's, since the DC OPF doesn't read shunts.
+      3. **The fix:** bundle 1's Offline Network 10 scenarios 2 to 4 converge, the AC base
+         and the contingency base.
+      4. **No regressions:** no AC base or contingency base that converged in the earlier
+         record fails.
+      5. **The outcomes,** iterations and times of the AC base, the contingency base and the
+         outage, against the earlier record. Network 05's failures are expected to stay; any
+         that change are recorded.
+      6. **The objectives,** where both runs converge, against the earlier record. A higher
+         one is expected only where a shunt's BINIT lies outside its range, which `Fixed`
+         holds and `Continuous` can't reach; each is listed and checked against that.
+      7. **The shunts:** each scenario's number of switched shunt variables, and how many end
+         at a limit of their range.
+
+      **The survey's diagnosis changes with it:** the "switched shunts continuous"
+      relaxation, a zero-cost generator per shunt, is redundant now. A failed solve is solved
+      again with `SwitchedShunts::Fixed` instead, which tells a failure the variables caused
+      from one they didn't. The other relaxations, all of them together, and the
+      predictor-corrector stay as they were.
+- [x] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
+      CHANGELOG entry for 0.6.0.
+      - **Done (2026-12-24), the bar met:**
+        [`scopf-s1-shunts-2026-12-24.md`](benchmarks/scopf-s1-shunts-2026-12-24.md), the
+        second run, with the fall-back below. Items 1 to 4 hold. AC base failures fell from 42
+        to 6, contingency bases from 41 to 6, and outages from 40 to 3, all of them Network
+        05's, each converging with its reactive or voltage limits relaxed. 195 of the 198 AC
+        objectives that converge in both fell, and 3 rose by at most 7.3e-8, within
+        tolerance. The fall-back ran on 12 AC bases and converged on 6, the five regressions
+        among them. Where MIPS converged, every objective equals the first run's.
+      - **First run (2026-12-24),**
+        [`scopf-s1-shunts-2026-12-24-first-run.csv`](benchmarks/scopf-s1-shunts-2026-12-24-first-run.csv):
+        items 1 to 3 met, item 4
+        missed. AC base failures fell from 42 to 12, contingency bases from 41 to 9, and
+        outages from 40 to 9, mostly Network 05's. But 4 AC bases and 1 contingency base that
+        converged before now fail: bundle 2's Offline Network 07 scenarios 1 and 18, its
+        Real-Time Network 07 scenario 1, and bundle 1's Real-Time Network 10 scenario 2 (AC
+        base and contingency base). Each converges with `Fixed` and with the predictor-corrector
+        method. None has marginal ties.
+      - **The cause: MIPS, not the model** (diagnosed 2026-12-24, by a throwaway example).
+        - **Network 07:** MIPS reaches a feasible, complementary point near the optimum, then
+          its gradient condition sticks at 4e-6 to 9e-6, above its 1e-6 tolerance, with steps
+          of about 1e-6. The 201 costless shunts leave flat directions: on the
+          predictor-corrector method's solution, 94 sit inside their ranges where the reactive
+          price is about 0, and 59 at a limit with a multiplier under 1e-3. Widening every range
+          by 1e-4 to 1 MVAr converges or stalls with no pattern, so the cause is the
+          conditioning, not a particular range. The predictor-corrector method converges in 36
+          iterations (1.2 s, against MIPS's 24 s).
+        - **Real-Time Network 10 scenario 2:** MIPS collapses at iteration 15, its feasibility
+          condition stuck at 4e-4, as the old Offline failures did. Started with the shunts at 0
+          it converges, and at BINIT or the midpoints it doesn't, so it's the path. The
+          predictor-corrector method converges in 36 iterations, its contingency base and
+          outage too.
+      - **Decided (2026-12-24): a solver fall-back** (below), with the bar unchanged, then the
+        survey run again.
+- [x] **A solver fall-back:** when the OPF's solver ends without converging, the OPF solves
+      again with a second solver, the predictor-corrector method by default, and says which
+      produced the result. Planned 2026-12-24, from the first run above.
+
+      **Why a fall-back, and why this order.** On the 73-case OPF survey
+      ([`line-search-2026-11-22.md`](benchmarks/line-search-2026-11-22.md)) the
+      predictor-corrector method converges on every case MIPS does, and on 3 more AC and 5 more
+      DC, in a median 0.48× MIPS's time on AC and 0.59× on DC. On the GO survey it converges
+      on 6 of the 12 AC failures left, all 4 regressions among them. But it misses O3's bar on
+      13 of the 46 AC cases both converge on, mostly reactive prices (up to 9.4e-3 relative),
+      and its warm starts fail where cold ones converge (case9241pegase's AC outages: none of
+      28). So MIPS stays first, and a converged MIPS solve stays MATPOWER's, bit for bit. Making
+      the predictor-corrector method first was weighed and left to the `scopf` module, which
+      isn't bound to MATPOWER: the option takes any `OpfSolver`, so either order can be set.
+      A more robust solver in Ipopt's style is long-term goal 7.
+
+      **How others do it.** MATPOWER, pandapower and PowerModels run one solver and report its
+      failure. Gurobi's and CPLEX's concurrent methods run barrier and simplex together, and
+      take the first to finish. Knitro has a mode that runs several algorithms. A sequential
+      retry is the simplest of these, and costs nothing where the first solver converges.
+
+      **Decisions** (decided with the maintainer, 2026-12-24):
+      - [x] **Whether it's on by default.** Decided: on, as `IdenticalGenerators::Tied` and
+            `SwitchedShunts::Continuous` were, with `None` the opt-out. A solve MIPS fails
+            returns the predictor-corrector method's result instead. Converged results don't
+            change, but failures do, so the 72-case snapshot's failed cases change. Off, with
+            the default MATPOWER's, failures included, and the surveys and the `scopf` module
+            turning it on, was the alternative.
+      - [x] **The option's shape.** Decided: `fallback: Option<OpfSolver>` on `AcOpfOptions`
+            and `DcOpfOptions`, `Some` of the `mehrotra()` preset's solver by default. It takes
+            any solver, so either order can be set, and the `scopf` module can put the
+            predictor-corrector method first. An enum naming the fall-back, fixed to one order
+            and one configuration, was the alternative.
+      - [x] **How the fall-back starts.** Decided: always cold, whatever the first solve's
+            start, since the predictor-corrector method's warm starts fail where cold ones
+            converge. That also covers a warm start that fails, part of
+            `OptimizationChecklist.md`'s warm-start fall-back. The same start as the first
+            solve's was the alternative.
+      - [x] **How the solution reports it.** Decided: a field on `AcOpfSolution` and
+            `DcOpfSolution` holding the first attempt's `Solution` (its status, iterations and
+            history), `None` when no fall-back ran, with `solver` the result's own. Possible
+            without a break since the solutions are `#[non_exhaustive]` (0.6.0).
+            `solver.history`'s variant alone, which says which solver ran but drops the failed
+            attempt, was the alternative.
+
+      **Settled by the scope:** a refused problem (an `Err`) isn't retried, only a solve that
+      ends without converging (`MaxIterations` or `NumericalFailure`). The `mehrotra()` presets
+      have no fall-back (`None`), so their results stay what the earlier surveys record, and
+      the GO survey's diagnosis still reruns the predictor-corrector method alone. The batch, outage and
+      warm-start entry points get it through their options. A warm start that converges
+      slowly isn't caught: that's still `OptimizationChecklist.md`'s warm-start fall-back,
+      which this covers only for a warm start that fails.
+
+      **Items** (after the decisions):
+      - [x] **The option** in both OPFs' options: `fallback: Option<OpfSolver>`, `Some` of the
+            `mehrotra()` preset's solver in `Default` and `None` in `mehrotra()`, with the
+            module and field docs.
+      - [x] **The retry:** `opf::solve_with_fallback`, shared by `AcOpfModel::solve_from` and
+            `DcOpfModel::solve_from`, after the first solve and before the results are read onto
+            the case's tables. A refusal by either solver is returned, since only options out of
+            range or inputs of the wrong shape are refused.
+      - [x] **The report:** `first_attempt: Option<Solution>` on both solutions. `solver`,
+            `status`, `iterations` and every result are the fall-back's when it ran.
+      - [x] **Tests** (`tests/opf_fallback_test.rs`): the defaults; a converged solve equal with
+            and without the fall-back, bit for bit; a solve forced to fail (MIPS with `max_it`
+            2) returning the preset's own cold solve, bit for bit, with the first attempt kept,
+            and the failure as before without the fall-back; a failed warm start falling back
+            cold, which fails with the fall-back started warm instead; a refusal not retried, a
+            refusing fall-back reported, and one never needed never run; either order; and DC.
+            Two existing tests read MIPS's start by stopping it at once, which the fall-back
+            would finish (`opf_outage_test`, `opf_warm_test`), so they turn it off.
+      - [x] **The tools that measure a named solver** turn it off: `opf_survey`, `opf_batch`,
+            `opf_sequence` and `profile_pf`, so their runs stay comparable with the earlier
+            records, and the 72-case snapshot, which `opf_survey` makes, is unchanged.
+      - [x] **The C interface:** `ybus_{ac,dc}_opf_options_set_fallback` and `_get_fallback`,
+            by solver code or `YBUS_OPF_NO_FALLBACK`, each code at that OPF's settings for it;
+            `ybus_{ac,dc}_opf_solution_solver`, the solver that produced the result; and
+            `ybus_{ac,dc}_opf_solution_first_attempt`, whether it fell back, with the first
+            attempt's status and iterations. New functions, as the ABI policy has it, in
+            `symbols.txt`, with C tests. The DC test of a solve stopped after one iteration turns
+            the fall-back off.
+      - [x] **The survey's tool** (`go_survey`): a `_fallback` column per solve, empty unless the
+            OPF fell back, and then MIPS's outcome and iterations (such as
+            `numerical failure/111`). The diagnosis's predictor-corrector rerun stays, for solves
+            that fail both. Tried on bundle 2's Offline Network 07 scenario 1 and bundle 1's
+            Real-Time Network 10 scenario 2: each AC base now converges by the fall-back, and the
+            latter's contingency base too.
+      - [x] **The CHANGELOG** for 0.6.0: Added (the option and the report), and Changed (a
+            solve MIPS fails now returns the predictor-corrector method's result by default).
+
+      Then the survey runs again, under the bar above, with the number of fall-backs recorded
+      per network. **Done (2026-12-24):** the bar met (the survey item above).
 
 **Left out:** the C interface (FFI phase F7 can expose the list and the solution's values).
 

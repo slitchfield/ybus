@@ -355,7 +355,7 @@ fn same(a: f64, b: f64) -> bool {
 }
 
 /// MIPS stopped at its start (`max_it` 0), with a negligible shift: its reported results are
-///   the mapped start's, by case row
+///   the mapped start's, by case row. Its options need no fall-back, which would finish it.
 fn at_start(mut solver: OpfSolver) -> OpfSolver {
     if let OpfSolver::Mips(ref mut options) = solver {
         (options.warm_shift, options.max_it) = (1e-12, 0);
@@ -388,8 +388,10 @@ fn the_mapped_values_land_on_their_own_rows() {
         dc_case.branch[heaviest].rate_a_mva = 0.95 * flows[heaviest].abs();
         let mut dc_options = DcOpfOptions::default();
         dc_options.solver = at_start(dc_options.solver);
+        dc_options.fallback = None;
         let mut ac_options = AcOpfOptions::default();
         ac_options.solver = at_start(ac_options.solver);
+        ac_options.fallback = None;
         let dc_base = DcOpfModel::new(&dc_case).unwrap();
         let dc = dc_base.solve(&dc_case, &DcOpfOptions::default()).unwrap();
         let ac_base = AcOpfModel::new(&base).unwrap();

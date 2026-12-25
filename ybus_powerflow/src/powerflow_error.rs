@@ -126,6 +126,13 @@ pub enum PowerflowError {
         /// `to_label`).
         field: &'static str,
     },
+    /// A model was asked to solve with options that change its structure from the options it
+    /// was built for, such as the AC OPF's
+    /// [`SwitchedShunts`](crate::opf::SwitchedShunts). Build a model with the options instead.
+    OptionsMismatch {
+        /// The option that differs (`switched_shunts`).
+        option: &'static str,
+    },
     /// Enforcing reactive power limits found every remaining generator at a REF or PV bus past
     /// its limit, all the same way, so no bus is left to hold a voltage (MATPOWER's "INFEASIBLE
     /// PROBLEM").
@@ -284,6 +291,11 @@ impl fmt::Display for PowerflowError {
                 f,
                 "the model was built for a case whose {table} row {row} has a different \
                  {field}; a changed network needs a new model"
+            ),
+            PowerflowError::OptionsMismatch { option } => write!(
+                f,
+                "the model was built for a different {option} option; build a model with these \
+                 options"
             ),
             PowerflowError::ReactiveLimitsInfeasible { generators } => write!(
                 f,

@@ -833,6 +833,7 @@ fn build_case(mut fields: HashMap<String, Field>) -> Result<Case, PowerflowError
         branch,
         gencost,
         busnames,
+        switched_shunt: Vec::new(),
     })
 }
 

@@ -43,10 +43,13 @@ use ybus_powerflow::opf::{LineSearch, OpfSolver, OpfStart};
 const HEADER: &str = "case,model,solver,line_search,batch,start,threads,solves,converged,\
                       serial_ms,parallel_ms,speedup,bit_for_bit";
 
-/// The AC OPF's options: MIPS's, or the predictor-corrector method's with `line_search`
+/// The AC OPF's options: MIPS's, or the predictor-corrector method's with `line_search`, each
+/// alone, without the fall-back, as the earlier records ran
 fn ac_options(mehrotra: bool, line_search: LineSearch) -> AcOpfOptions {
     if !mehrotra {
-        return AcOpfOptions::default();
+        let mut options = AcOpfOptions::default();
+        options.fallback = None;
+        return options;
     }
     let mut options = AcOpfOptions::mehrotra();
     if let OpfSolver::Mehrotra(m) = &mut options.solver {
@@ -58,7 +61,9 @@ fn ac_options(mehrotra: bool, line_search: LineSearch) -> AcOpfOptions {
 /// The DC OPF's options, as `ac_options`
 fn dc_options(mehrotra: bool, line_search: LineSearch) -> DcOpfOptions {
     if !mehrotra {
-        return DcOpfOptions::default();
+        let mut options = DcOpfOptions::default();
+        options.fallback = None;
+        return options;
     }
     let mut options = DcOpfOptions::mehrotra();
     if let OpfSolver::Mehrotra(m) = &mut options.solver {

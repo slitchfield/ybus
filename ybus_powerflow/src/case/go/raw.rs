@@ -250,7 +250,8 @@ impl RawSwitchedShunt {
     ///
     /// The range is taken as Challenge 1 defines it, so it can be continuous where PSS/E's
     /// steps aren't. [`binit_mvar`](RawSwitchedShunt::binit_mvar) can lie outside it, and
-    /// [`RawCase::to_case`] keeps BINIT as given.
+    /// [`RawCase::to_case`] keeps BINIT as given, as the
+    /// [`SwitchedShunt`](crate::case::SwitchedShunt)'s setting.
     pub fn susceptance_range_mvar(&self) -> (f64, f64) {
         self.blocks
             .iter()

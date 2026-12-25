@@ -119,15 +119,18 @@ fn run(workload: &str, path: &Path) -> Result<(), String> {
                     .solver
                     .with_kkt_factorization(KktFactorization::Ldlt);
             }
+            // The named solver's work alone, without the fall-back
+            options.fallback = None;
             dc_opf_with_options(&case, &options).map_err(|err| err.to_string())?;
             Ok(())
         }
         "acopf" | "acopf-mehrotra" => {
-            let options = if workload == "acopf" {
+            let mut options = if workload == "acopf" {
                 AcOpfOptions::default()
             } else {
                 AcOpfOptions::mehrotra()
             };
+            options.fallback = None;
             ac_opf_with_options(&case, &options).map_err(|err| err.to_string())?;
             Ok(())
         }

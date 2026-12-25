@@ -1,7 +1,8 @@
 //! Reads one GO Challenge 1 scenario and solves its optimal power flows, for the survey of every
-//! scenario that `scripts/benchmark-go.sh` runs (`docs/GoParserChecklist.md`, phase G5, judged
-//! by the bar written there before it ran). The script runs this once per scenario, each in its
-//! own process, so that it can limit time and memory and record peak memory.
+//! scenario that `scripts/benchmark-go.sh` runs (`docs/GoParserChecklist.md`, phase G5, and
+//! `docs/ScopfChecklist.md`, phase S1, each judged by the bar written there before it ran). The
+//! script runs this once per scenario, each in its own process, so that it can limit time and
+//! memory and record peak memory.
 //!
 //! Usage: `go_survey <scenario-dir> <data-dir>`, or `go_survey --header`. `<data-dir>` is the
 //! folder the bundles are in, such as `testdata/go-c1`; the scenario's path below it names it.
@@ -10,10 +11,12 @@
 //! 1. **Reading:** `GoInstance::from_scenario_dir`, timed, and the scenario's sizes.
 //! 2. **The DC OPF** of the base case, `GoInstance::case`, with `DcOpfOptions::default()`.
 //! 3. **The AC OPF** of the base case with `AcOpfOptions::default()`, from MATPOWER's starting
-//!    point. If it fails, it's solved again with each relaxation alone, then all four (see
-//!    `Relaxation`), and with `AcOpfOptions::mehrotra()` on the unrelaxed case. It's a solver
-//!    failure only if none of those converges: the relaxations interact, so all four can fail
-//!    where one alone converges.
+//!    point, its switched shunts variables. If it fails, it's solved again with each
+//!    relaxation alone, then all three (see `Relaxation`), and on the unrelaxed case with the
+//!    switched shunts held at their settings (`SwitchedShunts::Fixed`), and with
+//!    `AcOpfOptions::mehrotra()`. It's a solver failure only if none of those converges: the
+//!    relaxations interact, so all three can fail where one alone converges. (Until S1, a
+//!    fourth relaxation made each switched shunt a zero-cost generator.)
 //! 4. **One contingency,** the first in `case.con` with an event, on
 //!    `GoInstance::contingency_case`: its base solved cold, then the outage on its own model,
 //!    warm from the base mapped onto it if the base converged, and cold otherwise. These are
@@ -35,12 +38,12 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use ybus_powerflow::case::go::{ContingencyEvent, GoInstance};
-use ybus_powerflow::case::{Case, Gen, GenCost};
+use ybus_powerflow::case::{BusType, Case};
 use ybus_powerflow::opf::ac::{AcOpfModel, AcOpfOptions, AcOpfSolution};
 use ybus_powerflow::opf::batch::OpfOutage;
 use ybus_powerflow::opf::dc::{dc_opf_with_options, DcOpfOptions};
 use ybus_powerflow::opf::ties::{identical_generators, marginal_ties, OpfModel};
-use ybus_powerflow::opf::{IdenticalGenerators, OpfStart, Status};
+use ybus_powerflow::opf::{IdenticalGenerators, OpfStart, Solution, Status, SwitchedShunts};
 
 /// The columns.
 ///
@@ -52,13 +55,23 @@ use ybus_powerflow::opf::{IdenticalGenerators, OpfStart, Status};
 ///   `error: ` and the error), `_objective` ($/h; empty for an error), `_iterations` and `_ms`;
 ///   and for the DC OPF, the AC OPF, and the contingency's two solves, `_marginal_tie_units`,
 ///   the tie analysis of a failed solve's point (`marginal_ties`, by network for DC and by
-///   bus for AC), empty where it converged or returned an error.
+///   bus for AC), empty where it converged or returned an error; and `_fallback`, empty unless
+///   MIPS ended without converging and the OPF fell back to the predictor-corrector method
+///   (`AcOpfOptions::fallback`, on by default, `docs/ScopfChecklist.md` S1), when it's MIPS's
+///   outcome and iterations, such as `max iterations/150`: the solve's other columns are then
+///   the fall-back's, with `_ms` the two together.
 /// - `ac_dc_ratio`: the AC objective over the DC one, where both converged.
+/// - **The switched shunts** (`docs/ScopfChecklist.md`, S1's bar, item 7): the base case's
+///   switched shunt variables (`shunt_variables`: in service at a bus that isn't isolated),
+///   how many of them have a BINIT outside their range (`shunts_binit_outside`), and how many
+///   ended at a limit of their range (`ac_shunts_at_limit`, within `AT_LIMIT_MVAR`, ranges
+///   narrower than that left out; empty for an error).
 /// - **The AC diagnosis,** empty where the AC OPF converged: the outcome with reactive limits
-///   removed (`ac_reactive`), switched shunts continuous (`ac_shunts`), ratings removed
-///   (`ac_ratings`), voltage limits widened (`ac_voltage`) and all four (`ac_all`), the
-///   outcome with the predictor-corrector (`ac_mehrotra`), and `ac_solver_failure`, `true` if
-///   none of those converged.
+///   widened (`ac_reactive`), ratings removed (`ac_ratings`), voltage limits widened
+///   (`ac_voltage`) and all three (`ac_all`), with the switched shunts held at their settings
+///   (`ac_fixed`, `SwitchedShunts::Fixed`), each with the default fall-back, and with the
+///   predictor-corrector alone (`ac_mehrotra`, which repeats the fall-back's solve), and
+///   `ac_solver_failure`, `true` if none of those converged.
 /// - **The contingency:** its `ctg_label` and `ctg_element` (`branch <from>-<to>-<circuit>` or
 ///   `generator <bus>-<id>`), its base's solve (`ctg_base_`), whether the outage started warm
 ///   (`ctg_warm`), and the outage's solve (`ctg_`); then, where the outage started warm and
@@ -68,18 +81,20 @@ use ybus_powerflow::opf::{IdenticalGenerators, OpfStart, Status};
 ///   for the base case, a run converging when both its solves do.
 const HEADER: &str = "bundle,part,network,scenario,buses,loads,fixed_shunts,generators,lines,\
                       transformers,switched_shunts,contingencies,read_ms,tie_groups,tie_units,\
-                      dc_outcome,dc_objective,dc_iterations,dc_ms,dc_marginal_tie_units,\
+                      dc_outcome,dc_objective,dc_iterations,dc_ms,dc_marginal_tie_units,dc_fallback,\
                       ac_outcome,ac_objective,ac_iterations,ac_ms,ac_marginal_tie_units,\
-                      ac_dc_ratio,\
-                      ac_reactive,ac_shunts,ac_ratings,ac_voltage,ac_all,ac_mehrotra,\
+                      ac_fallback,\
+                      ac_dc_ratio,shunt_variables,shunts_binit_outside,ac_shunts_at_limit,\
+                      ac_reactive,ac_ratings,ac_voltage,ac_all,ac_fixed,ac_mehrotra,\
                       ac_solver_failure,\
                       ctg_label,ctg_element,\
                       ctg_base_outcome,ctg_base_objective,ctg_base_iterations,ctg_base_ms,\
-                      ctg_base_marginal_tie_units,\
+                      ctg_base_marginal_tie_units,ctg_base_fallback,\
                       ctg_warm,ctg_outcome,ctg_objective,ctg_iterations,ctg_ms,\
-                      ctg_marginal_tie_units,\
+                      ctg_marginal_tie_units,ctg_fallback,\
                       ctg_cold_outcome,ctg_cold_objective,ctg_cold_iterations,ctg_cold_ms,\
-                      ctg_reactive,ctg_shunts,ctg_ratings,ctg_voltage,ctg_all,ctg_mehrotra,\
+                      ctg_cold_fallback,\
+                      ctg_reactive,ctg_ratings,ctg_voltage,ctg_all,ctg_fixed,ctg_mehrotra,\
                       ctg_solver_failure";
 
 /// A model difference relaxed to diagnose a failed AC OPF (the bar's item 5).
@@ -90,24 +105,20 @@ enum Relaxation {
     /// between them undetermined and the KKT system singular, where a finite bound's barrier
     /// term fixes it
     Reactive,
-    /// Each in-service switched shunt a zero-cost generator at its bus, with PG fixed at 0 and
-    /// QG in its C.9 range (MVAr at 1 p.u.), its BINIT taken out of the bus's BS
-    Shunts,
     /// Every branch's `rate_a_mva` 0, which MATPOWER reads as no limit
     Ratings,
     /// Every bus's voltage limits [0.5, 1.5] p.u.
     Voltage,
 }
 
-const RELAXATIONS: [Relaxation; 4] = [
+const RELAXATIONS: [Relaxation; 3] = [
     Relaxation::Reactive,
-    Relaxation::Shunts,
     Relaxation::Ratings,
     Relaxation::Voltage,
 ];
 
-/// `case`, one of `instance`'s cases (its rows are `instance.raw`'s), with `relaxations` applied
-fn relaxed(case: &Case, instance: &GoInstance, relaxations: &[Relaxation]) -> Case {
+/// `case` with `relaxations` applied
+fn relaxed(case: &Case, relaxations: &[Relaxation]) -> Case {
     let mut case = case.clone();
     for relaxation in relaxations {
         match relaxation {
@@ -115,46 +126,6 @@ fn relaxed(case: &Case, instance: &GoInstance, relaxations: &[Relaxation]) -> Ca
                 for generator in &mut case.generator {
                     generator.qmin_mvar = -9999.0;
                     generator.qmax_mvar = 9999.0;
-                }
-            }
-            Relaxation::Shunts => {
-                for shunt in instance.raw.switched_shunts.iter().filter(|s| s.status) {
-                    let row = instance
-                        .keys
-                        .bus_row(shunt.bus_label)
-                        .expect("to_case checked every switched shunt's bus");
-                    case.bus[row].bs_mvar -= shunt.binit_mvar;
-                    let (qmin_mvar, qmax_mvar) = shunt.susceptance_range_mvar();
-                    case.generator.push(Gen {
-                        bus_label: shunt.bus_label,
-                        pg_mw: 0.0,
-                        qg_mvar: shunt.binit_mvar.clamp(qmin_mvar, qmax_mvar),
-                        qmax_mvar,
-                        qmin_mvar,
-                        vg_pu: case.bus[row].vm_pu,
-                        mbase_mva: case.base_mva,
-                        status: true,
-                        pmax_mw: 0.0,
-                        pmin_mw: 0.0,
-                        pc1_mw: 0.0,
-                        pc2_mw: 0.0,
-                        qc1min_mvar: 0.0,
-                        qc1max_mvar: 0.0,
-                        qc2min_mvar: 0.0,
-                        qc2max_mvar: 0.0,
-                        ramp_agc_mw_per_min: 0.0,
-                        ramp_10_mw: 0.0,
-                        ramp_30_mw: 0.0,
-                        ramp_q_mvar_per_min: 0.0,
-                        apf: 0.0,
-                    });
-                    if let Some(gencost) = &mut case.gencost {
-                        gencost.push(GenCost::Polynomial {
-                            startup: 0.0,
-                            shutdown: 0.0,
-                            coeffs: vec![0.0, 0.0],
-                        });
-                    }
                 }
             }
             Relaxation::Ratings => {
@@ -181,18 +152,25 @@ struct Solve {
     ms: f64,
     /// The tie analysis's units at a failed solve's point
     marginal_tie_units: Option<usize>,
+    /// MIPS's outcome and iterations, where it failed and the OPF fell back
+    fallback: Option<(Status, usize)>,
 }
 
+/// A solve's status, objective and iterations, and the first attempt's status and iterations
+/// where the OPF fell back
+type Summary = (Status, f64, usize, Option<(Status, usize)>);
+
 impl Solve {
-    fn new<E: fmt::Display>(result: &Result<(Status, f64, usize), E>, start: Instant) -> Solve {
+    fn new<E: fmt::Display>(result: &Result<Summary, E>, start: Instant) -> Solve {
         let ms = start.elapsed().as_secs_f64() * 1e3;
         match result {
-            Ok((status, objective, iterations)) => Solve {
+            Ok((status, objective, iterations, fallback)) => Solve {
                 outcome: status_name(*status).to_string(),
                 objective: Some(*objective),
                 iterations: Some(*iterations),
                 ms,
                 marginal_tie_units: None,
+                fallback: *fallback,
             },
             Err(err) => Solve {
                 outcome: format!("error: {}", csv_text(&err.to_string())),
@@ -200,6 +178,7 @@ impl Solve {
                 iterations: None,
                 ms,
                 marginal_tie_units: None,
+                fallback: None,
             },
         }
     }
@@ -218,10 +197,21 @@ impl Solve {
         self
     }
 
-    /// The tie analysis's column
+    /// The tie analysis's and the fall-back's columns
     fn ties_column(&self) -> String {
-        self.marginal_tie_units
-            .map_or(String::new(), |units| units.to_string())
+        format!(
+            "{},{}",
+            self.marginal_tie_units
+                .map_or(String::new(), |units| units.to_string()),
+            self.fallback_column()
+        )
+    }
+
+    /// The fall-back's column: MIPS's outcome and iterations, where the OPF fell back
+    fn fallback_column(&self) -> String {
+        self.fallback.map_or(String::new(), |(status, iterations)| {
+            format!("{}/{iterations}", status_name(status))
+        })
     }
 
     fn columns(&self) -> String {
@@ -248,19 +238,60 @@ fn csv_text(text: &str) -> String {
     text.replace(',', ";").replace(['\n', '\r'], " ")
 }
 
-fn summary(solution: &AcOpfSolution) -> (Status, f64, usize) {
-    (solution.status, solution.objective, solution.iterations)
+fn summary(solution: &AcOpfSolution) -> Summary {
+    (
+        solution.status,
+        solution.objective,
+        solution.iterations,
+        first_attempt(solution.first_attempt.as_ref()),
+    )
 }
 
-/// The AC OPF of `case`, cold, timed from building its model
-fn ac(case: &Case, options: &AcOpfOptions) -> Solve {
+fn first_attempt(attempt: Option<&Solution>) -> Option<(Status, usize)> {
+    attempt.map(|attempt| (attempt.status, attempt.iterations))
+}
+
+/// How far from a limit a switched shunt counts as at it (MVAr): 1e-4 p.u. on a 100 MVA base,
+/// past an interior point's distance from a binding bound
+const AT_LIMIT_MVAR: f64 = 1e-2;
+
+/// The AC OPF of `case`, cold, timed from building its model, with the number of switched
+/// shunt variables that ended at a limit of a range wider than `AT_LIMIT_MVAR`, where it
+/// returned a solution
+fn ac(case: &Case, options: &AcOpfOptions) -> (Solve, Option<usize>) {
     let start = Instant::now();
-    let result = AcOpfModel::new(case).and_then(|model| model.solve(case, options));
-    Solve::new(&result.as_ref().map(summary), start).with_ties(
+    let result =
+        AcOpfModel::with_options(case, options).and_then(|model| model.solve(case, options));
+    let at_limit = result.as_ref().ok().map(|solution| {
+        variables(case)
+            .filter(|&row| {
+                let shunt = &case.switched_shunt[row];
+                let b = solution.switched_bs_mvar[row];
+                shunt.bmax_mvar - shunt.bmin_mvar > AT_LIMIT_MVAR
+                    && ((b - shunt.bmin_mvar).abs() <= AT_LIMIT_MVAR
+                        || (b - shunt.bmax_mvar).abs() <= AT_LIMIT_MVAR)
+            })
+            .count()
+    });
+    let solve = Solve::new(&result.as_ref().map(summary), start).with_ties(
         case,
         result.as_ref().ok().map(|s| s.pg_mw.as_slice()),
         OpfModel::Ac,
-    )
+    );
+    (solve, at_limit)
+}
+
+/// The switched shunts the AC OPF makes variables, by row: in service, at a bus that isn't
+/// isolated
+fn variables(case: &Case) -> impl Iterator<Item = usize> + '_ {
+    let rows = case.bus_indices();
+    (0..case.switched_shunt.len()).filter(move |&row| {
+        let shunt = &case.switched_shunt[row];
+        shunt.status
+            && rows
+                .get(&shunt.bus_label)
+                .is_some_and(|&bus| case.bus[bus].bus_type != BusType::Isolated)
+    })
 }
 
 /// A contingency on `case`: its base, cold, then `outage` on its own model, warm from the base
@@ -269,7 +300,7 @@ fn ac(case: &Case, options: &AcOpfOptions) -> Solve {
 /// solve's tie analysis.
 fn contingency(case: &Case, outage: &OpfOutage, options: &AcOpfOptions) -> (Solve, bool, Solve) {
     let start = Instant::now();
-    let base = AcOpfModel::new(case).and_then(|model| {
+    let base = AcOpfModel::with_options(case, options).and_then(|model| {
         let solution = model.solve(case, options)?;
         Ok((model, solution))
     });
@@ -290,7 +321,7 @@ fn contingency(case: &Case, outage: &OpfOutage, options: &AcOpfOptions) -> (Solv
         .map_err(ToString::to_string)
         .and_then(|changed| {
             let solve = || {
-                let own = AcOpfModel::new(changed)?;
+                let own = AcOpfModel::with_options(changed, options)?;
                 match previous {
                     Some((model, solution)) => {
                         let mapped = own.map_start(changed, model, case, &solution.solver)?;
@@ -321,20 +352,19 @@ fn cold_outage(case: &Case, outage: &OpfOutage, options: &AcOpfOptions) -> Solve
         .as_ref()
         .map_err(ToString::to_string)
         .and_then(|changed| {
-            AcOpfModel::new(changed)
+            AcOpfModel::with_options(changed, options)
                 .and_then(|model| model.solve(changed, options))
                 .map_err(|err| err.to_string())
         });
     Solve::new(&result.as_ref().map(summary), start)
 }
 
-/// The diagnosis columns: `solve` run on `case` with each relaxation alone, then all four, then
-/// with the predictor-corrector, and whether none converged; or empty columns if `failed` is
-/// false
+/// The diagnosis columns: `solve` run on `case` with each relaxation alone, then all three,
+/// then with the switched shunts held at their settings (`SwitchedShunts::Fixed`), then with
+/// the predictor-corrector, and whether none converged; or empty columns if `failed` is false
 fn diagnosis(
     failed: bool,
     case: &Case,
-    instance: &GoInstance,
     solve: impl Fn(&Case, &AcOpfOptions) -> (String, bool),
 ) -> String {
     if !failed {
@@ -343,9 +373,12 @@ fn diagnosis(
     let options = AcOpfOptions::default();
     let mut runs: Vec<(String, bool)> = RELAXATIONS
         .iter()
-        .map(|&relaxation| solve(&relaxed(case, instance, &[relaxation]), &options))
+        .map(|&relaxation| solve(&relaxed(case, &[relaxation]), &options))
         .collect();
-    runs.push(solve(&relaxed(case, instance, &RELAXATIONS), &options));
+    runs.push(solve(&relaxed(case, &RELAXATIONS), &options));
+    let mut fixed = AcOpfOptions::default();
+    fixed.switched_shunts = SwitchedShunts::Fixed;
+    runs.push(solve(case, &fixed));
     runs.push(solve(case, &AcOpfOptions::mehrotra()));
     let solver_failure = !runs.iter().any(|(_, converged)| *converged);
     let mut columns: Vec<String> = runs.into_iter().map(|(outcome, _)| outcome).collect();
@@ -417,9 +450,14 @@ fn run(scenario: &Path, data: &Path) -> Result<String, String> {
     let start = Instant::now();
     let dc_result = dc_opf_with_options(case, &DcOpfOptions::default());
     let dc = Solve::new(
-        &dc_result
-            .as_ref()
-            .map(|s| (s.status, s.objective, s.iterations)),
+        &dc_result.as_ref().map(|s| {
+            (
+                s.status,
+                s.objective,
+                s.iterations,
+                first_attempt(s.first_attempt.as_ref()),
+            )
+        }),
         start,
     )
     .with_ties(
@@ -430,7 +468,7 @@ fn run(scenario: &Path, data: &Path) -> Result<String, String> {
     row.push(dc.columns());
     row.push(dc.ties_column());
     let options = AcOpfOptions::default();
-    let ac_solve = ac(case, &options);
+    let (ac_solve, at_limit) = ac(case, &options);
     row.push(ac_solve.columns());
     row.push(ac_solve.ties_column());
     row.push(
@@ -443,16 +481,22 @@ fn run(scenario: &Path, data: &Path) -> Result<String, String> {
             _ => String::new(),
         },
     );
-    row.push(diagnosis(
-        !ac_solve.converged(),
-        case,
-        &instance,
-        |case, options| {
-            let solve = ac(case, options);
-            let converged = solve.converged();
-            (solve.outcome, converged)
-        },
-    ));
+    row.push(variables(case).count().to_string());
+    row.push(
+        variables(case)
+            .filter(|&row| {
+                let shunt = &case.switched_shunt[row];
+                shunt.bs_mvar < shunt.bmin_mvar || shunt.bs_mvar > shunt.bmax_mvar
+            })
+            .count()
+            .to_string(),
+    );
+    row.push(at_limit.map_or(String::new(), |count| count.to_string()));
+    row.push(diagnosis(!ac_solve.converged(), case, |case, options| {
+        let (solve, _) = ac(case, options);
+        let converged = solve.converged();
+        (solve.outcome, converged)
+    }));
 
     // The first contingency with an event, on the contingency case
     let first = instance
@@ -481,20 +525,16 @@ fn run(scenario: &Path, data: &Path) -> Result<String, String> {
     row.push(solve.columns());
     row.push(solve.ties_column());
     row.push(if warm && !solve.converged() {
-        cold_outage(&contingency_case, outage, &options).columns()
+        let cold = cold_outage(&contingency_case, outage, &options);
+        format!("{},{}", cold.columns(), cold.fallback_column())
     } else {
-        ",,,".to_string()
+        ",,,,".to_string()
     });
-    row.push(diagnosis(
-        failed,
-        &contingency_case,
-        &instance,
-        |case, options| {
-            let (base, _, solve) = contingency(case, outage, options);
-            let converged = base.converged() && solve.converged();
-            (format!("{} / {}", base.outcome, solve.outcome), converged)
-        },
-    ));
+    row.push(diagnosis(failed, &contingency_case, |case, options| {
+        let (base, _, solve) = contingency(case, outage, options);
+        let converged = base.converged() && solve.converged();
+        (format!("{} / {}", base.outcome, solve.outcome), converged)
+    }));
     Ok(row.join(","))
 }
 

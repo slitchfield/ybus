@@ -100,7 +100,8 @@ completed one that followed it: optimal power flow, interior-point solvers and a
 - [`docs/LongTermGoals.md`](docs/LongTermGoals.md) records the goals beyond these roadmaps, with
   coarse plans: foreign function interfaces to C, Python and Julia, benchmarks against other
   power flow libraries, security-constrained OPF, reading ARPA-E's SC-ACOPF data, a line search
-  for the predictor-corrector method, and KKT formulations a GPU solver can factor.
+  for the predictor-corrector method, KKT formulations a GPU solver can factor, and a robust
+  interior-point solver in Ipopt's style.
 - [`docs/FfiChecklist.md`](docs/FfiChecklist.md) is the roadmap for the first of those goals: a
   C interface to `ybus_powerflow`, then Python and Julia bindings.
 - [`docs/GoParserChecklist.md`](docs/GoParserChecklist.md) is the completed roadmap for goal 4:

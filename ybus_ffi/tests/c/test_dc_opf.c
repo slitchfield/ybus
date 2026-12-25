@@ -91,10 +91,11 @@ int main(void) {
     ybus_dc_opf_solution_free(solution);
     ybus_dc_opf_solution_free(NULL);
 
-    /* One iteration isn't enough: a solution still, whose status says so */
+    /* One iteration isn't enough: a solution still, whose status says so, with no fall-back */
     ybus_dc_opf_options *options = NULL;
     size_t iterations = 0;
     CHECK(ybus_dc_opf_options_new(YBUS_OPF_MIPS, &options) == YBUS_OK);
+    CHECK(ybus_dc_opf_options_set_fallback(options, YBUS_OPF_NO_FALLBACK) == YBUS_OK);
     CHECK(ybus_dc_opf_options_set_max_iterations(options, 1) == YBUS_OK);
     CHECK(ybus_dc_opf(three, options, &solution) == YBUS_OK);
     CHECK(ybus_dc_opf_solution_status(solution, &status) == YBUS_OK);
@@ -105,6 +106,43 @@ int main(void) {
 
     CHECK(ybus_dc_opf(NULL, NULL, &solution) == YBUS_ERROR_NULL_ARGUMENT);
     CHECK(strcmp(last_message(), "`case` is null") == 0 && solution == NULL);
+
+    /* A solve MIPS doesn't finish falls back to the predictor-corrector method, which reports the
+     * first attempt; without the fall-back the failure is returned */
+    ybus_dc_opf_options *failing = NULL;
+    ybus_opf_solver produced = 0;
+    bool fell_back = true;
+    ybus_opf_status first_status = 9;
+    size_t first_iterations = 0;
+    CHECK(ybus_dc_opf_options_new(YBUS_OPF_MIPS, &failing) == YBUS_OK);
+    CHECK(ybus_dc_opf(three, failing, &solution) == YBUS_OK);
+    CHECK(ybus_dc_opf_solution_solver(solution, &produced) == YBUS_OK);
+    CHECK(produced == YBUS_OPF_MIPS);
+    CHECK(ybus_dc_opf_solution_first_attempt(solution, &fell_back, &first_status,
+                                              &first_iterations) == YBUS_OK);
+    CHECK(!fell_back && first_status == 9 && first_iterations == 0);
+    ybus_dc_opf_solution_free(solution);
+    CHECK(ybus_dc_opf_options_set_max_iterations(failing, 2) == YBUS_OK);
+    CHECK(ybus_dc_opf(three, failing, &solution) == YBUS_OK);
+    CHECK(ybus_dc_opf_solution_status(solution, &status) == YBUS_OK);
+    CHECK(status == YBUS_OPF_CONVERGED);
+    CHECK(ybus_dc_opf_solution_solver(solution, &produced) == YBUS_OK);
+    CHECK(produced == YBUS_OPF_MEHROTRA);
+    CHECK(ybus_dc_opf_solution_first_attempt(solution, &fell_back, &first_status,
+                                              &first_iterations) == YBUS_OK);
+    CHECK(fell_back && first_status == YBUS_OPF_MAX_ITERATIONS && first_iterations == 2);
+    ybus_dc_opf_solution_free(solution);
+    CHECK(ybus_dc_opf_options_set_fallback(failing, YBUS_OPF_NO_FALLBACK) == YBUS_OK);
+    CHECK(ybus_dc_opf(three, failing, &solution) == YBUS_OK);
+    CHECK(ybus_dc_opf_solution_status(solution, &status) == YBUS_OK);
+    CHECK(status == YBUS_OPF_MAX_ITERATIONS);
+    CHECK(ybus_dc_opf_solution_first_attempt(solution, &fell_back, &first_status,
+                                              &first_iterations) == YBUS_OK);
+    CHECK(!fell_back);
+    CHECK(ybus_dc_opf_solution_first_attempt(solution, NULL, &first_status,
+                                              &first_iterations) == YBUS_ERROR_NULL_ARGUMENT);
+    ybus_dc_opf_solution_free(solution);
+    ybus_dc_opf_options_free(failing);
     ybus_case_free(three);
 
     case14();
