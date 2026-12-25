@@ -1,0 +1,205 @@
+//! Toward the security-constrained optimal power flow of the GO Competition's Challenge 1
+//! (goal 3, `docs/ScopfChecklist.md`): a base case dispatch, and each contingency's response
+//! to it, scored as the competition scored them.
+//!
+//! So far, the solutions the competition's evaluator scores ([`ScopfSolution`]), as its
+//! `solution1.txt` and `solution2.txt` hold them (the formulation's Appendix E): each bus's
+//! voltage and switched shunt susceptance, and each generator's output, in the base case and in
+//! each contingency, with the contingency's real power change `Δ_k`. Read a
+//! [`GoInstance`] for the problem, with [`crate::case::go`].
+//!
+//! [`solution_files`] reads and writes the two files ([`ScopfSolution::read_files`],
+//! [`ScopfSolution::write_files`]).
+//!
+//! Solutions are in the files' units (MW, MVAr, degrees and per unit), indexed by the
+//! instance's rows: bus row `i` is `instance.raw.buses[i]`, generator row `k` is
+//! `instance.case.generator[k]`, and contingency `c` is
+//! `instance.contingencies.contingencies[c]`.
+
+pub mod solution_files;
+
+use crate::case::go::GoInstance;
+use crate::opf::ac::AcOpfSolution;
+use crate::powerflow_error::PowerflowError;
+
+/// One state of the network in a solution: the base case's, or a contingency's.
+///
+/// Every bus and every generator has an entry, in or out of service, as the solution files
+/// list them.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct OperatingPoint {
+    /// Each bus's voltage magnitude (p.u.)
+    pub vm_pu: Vec<f64>,
+    /// Each bus's voltage angle (degrees)
+    pub va_deg: Vec<f64>,
+    /// Each bus's switched shunt susceptance, as the MVAr it injects at 1.0 p.u. voltage, 0.0
+    /// where the bus has none. Held by bus, as the solution files and the competition's
+    /// evaluator hold it: a GO case has at most one switched shunt per bus.
+    pub bs_mvar: Vec<f64>,
+    /// Each generator's real power output (MW). In a contingency the evaluator recomputes it
+    /// from `Δ_k` (the formulation's equation 86), whatever is given here.
+    pub pg_mw: Vec<f64>,
+    /// Each generator's reactive power output (MVAr)
+    pub qg_mvar: Vec<f64>,
+}
+
+impl OperatingPoint {
+    /// A point with every value 0.0, for `buses` buses and `generators` generators, to fill
+    /// in.
+    pub fn new(buses: usize, generators: usize) -> OperatingPoint {
+        OperatingPoint {
+            vm_pu: vec![0.0; buses],
+            va_deg: vec![0.0; buses],
+            bs_mvar: vec![0.0; buses],
+            pg_mw: vec![0.0; generators],
+            qg_mvar: vec![0.0; generators],
+        }
+    }
+
+    /// The point an AC OPF of `instance`'s case reached, such as
+    /// [`ac_opf`](crate::opf::ac::ac_opf)`(&instance.case)`: its voltages, its outputs, and
+    /// each switched shunt's susceptance at its bus. Out-of-service generators and shunts
+    /// report 0.0, as the OPF reports them.
+    ///
+    /// # Errors
+    ///
+    /// [`PowerflowError::SolutionMismatch`] if `solution`'s tables don't fit the instance's
+    /// case.
+    pub fn from_ac_opf(
+        instance: &GoInstance,
+        solution: &AcOpfSolution,
+    ) -> Result<OperatingPoint, PowerflowError> {
+        let case = &instance.case;
+        let buses = case.bus.len();
+        let generators = case.generator.len();
+        for (what, expected, found) in [
+            ("AC OPF vm_pu", buses, solution.vm_pu.len()),
+            ("AC OPF va_deg", buses, solution.va_deg.len()),
+            ("AC OPF pg_mw", generators, solution.pg_mw.len()),
+            ("AC OPF qg_mvar", generators, solution.qg_mvar.len()),
+            (
+                "AC OPF switched_bs_mvar",
+                case.switched_shunt.len(),
+                solution.switched_bs_mvar.len(),
+            ),
+        ] {
+            mismatch(|| what.to_string(), expected, found)?;
+        }
+        let rows = case.bus_indices();
+        let mut bs_mvar = vec![0.0; buses];
+        for (shunt, &b) in case.switched_shunt.iter().zip(&solution.switched_bs_mvar) {
+            // Case::validate checks each shunt's bus, and to_case allows one per bus
+            bs_mvar[rows[&shunt.bus_label]] += b;
+        }
+        Ok(OperatingPoint {
+            vm_pu: solution.vm_pu.clone(),
+            va_deg: solution.va_deg.clone(),
+            bs_mvar,
+            pg_mw: solution.pg_mw.clone(),
+            qg_mvar: solution.qg_mvar.clone(),
+        })
+    }
+
+    /// Checks each table's length against `buses` and `generators`, naming the tables the base
+    /// case's (`contingency` 0) or contingency `contingency`'s, counting from 1.
+    fn check(
+        &self,
+        contingency: usize,
+        buses: usize,
+        generators: usize,
+    ) -> Result<(), PowerflowError> {
+        let name = || match contingency {
+            0 => "base case".to_string(),
+            c => format!("contingency {c}'s"),
+        };
+        for (table, expected, found) in [
+            ("vm_pu", buses, self.vm_pu.len()),
+            ("va_deg", buses, self.va_deg.len()),
+            ("bs_mvar", buses, self.bs_mvar.len()),
+            ("pg_mw", generators, self.pg_mw.len()),
+            ("qg_mvar", generators, self.qg_mvar.len()),
+        ] {
+            mismatch(|| format!("{} {table}", name()), expected, found)?;
+        }
+        Ok(())
+    }
+}
+
+/// One contingency's response, as `solution2.txt` gives it for the contingency.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ContingencySolution {
+    /// The network's state after the contingency
+    pub point: OperatingPoint,
+    /// The real power change `Δ_k` (MW) that the participating generators share in proportion
+    /// to their participation factors (the formulation's equations 84 to 86)
+    pub delta_mw: f64,
+}
+
+impl ContingencySolution {
+    /// The response with state `point` and real power change `delta_mw`.
+    pub fn new(point: OperatingPoint, delta_mw: f64) -> ContingencySolution {
+        ContingencySolution { point, delta_mw }
+    }
+}
+
+/// A solution of a GO Challenge 1 instance: the base case, and one response per contingency,
+/// in the instance's order, as `solution1.txt` and `solution2.txt` hold them.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ScopfSolution {
+    /// The base case
+    pub base: OperatingPoint,
+    /// Each contingency's response, by contingency
+    pub contingencies: Vec<ContingencySolution>,
+}
+
+impl ScopfSolution {
+    /// The solution with base case `base` and responses `contingencies`.
+    pub fn new(base: OperatingPoint, contingencies: Vec<ContingencySolution>) -> ScopfSolution {
+        ScopfSolution {
+            base,
+            contingencies,
+        }
+    }
+
+    /// Checks that the solution fits `instance`: a response per contingency, and in the base
+    /// case and each response, an entry per bus and per generator.
+    ///
+    /// # Errors
+    ///
+    /// [`PowerflowError::SolutionMismatch`] naming the first table that doesn't fit, such as
+    /// `contingency 3's pg_mw` (counting from 1, as the instance's files do).
+    pub fn check(&self, instance: &GoInstance) -> Result<(), PowerflowError> {
+        let buses = instance.case.bus.len();
+        let generators = instance.case.generator.len();
+        mismatch(
+            || "contingencies".to_string(),
+            instance.contingencies.contingencies.len(),
+            self.contingencies.len(),
+        )?;
+        self.base.check(0, buses, generators)?;
+        for (c, response) in self.contingencies.iter().enumerate() {
+            response.point.check(c + 1, buses, generators)?;
+        }
+        Ok(())
+    }
+}
+
+/// [`PowerflowError::SolutionMismatch`], naming the table `what()`, if `found` isn't `expected`
+fn mismatch(
+    what: impl FnOnce() -> String,
+    expected: usize,
+    found: usize,
+) -> Result<(), PowerflowError> {
+    if found == expected {
+        Ok(())
+    } else {
+        Err(PowerflowError::SolutionMismatch {
+            what: what(),
+            expected,
+            found,
+        })
+    }
+}

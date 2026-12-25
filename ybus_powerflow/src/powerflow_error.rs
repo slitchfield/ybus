@@ -10,7 +10,7 @@ use crate::case::go::GoFile;
 #[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub enum PowerflowError {
-    /// A case file couldn't be read.
+    /// A case file, or a solution file ([`crate::scopf::solution_files`]), couldn't be read.
     NoCaseFile {
         /// The path that was tried.
         bad_path: PathBuf,
@@ -132,6 +132,24 @@ pub enum PowerflowError {
     OptionsMismatch {
         /// The option that differs (`switched_shunts`).
         option: &'static str,
+    },
+    /// A solution file couldn't be written ([`crate::scopf::solution_files`]): the file
+    /// couldn't be created or written, or a value isn't finite, which the files can't hold.
+    WriteFailed {
+        /// What failed.
+        reason: String,
+    },
+    /// A SCOPF solution doesn't fit the GO instance it's for: one of its tables has a
+    /// different length from the instance's ([`ScopfSolution::check`]).
+    ///
+    /// [`ScopfSolution::check`]: crate::scopf::ScopfSolution::check
+    SolutionMismatch {
+        /// The table, such as `base case vm_pu`, `contingency 3's pg_mw` or `contingencies`
+        what: String,
+        /// The instance's length: its buses, generators or contingencies
+        expected: usize,
+        /// The solution's
+        found: usize,
     },
     /// Enforcing reactive power limits found every remaining generator at a REF or PV bus past
     /// its limit, all the same way, so no bus is left to hold a voltage (MATPOWER's "INFEASIBLE
@@ -296,6 +314,17 @@ impl fmt::Display for PowerflowError {
                 f,
                 "the model was built for a different {option} option; build a model with these \
                  options"
+            ),
+            PowerflowError::WriteFailed { reason } => {
+                write!(f, "the solution couldn't be written: {reason}")
+            }
+            PowerflowError::SolutionMismatch {
+                what,
+                expected,
+                found,
+            } => write!(
+                f,
+                "the solution's {what} has {found} entries, but the instance has {expected}"
             ),
             PowerflowError::ReactiveLimitsInfeasible { generators } => write!(
                 f,

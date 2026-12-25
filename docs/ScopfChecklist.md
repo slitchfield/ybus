@@ -7,8 +7,8 @@ Its reference is the GO Competition's Challenge 1 formulation, whose data goal 4
 in detail. The later phases are coarse, and each is planned with the maintainer when its turn
 comes. Each unchecked item of a planned phase is sized to be one commit.
 
-**Decision points** are marked **(Decision)**. Phase S0's and S1's are decided (2026-12-24);
-the rest are decided with the maintainer before the phase that needs each.
+**Decision points** are marked **(Decision)**. The decisions of phases S0, S1 and S2 are made
+(2026-12-24); the rest are decided with the maintainer before the phase that needs each.
 
 ## Goals
 
@@ -393,20 +393,151 @@ discrete switching for voltage control is a power flow control loop. Discrete st
 
 ## Phase S2: The evaluator
 
-Coarse. Our port of the competition's evaluation (F.1), so every later phase is judged as the
-competition judged it, before there's anything to judge.
-- **What it computes:** given a base case solution and each contingency's, it checks the
-  bounds to 1e-4, recomputes the flows, `p_gk` by projection (86) and the minimal slacks, checks
-  the reactive response (94, 95) to 1e-4, and gives feasibility and the objective (1).
-- **`c_slack`** by D.3's construction, as the scoring needs it.
-- **Reading and writing** `solution1.txt` and `solution2.txt` (E).
-- **Cross-checked** against the competition's own `evaluation.py`, as `GoInstance` was against
-  `data.py`: on our solutions, and on `c_slack`, which the competition's WorstCase code builds.
-- **(Decision)** Whether to fetch the competition's evaluation code into `testdata/`, as
-  MATPOWER is fetched, to run the cross-check in CI, or locally only, as `data.py` was. It's
-  public, `GOCompetition/Evaluation` (`evaluation.py`, with `data.py`) and
-  `GOCompetition/WorstCase` for `c_slack`, but neither showed a license file (2026-12-24), so
-  it can be run and fetched but not copied into the repository.
+Planned 2026-12-24. Our port of the competition's evaluation (F.1), so every later phase is
+judged as the competition judged it, before there's anything to judge.
+
+**What the competition's evaluator does** (`evaluation.py` in `GOCompetition/Evaluation`, at
+`6449d3c`, master's last commit, 2020-03-09, read 2026-12-24):
+- **No solve.** Given `solution1.txt` and `solution2.txt`, it works in per unit. In the base case
+  and each contingency in turn, it:
+  - recomputes the flows from the voltages, taps and shunts;
+  - takes each soft constraint's slack as its residual: a bus's power imbalance, or a branch's
+    excess over its rating;
+  - prices each slack in Table 50's three blocks (`eval_piecewise_linear_penalty`).
+- **The contingency's real power** is recomputed, overwriting the file's `p_gk`
+  (`eval_ctg_gen_pow_real`): `max(pmin, min(pmax, p_g + α_g·Δ_k))` for a participating
+  generator, the base output for the others, and 0 for one out of service.
+- **The PV/PQ conditions** are checked as `min(max(0, qmax − q_k), max(0, v − v_k))` and its
+  mirror (`eval_ctg_gen_pvpq_viol`).
+- **Infeasibility:** a solution is infeasible if a hard constraint is violated by more than
+  `hard_constr_tol`, 1e-4 p.u. (`eval_infeas`, `eval_ctg_infeas`). The hard constraints are
+  voltages, switched shunts, generator outputs and the PV/PQ conditions. Real power bounds
+  aren't checked in a contingency, since the projection enforces them.
+- **The objective** is the generator costs, plus δ times the base case's penalty, plus
+  (1 − δ) times the contingencies' mean penalty, with δ = 1/2.
+- **It needs numpy, scipy and pandas,** and reads the solution files with pandas's default
+  float converter.
+
+**`c_slack`'s solution** (`GOCompetition/WorstCase`'s `solver.py`, Python 2, read 2026-12-24):
+- each bus at the midpoint of the tighter of its normal and emergency voltage bounds, with
+  angle 0 and switched shunt susceptance 0, in the base case and every contingency;
+- each in-service generator at the midpoints of its real and reactive ranges;
+- `Δ_k = 0`.
+
+The voltages don't move between the base case and a contingency, so the PV/PQ conditions hold,
+and every hard constraint is met. Our port builds this solution itself and writes it out, so
+`evaluation.py` can score it directly, and WorstCase's Python 2 code needn't run.
+
+**Decisions** (decided with the maintainer, 2026-12-24):
+- [x] **How GO's code is used.** Decided: locally, in a virtual environment outside the
+      repository, as `data.py`'s cross-check was, with none of its code committed. Its output
+      numbers for the `c_slack` solutions (each scenario's objective, cost, penalties and
+      infeasibility) are committed as a small reference CSV, with attribution. A data-gated
+      test, which CI runs with `YBUS_REQUIRE_CASES=1`, then checks our port against them without
+      running GO's code. The alternatives were local only, with results recorded but no test,
+      and fetching and running it in CI, which would run code with no license there and need a
+      Python stack.
+- [x] **Which evaluator the port follows.** Decided: `evaluation.py`'s behaviour, since it scored
+      the competition and scores are only comparable if we match it. Each difference from the
+      formulation document found while porting is listed here. Following the document, with
+      `evaluation.py`'s differences listed as discrepancies, was the alternative.
+- [x] **Which solutions S2 evaluates.** Decided: two.
+      - `c_slack`'s solution, which the scoring needs anyway.
+      - A baseline: the AC OPF's base case, with each contingency holding the base case's
+        voltages, angles, shunts and reactive outputs, and `Δ_k = 0`. That scores all 240
+        scenarios now, and gives S4 a number to beat.
+
+      The alternatives were `c_slack` alone, and both plus GO's `examples/case2` as a fetched
+      fixture.
+- [x] **How wide the cross-check is.** Decided: two parts.
+      - All 240 scenarios on a trimmed contingency list: the first 20 in the file's order, plus
+        the first generator outage if none is among them. The trimmed lists are written to a
+        temporary copy of each scenario, which both evaluators read.
+      - One full scenario per network, 5 in all.
+
+      A full `solution2.txt` reaches about 21M lines (bundle 1's Offline Network 10, with
+      2,402 contingencies), and about 775M over all 240, too much for `evaluation.py`.
+      The alternatives were a sample of scenarios in full, and everything in full.
+
+**Settled by the scope:**
+- **Where it lives:** `scopf::evaluation`, with the files in `scopf::solution_files`, in the
+  `scopf` module S0 decided.
+- **What it's built on:** a `GoInstance`, reading what the `Case` doesn't keep from its
+  `RawCase`, such as whether a branch is a line or a transformer, both ratings, and each bus's
+  emergency voltage bounds.
+- **Units:** solutions are held in the files' units (MW, MVAr, degrees and p.u.) and indexed
+  by the instance's rows.
+- **The contingencies** are evaluated one at a time, serially. Doing them in parallel is
+  deferred to "Later", under performance.
+- **Scoring (F.2):** an infeasible solution scores `c_slack`; a feasible one scores
+  `min(c, c_slack)`.
+
+**Items:**
+- [x] **The solution types:** a base case solution (each bus's voltage, angle and switched
+      shunt susceptance, and each generator's outputs) and a contingency solution (the same,
+      with `Δ_k`). A `ScopfSolution` holds one base case and one solution per contingency in
+      the instance's order. A base case solution can be built from an `AcOpfSolution`.
+      - **Done:** `scopf::OperatingPoint`, `ContingencySolution` (`point`, `delta_mw`) and
+        `ScopfSolution` (`base`, `contingencies`), each `#[non_exhaustive]` with a `new`.
+        - **Switched shunts are held by bus** (`bs_mvar`, 0.0 where a bus has none), as the
+          files and `evaluation.py` hold them. A GO case has at most one per bus, and a value
+          at a bus without one has to be representable, since the evaluator scores it as a
+          violation.
+        - **`OperatingPoint::from_ac_opf`** moves each shunt's susceptance to its bus.
+        - **`ScopfSolution::check`** names the first table that doesn't fit, with the new
+          `PowerflowError::SolutionMismatch`.
+        - **Tests:** `tests/scopf_solution_test.rs`, on the small GO fixture.
+- [x] **The files (E):** `solution1.txt` and `solution2.txt` read and written, with errors
+      naming the file and line, as the case readers' do. Floats are written in Rust's shortest
+      round-trip form. Round-trip tests.
+      - **Done:** `scopf::solution_files`, with `read_solution1`, `read_solution2`,
+        `write_solution1` and `write_solution2` on readers and writers, and
+        `ScopfSolution::read_files` and `write_files` on paths.
+        - **Reading follows `evaluation.py`:**
+          - rows are keyed by bus number and by (bus, ID), in any order;
+          - IDs and labels are compared without quotes or blanks (its `clean_string`), so
+            WorstCase's `'1 '` is ID `1`;
+          - contingency blocks come in any order;
+          - header text isn't checked.
+        - **Stricter than `evaluation.py`:** a number must be finite, and an empty line may
+          only come at the end. Errors are `GoParse`, with the new `GoFile::Solution1` and
+          `Solution2`.
+        - **Writing** gives the instance's order, IDs and labels trimmed and unquoted, and
+          floats with `{:?}`. A value that isn't finite is refused with the new
+          `PowerflowError::WriteFailed`, which also reports I/O errors.
+        - **Tests:** `tests/scopf_solution_files_test.rs`:
+          - a bit-for-bit round trip, including -0.0, subnormals and 1e300;
+          - the exact written layout;
+          - the quoted, shuffled layout, with CRLF line endings;
+          - each error's file, line and message.
+          - Mutation checks: comparing IDs with their quotes, and skipping empty lines
+            between blocks, each fail two tests.
+        - **At full size** (Offline Network 10 scenario 1: 7,977 buses, 570 generators,
+          2,402 contingencies), `solution2.txt` is 20,553,914 lines and 1.2 GB. It round
+          trips exactly, writing in 16.7 s and reading in 14.5 s on the development laptop.
+          This is fast enough next to the solves, so it isn't optimised.
+- [ ] **The evaluator:** the base case and each contingency, ported from `evaluation.py`'s
+      `eval_base` and `eval_ctg`. It returns a summary (the objective, the cost, the base case
+      and contingency penalties, the largest violation of each kind and where it is, and
+      feasibility) and each contingency's penalty and violations. Unit tests on hand-built
+      instances with penalties computed by hand: each of Table 50's blocks, each kind of soft
+      and hard constraint, the projection of `p_gk`, the PV/PQ conditions, and an
+      out-of-service element.
+- [ ] **`c_slack`:** WorstCase's construction, as above, and the score. Tested on a hand-built
+      instance: every hard constraint met.
+- [ ] **The baseline** (the base case carried over), from an `AcOpfSolution`.
+- [ ] **The cross-check against `evaluation.py`,** local, in a virtual environment with numpy,
+      scipy and pandas, with the commands and script recorded here (throwaway, as `data.py`'s
+      was). It covers both solutions, on the trimmed lists of all 240 scenarios and the 5 full
+      scenarios. It compares the objective, cost, penalties, largest violations and
+      feasibility, to a tolerance that allows for pandas's float reading. A planted
+      difference must be found.
+- [ ] **The reference CSV and its test:** `evaluation.py`'s numbers for `c_slack` on the
+      trimmed lists, committed with attribution, and a data-gated test that evaluates the same
+      solutions and compares.
+- [ ] **The survey's bar,** written before it runs, then **the survey:** the evaluator on all 240
+      scenarios, every contingency, scoring `c_slack` and the baseline, with times. Recorded in
+      `docs/benchmarks/`, with the CHANGELOG entry.
 
 ## Phase S3: Soft limits and current ratings
 
