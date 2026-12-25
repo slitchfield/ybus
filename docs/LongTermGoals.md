@@ -69,7 +69,10 @@ the Original Datasets as the reference, scored by a port of the competition's ev
 S1's are too: continuous shunts by default with a `Fixed` opt-out, BINIT kept only in the
 switched shunts, and `Case` and the OPF solutions marked `#[non_exhaustive]` in the 0.6.0 break.
 S1's first survey (2026-12-24) found MIPS failing where the shunts left it degenerate, so the
-OPFs gain a fall-back to the predictor-corrector method, on by default, before it runs again.
+OPFs gained a fall-back to the predictor-corrector method, on by default. With it, S1's survey
+met its bar ([`scopf-s1-shunts-2026-12-24.md`](benchmarks/scopf-s1-shunts-2026-12-24.md)): the
+AC base case fails on 6 of the 240 scenarios, all Network 05's, against 42 before, and phase S1
+is complete.
 
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 

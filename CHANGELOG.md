@@ -46,7 +46,9 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 - **The AC OPF's results change for GO cases with switched shunts,** which are now variables
   by default (see `SwitchedShunts` above). `SwitchedShunts::Fixed` gives the earlier results,
-  bit for bit.
+  bit for bit. On the 240 GO Challenge 1 scenarios, with the fall-back below, the AC OPF fails
+  on 6 base cases instead of 42, and every converged objective but 3 is lower, those 3 within
+  7.3e-8 (`docs/benchmarks/scopf-s1-shunts-2026-12-24.md`).
 - **A solve that MIPS doesn't finish now falls back to the predictor-corrector method by
   default** (see `fallback` above), and returns its result. Where the fall-back converges, a
   solve that used to fail now converges, with prices that may differ more from MATPOWER's than

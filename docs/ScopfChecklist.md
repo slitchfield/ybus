@@ -121,6 +121,9 @@ alternative is kept with it.
 
 ## Phase S1: Continuous switched shunts
 
+**Complete (2026-12-24):** the survey met its bar, with a solver fall-back added on the way
+([`scopf-s1-shunts-2026-12-24.md`](benchmarks/scopf-s1-shunts-2026-12-24.md)).
+
 Planned 2026-12-24. Each in-service switched shunt becomes an AC OPF variable: its susceptance,
 bounded by its C.9 range, adding `b_k·Vm_i²` to its bus's reactive balance (49, 75). Today
 `RawCase::to_case` adds BINIT into `bus.bs_mvar`, so each shunt is fixed at its starting value,
@@ -258,9 +261,19 @@ discrete switching for voltage control is a power flow control loop. Discrete st
       again with `SwitchedShunts::Fixed` instead, which tells a failure the variables caused
       from one they didn't. The other relaxations, all of them together, and the
       predictor-corrector stay as they were.
-- [ ] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
+- [x] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
       CHANGELOG entry for 0.6.0.
-      - **First run (2026-12-24), `target/go-survey-s1.csv`:** items 1 to 3 met, item 4
+      - **Done (2026-12-24), the bar met:**
+        [`scopf-s1-shunts-2026-12-24.md`](benchmarks/scopf-s1-shunts-2026-12-24.md), the
+        second run, with the fall-back below. Items 1 to 4 hold. AC base failures fell from 42
+        to 6, contingency bases from 41 to 6, and outages from 40 to 3, all of them Network
+        05's, each converging with its reactive or voltage limits relaxed. 195 of the 198 AC
+        objectives that converge in both fell, and 3 rose by at most 7.3e-8, within
+        tolerance. The fall-back ran on 12 AC bases and converged on 6, the five regressions
+        among them. Where MIPS converged, every objective equals the first run's.
+      - **First run (2026-12-24),**
+        [`scopf-s1-shunts-2026-12-24-first-run.csv`](benchmarks/scopf-s1-shunts-2026-12-24-first-run.csv):
+        items 1 to 3 met, item 4
         missed. AC base failures fell from 42 to 12, contingency bases from 41 to 9, and
         outages from 40 to 9, mostly Network 05's. But 4 AC bases and 1 contingency base that
         converged before now fail: bundle 2's Offline Network 07 scenarios 1 and 18, its
@@ -283,7 +296,7 @@ discrete switching for voltage control is a power flow control loop. Discrete st
           outage too.
       - **Decided (2026-12-24): a solver fall-back** (below), with the bar unchanged, then the
         survey run again.
-- [ ] **A solver fall-back:** when the OPF's solver ends without converging, the OPF solves
+- [x] **A solver fall-back:** when the OPF's solver ends without converging, the OPF solves
       again with a second solver, the predictor-corrector method by default, and says which
       produced the result. Planned 2026-12-24, from the first run above.
 
@@ -374,7 +387,7 @@ discrete switching for voltage control is a power flow control loop. Discrete st
             solve MIPS fails now returns the predictor-corrector method's result by default).
 
       Then the survey runs again, under the bar above, with the number of fall-backs recorded
-      per network.
+      per network. **Done (2026-12-24):** the bar met (the survey item above).
 
 **Left out:** the C interface (FFI phase F7 can expose the list and the solution's values).
 
