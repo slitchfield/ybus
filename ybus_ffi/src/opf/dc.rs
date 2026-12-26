@@ -380,7 +380,7 @@ pub unsafe extern "C" fn ybus_dc_opf(
                 let options = if options.is_null() {
                     DcOpfOptions::default()
                 } else {
-                    arg_ref(options, "options")?.options
+                    arg_ref(options, "options")?.options.clone()
                 };
                 Ok(YbusDcOpfSolution {
                     solution: dc_opf_with_options(&case.case, &options)?,

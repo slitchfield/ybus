@@ -453,7 +453,7 @@ impl Kept {
     ) -> Result<Fields, String> {
         match self {
             Kept::Dc(model, options) => {
-                let mut options = *options;
+                let mut options = options.clone();
                 if let Some(shift) = shift {
                     options.solver = shifted(options.solver, shift);
                 }

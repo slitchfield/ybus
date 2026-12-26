@@ -3,20 +3,26 @@
 //! The model follows MATPOWER 8.1's `opf_setup` for the DC case, after `ext2int` (isolated
 //! buses, and generators and branches that are out of service or touch one, are left out):
 //!
-//! - **Variables** `x = [Va, Pg, y]`: the connected buses' angles (rad), the in-service
+//! - **Variables** `x = [Va, Pg, y, s]`: the connected buses' angles (rad), the in-service
 //!   generators' outputs (p.u.), and one helper variable per piecewise linear cost. Every bus of
 //!   type REF has its angle fixed at the case's by equal bounds (with no `bustypes`: a REF bus
-//!   needs no generator here), and each output is bounded by `Pmin` and `Pmax`.
+//!   needs no generator here), and each output is bounded by `Pmin` and `Pmax`. Then, not
+//!   MATPOWER's, `s`, the soft limits' slacks, none by default: one per block of each soft
+//!   limit's [`Penalty`] and direction, each between 0 and its block's size
+//!   ([`DcOpfOptions::soft_limits`]).
 //! - **Linear constraints,** in `opf_setup`'s order:
-//!   - `Pmis`: the power balance `B Va − Cg Pg = −(Pd + Gs)/baseMVA − Pbusinj`, one row per bus
+//!   - `Pmis`: the power balance `B Va − Cg Pg = −(Pd + Gs)/baseMVA − Pbusinj`, one row per
+//!     bus. Under a soft balance, plus the bus's surplus slacks less its shortfall slacks.
 //!   - `Pf`: the flow limits `−(rate_a/baseMVA + Pfinj) ≤ Bf Va ≤ rate_a/baseMVA − Pfinj`, on the
-//!     branches with `0 < |rate_a| < 1e10` (MATPOWER tests `rate_a ≠ 0`)
+//!     branches with `0 < |rate_a| < 1e10` (MATPOWER tests `rate_a ≠ 0`). Under soft flow
+//!     limits, less the branch's slacks above its rating, plus those below its negative.
 //!   - `ang`: `makeAang`'s angle difference limits
 //!   - `ycon`: `makeAy`'s segment constraints, `mⱼ Pg − y ≤ bⱼ`
 //!   - then, not MATPOWER's: the ties of identical generators' outputs, `Pg_i − Pg_lead = 0`,
 //!     unless the options' `identical_generators` is
 //!     [`IdenticalGenerators::Independent`] (see [`crate::opf::ties`])
-//! - **Objective:** `½ Pgᵀ diag(Q) Pg + cᵀ Pg + Σ y`, from [`OpfCosts`]; the constant terms are
+//! - **Objective:** `½ Pgᵀ diag(Q) Pg + cᵀ Pg + Σ y`, from [`OpfCosts`], plus each soft limit
+//!   slack at its block's price; the constant terms are
 //!   added to the objective afterwards, as MATPOWER's `opt_model.solve` does, so MIPS never sees
 //!   them.
 //!
@@ -39,6 +45,7 @@ use ybus_sparse::compressed_matrix::CsrMatrix;
 
 use crate::case::Case;
 use crate::dc::Bdc;
+use crate::opf::ac::{Penalty, SoftLimits};
 use crate::opf::cost::OpfCosts;
 use crate::opf::ties::ties;
 use crate::opf::{
@@ -49,7 +56,7 @@ use crate::powerflow_error::PowerflowError;
 use crate::topology::{Network, Signature};
 
 /// The DC optimal power flow's options.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct DcOpfOptions {
     /// The solver and its options. The default is MATPOWER's for the OPF: MIPS, with its
@@ -65,6 +72,13 @@ pub struct DcOpfOptions {
     /// MATPOWER's, bit for bit (`docs/ScopfChecklist.md`, phase S1). The solution keeps the
     /// first attempt ([`DcOpfSolution::first_attempt`]). `mehrotra()` sets `None`.
     pub fallback: Option<OpfSolver>,
+    /// Which limits may be violated at a price, and their prices: the AC OPF's [`SoftLimits`],
+    /// of which the DC OPF takes the real power balance and the flow limits (in MW) and
+    /// refuses a reactive balance. None by default. They decide the model's structure, so a
+    /// kept model is built for them ([`DcOpfModel::with_options`]).
+    ///
+    /// Large prices need the objective scaled: [`DcOpfOptions::with_soft_limits`] scales it.
+    pub soft_limits: SoftLimits,
 }
 
 impl Default for DcOpfOptions {
@@ -75,6 +89,7 @@ impl Default for DcOpfOptions {
             solver: OpfSolver::Mips(mips),
             identical_generators: IdenticalGenerators::Tied,
             fallback: Some(DcOpfOptions::mehrotra().solver),
+            soft_limits: SoftLimits::default(),
         }
     }
 }
@@ -100,9 +115,36 @@ impl DcOpfOptions {
             solver: OpfSolver::Mehrotra(mehrotra),
             identical_generators: IdenticalGenerators::Tied,
             fallback: None,
+            soft_limits: SoftLimits::default(),
         }
     }
+
+    /// The default options with soft limits `soft_limits`, and the objective scaled by
+    /// `cost_mult` = 1e-4 in both solvers, as the AC OPF scales it by default
+    /// ([`AcOpfOptions::default`](crate::opf::ac::AcOpfOptions)).
+    ///
+    /// Unscaled, a price as large as the GO Competition's Table 50's last, 1e6 $/MW-hr, defeats
+    /// both solvers: on MATPOWER's case30 with Table 50's blocks on each bus's balance, MIPS
+    /// and the predictor-corrector both fail numerically on their first step, and both converge
+    /// scaled, to the hard OPF's objective. The default options keep MATPOWER's unscaled QP.
+    pub fn with_soft_limits(soft_limits: SoftLimits) -> Self {
+        let mut options = DcOpfOptions::default();
+        for solver in [Some(&mut options.solver), options.fallback.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            match solver {
+                OpfSolver::Mips(mips) => mips.cost_mult = SOFT_COST_MULT,
+                OpfSolver::Mehrotra(mehrotra) => mehrotra.cost_mult = SOFT_COST_MULT,
+            }
+        }
+        options.soft_limits = soft_limits;
+        options
+    }
 }
+
+/// The objective's scale under soft limits ([`DcOpfOptions::with_soft_limits`])
+const SOFT_COST_MULT: f64 = 1e-4;
 
 /// A DC optimal power flow's results, indexed like the case's own tables, as `rundcopf`
 /// reports them.
@@ -136,7 +178,19 @@ pub struct DcOpfSolution {
     pub mu_angmin: Vec<f64>,
     /// The multiplier of each branch's upper angle difference limit, `MU_ANGMAX` ($/degree)
     pub mu_angmax: Vec<f64>,
-    /// The total cost ($/hr), including the costs' constant terms
+    /// Each bus's real power imbalance under a soft balance ([`SoftLimits::p_balance`]), its
+    /// injection less its withdrawal (MW): the slacks' surplus less their shortfall. 0.0 while
+    /// the balance is hard, and at an isolated bus.
+    pub p_imbalance_mw: Vec<f64>,
+    /// Each branch's overload under soft flow limits ([`SoftLimits::flow`]), its slacks (MW):
+    /// at least its flow's excess over its rating, either way, and equal to it at an optimum.
+    /// 0.0 for a branch without a flow limit, and while the limits are hard.
+    pub overload_mw: Vec<f64>,
+    /// The soft limits' penalty, each slack at its block's price ($/hr), which `objective`
+    /// includes. 0.0 while every limit is hard.
+    pub penalty: f64,
+    /// The total cost ($/hr), including the costs' constant terms and the soft limits'
+    /// `penalty`
     pub objective: f64,
     /// How the solver ended
     pub status: Status,
@@ -147,7 +201,7 @@ pub struct DcOpfSolution {
     /// [`kkt_residuals`]: one measure for either
     /// solver
     pub residuals: KktResiduals,
-    /// The solver's own result, on the model's variables `[Va, Pg, y]` and constraints, with
+    /// The solver's own result, on the model's variables `[Va, Pg, y, s]` and constraints, with
     /// each iteration's record. `status`, `iterations` and the results above are this solver's:
     /// the fall-back's, when one ran.
     pub solver: Solution,
@@ -186,7 +240,7 @@ pub fn dc_opf_with_options(
     case: &Case,
     options: &DcOpfOptions,
 ) -> Result<DcOpfSolution, PowerflowError> {
-    DcOpfModel::new(case)?.solve(case, options)
+    DcOpfModel::with_options(case, options)?.solve(case, options)
 }
 
 /// A DC OPF branch's check: a zero reactance can't be represented
@@ -214,12 +268,72 @@ fn check_reactance(row: usize, branch: &crate::case::Branch) -> Result<(), Power
 /// - **Refused** with [`PowerflowError::TopologyMismatch`]: a changed topology, as
 ///   [`DcModel::solve`](crate::dc::DcModel::solve) refuses.
 ///
-/// [`dc_opf_with_options`] is `DcOpfModel::new(case)?.solve(case, options)`, so a model's solve
-/// of its own case gives the same results, bit for bit.
+/// [`dc_opf_with_options`] is `DcOpfModel::with_options(case, options)?.solve(case, options)`,
+/// so a model's solve of its own case gives the same results, bit for bit.
 pub struct DcOpfModel {
     signature: Signature,
     network: Network,
     bdc: Bdc,
+    /// The soft limits the model was built for, whose number of blocks fixes its structure
+    soft_limits: SoftLimits,
+}
+
+/// The soft limits' blocks' prices ($/h per p.u.) and sizes (p.u.), by kind, each empty where
+/// the kind is hard. Their slacks are the columns after the piecewise costs' helpers, each
+/// bounded by its block's size:
+/// - each bus's balance's, its surplus's blocks then its shortfall's (`2·nb·p.len()`);
+/// - then each limited branch's flow limit's, its blocks above its rating then below its
+///   negative (`2·nl·flow.len()`).
+///
+/// A bus's surplus is injection over withdrawal, as the AC OPF's (`SoftPrices` there).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SoftBlocks {
+    p: Vec<(f64, f64)>,
+    flow: Vec<(f64, f64)>,
+}
+
+impl SoftBlocks {
+    /// `soft`'s blocks at base `base`, as `(price, size)` per p.u.
+    ///
+    /// Returns [`PowerflowError::InvalidPenalty`] for a reactive balance, which a DC OPF hasn't
+    /// got.
+    fn new(soft: &SoftLimits, base: f64) -> Result<Self, PowerflowError> {
+        if soft.q_balance.is_some() {
+            return Err(PowerflowError::InvalidPenalty {
+                reason: "a DC OPF has no reactive power balance to make soft",
+            });
+        }
+        let blocks = |penalty: &Option<Penalty>| {
+            penalty.as_ref().map_or_else(Vec::new, |penalty| {
+                penalty
+                    .blocks()
+                    .iter()
+                    .map(|b| (b.price * base, b.size / base))
+                    .collect()
+            })
+        };
+        Ok(SoftBlocks {
+            p: blocks(&soft.p_balance),
+            flow: blocks(&soft.flow),
+        })
+    }
+
+    /// Each kind's number of blocks, which fix a model's structure
+    fn shape(&self) -> [usize; 2] {
+        [self.p.len(), self.flow.len()]
+    }
+
+    /// How many slacks there are, for `nb` buses and `nl` limited branches
+    fn count(&self, nb: usize, nl: usize) -> usize {
+        2 * nb * self.p.len() + 2 * nl * self.flow.len()
+    }
+
+    /// Each slack's `(price, size)`, in column order, for `nb` buses and `nl` limited branches
+    fn columns(&self, nb: usize, nl: usize) -> impl Iterator<Item = (f64, f64)> + '_ {
+        let p = (0..2 * nb).flat_map(move |_| self.p.iter().copied());
+        let flow = (0..2 * nl).flat_map(move |_| self.flow.iter().copied());
+        p.chain(flow)
+    }
 }
 
 impl DcOpfModel {
@@ -257,11 +371,15 @@ impl DcOpfModel {
     fn cold_point(&self, xmin: &[f64], xmax: &[f64], refs: &[usize], costs: &OpfCosts) -> Vec<f64> {
         let (va, pg) = (0, self.network.bus_rows.len());
         let y = pg + self.network.gen_rows.len();
+        let s = y + costs.piecewise.len();
         let mut x0 = starting_point(xmin, xmax);
         x0[va..pg].fill(xmin[va + refs[0]]);
         if let Some(start) = helper_start(costs) {
-            x0[y..].fill(start);
+            x0[y..s].fill(start);
         }
+        // Not MATPOWER's: each soft limit's slacks at 0, the limit met, as a solve with it hard
+        //   starts, and as the AC OPF starts them
+        x0[s..].fill(0.0);
         x0
     }
 
@@ -274,7 +392,12 @@ impl DcOpfModel {
         let network = &self.network;
         let refs = reference_buses(case, network)?;
         let costs = OpfCosts::new(case, &network.gen_rows, false)?;
-        let nx = network.bus_rows.len() + network.gen_rows.len() + costs.piecewise.len();
+        let soft = SoftBlocks::new(&self.soft_limits, case.base_mva)?;
+        let limited = self.limited(case);
+        let nb = network.bus_rows.len();
+        // The first soft limit slack's column
+        let s = nb + network.gen_rows.len() + costs.piecewise.len();
+        let nx = s + soft.count(nb, limited.len());
         let branch = |k: usize| network.branch_rows[k];
         let mut layout = Layout::default();
         layout
@@ -288,21 +411,36 @@ impl DcOpfModel {
             .extend(network.bus_rows.iter().map(|&row| Key::P(row)));
         layout
             .rows
-            .extend(self.limited(case).into_iter().map(|k| Key::Flow(branch(k))));
+            .extend(limited.iter().map(|&k| Key::Flow(branch(k))));
         layout.rows.extend(
             angle_limits(case, &network.branch_rows)
                 .into_iter()
                 .map(|(k, _, _)| Key::Angle(branch(k))),
         );
         layout.piecewise(&costs, &network.gen_rows);
+        let [kp, kf] = soft.shape();
+        for &row in &network.bus_rows {
+            for surplus in [true, false] {
+                layout
+                    .columns
+                    .extend((0..kp).map(|j| Key::BalanceSlack(row, true, surplus, j)));
+            }
+        }
+        for &k in &limited {
+            for above in [true, false] {
+                layout
+                    .columns
+                    .extend((0..kf).map(|j| Key::DirectedFlowSlack(branch(k), above, j)));
+            }
+        }
         let ties = ties(case, network, IdenticalGenerators::Tied);
-        let pg = network.bus_rows.len();
         layout.rows.extend(
-            tie_rows(case, network, &ties, pg, None)
+            tie_rows(case, network, &ties, nb, None)
                 .iter()
                 .map(|row| row.key),
         );
-        let (xmin, xmax) = self.bounds(case, &refs, nx);
+        let (mut xmin, mut xmax) = self.bounds(case, &refs, nx);
+        slack_bounds(&soft, nb, limited.len(), s, &mut xmin, &mut xmax);
         let cold = self.cold_point(&xmin, &xmax, &refs, &costs);
         Ok((layout, cold))
     }
@@ -340,12 +478,25 @@ impl DcOpfModel {
         ours.map(&theirs, previous, &cold)
     }
 
-    /// Builds the model of `case`'s network, checking the case as [`dc_opf`] does before its
-    /// costs.
+    /// Builds the model of `case`'s network for the default options' structure, checking the
+    /// case as [`dc_opf`] does before its costs: [`DcOpfModel::with_options`] with
+    /// [`DcOpfOptions::default`].
     ///
     /// Returns [`PowerflowError::ZeroReactance`], [`PowerflowError::NoReferenceBus`], or the
     /// errors of [`Case::validate`].
     pub fn new(case: &Case) -> Result<DcOpfModel, PowerflowError> {
+        DcOpfModel::with_options(case, &DcOpfOptions::default())
+    }
+
+    /// Builds the model of `case`'s network for the structure `options` choose, checking the
+    /// case as [`dc_opf_with_options`] does before its costs. The structure is `options`'
+    /// [`soft_limits`](DcOpfOptions::soft_limits)' number of blocks of each kind, which fix
+    /// the slacks. Its solves take options that choose the same, and any solver.
+    ///
+    /// Returns [`DcOpfModel::new`]'s errors, and [`PowerflowError::InvalidPenalty`] for a soft
+    /// reactive balance.
+    pub fn with_options(case: &Case, options: &DcOpfOptions) -> Result<DcOpfModel, PowerflowError> {
+        SoftBlocks::new(&options.soft_limits, case.base_mva)?;
         let network = Network::new(case, check_reactance)?;
         reference_buses(case, &network)?;
         let nb = network.bus_rows.len();
@@ -354,14 +505,16 @@ impl DcOpfModel {
             signature: Signature::new(case),
             network,
             bdc,
+            soft_limits: options.soft_limits.clone(),
         })
     }
 
     /// Solves the DC optimal power flow for `case`, which must be the model's case or a copy
     /// with different values (see the type's documentation), as [`dc_opf_with_options`] does.
     ///
-    /// Returns [`dc_opf_with_options`]'s errors, and `PowerflowError::CaseMismatch` or
-    /// `TopologyMismatch` for a case on another network.
+    /// Returns [`dc_opf_with_options`]'s errors, `PowerflowError::CaseMismatch` or
+    /// `TopologyMismatch` for a case on another network, and `OptionsMismatch` for options
+    /// whose soft limits have other numbers of blocks than the model's.
     pub fn solve(
         &self,
         case: &Case,
@@ -408,12 +561,18 @@ impl DcOpfModel {
         options: &DcOpfOptions,
         start: OpfStart<'_>,
     ) -> Result<DcOpfSolution, PowerflowError> {
+        let base = case.base_mva;
+        let soft = SoftBlocks::new(&options.soft_limits, base)?;
+        if soft.shape() != SoftBlocks::new(&self.soft_limits, base)?.shape() {
+            return Err(PowerflowError::OptionsMismatch {
+                option: "soft_limits",
+            });
+        }
         Network::new(case, check_reactance)?;
         self.signature.check(case)?;
         let network = &self.network;
         let nb = network.bus_rows.len();
         let ng = network.gen_rows.len();
-        let base = case.base_mva;
         let refs = reference_buses(case, network)?;
         let costs = OpfCosts::new(case, &network.gen_rows, false)?;
         let ny = costs.piecewise.len();
@@ -423,10 +582,15 @@ impl DcOpfModel {
             pbusinj_pu,
             pfinj_pu,
         } = &self.bdc;
-        let (va, pg, y) = (0, nb, nb + ng);
-        let nx = nb + ng + ny;
+        let limited = self.limited(case);
+        let (kp, kf) = (soft.p.len(), soft.flow.len());
+        let (va, pg, y, s) = (0, nb, nb + ng, nb + ng + ny);
+        // The first flow limit slack's column
+        let sf = s + 2 * nb * kp;
+        let nx = s + soft.count(nb, limited.len());
 
-        let (xmin, xmax) = self.bounds(case, &refs, nx);
+        let (mut xmin, mut xmax) = self.bounds(case, &refs, nx);
+        slack_bounds(&soft, nb, limited.len(), s, &mut xmin, &mut xmax);
 
         // The linear constraints, block by block: Pmis, Pf, ang, ycon
         let mut rows = LinearRows::default();
@@ -440,14 +604,22 @@ impl DcOpfModel {
             let (cols, values) = bbus.outer(i).expect("an internal bus");
             let angles = cols.iter().zip(values).map(|(&j, &b)| (va + j, b));
             let outputs = generators_at[i].iter().map(|&k| (pg + k, -1.0));
-            rows.push(angles.chain(outputs), mismatch, mismatch);
+            // Surplus `+1`, shortfall `−1`
+            let first = s + 2 * kp * i;
+            let slacks = (0..2 * kp).map(|j| (first + j, if j < kp { 1.0 } else { -1.0 }));
+            rows.push(angles.chain(outputs).chain(slacks), mismatch, mismatch);
         }
-        let limited = self.limited(case);
-        for &k in &limited {
+        for (n, &k) in limited.iter().enumerate() {
             let (cols, values) = bf.outer(k).expect("an internal branch");
             let rate = case.branch[network.branch_rows[k]].rate_a_mva / base;
+            // Above the rating `−1`, below its negative `+1`
+            let first = sf + 2 * kf * n;
+            let slacks = (0..2 * kf).map(|j| (first + j, if j < kf { -1.0 } else { 1.0 }));
             rows.push(
-                cols.iter().zip(values).map(|(&j, &b)| (va + j, b)),
+                cols.iter()
+                    .zip(values)
+                    .map(|(&j, &b)| (va + j, b))
+                    .chain(slacks),
                 -(rate + pfinj_pu[k]),
                 rate - pfinj_pu[k],
             );
@@ -486,7 +658,10 @@ impl DcOpfModel {
             .then(|| CsrMatrix::from_triplets(nx, nx, quadratic).expect("indices in range"));
         let mut c = vec![0.0; nx];
         c[pg..pg + ng].copy_from_slice(&costs.active.linear);
-        c[y..].fill(1.0);
+        c[y..s].fill(1.0);
+        for (j, (price, _)) in soft.columns(nb, limited.len()).enumerate() {
+            c[s + j] = price;
+        }
 
         let x0 = self.cold_point(&xmin, &xmax, &refs, &costs);
 
@@ -555,6 +730,24 @@ impl DcOpfModel {
             mu_angmax[row] = per_degree(multipliers.mu_u[first_angle_row + n]);
         }
         let constant: f64 = costs.active.constant.iter().sum();
+        let mut p_imbalance_mw = vec![0.0; case.bus.len()];
+        for (i, &row) in network.bus_rows.iter().enumerate() {
+            let first = s + 2 * kp * i;
+            let surplus: f64 = x[first..first + kp].iter().sum();
+            let shortfall: f64 = x[first + kp..first + 2 * kp].iter().sum();
+            p_imbalance_mw[row] = (surplus - shortfall) * base;
+        }
+        let mut overload_mw = vec![0.0; nl];
+        for (n, &k) in limited.iter().enumerate() {
+            let first = sf + 2 * kf * n;
+            overload_mw[network.branch_rows[k]] =
+                x[first..first + 2 * kf].iter().sum::<f64>() * base;
+        }
+        let penalty: f64 = soft
+            .columns(nb, limited.len())
+            .enumerate()
+            .map(|(j, (price, _))| price * x[s + j])
+            .sum();
 
         Ok(DcOpfSolution {
             va_deg,
@@ -567,6 +760,9 @@ impl DcOpfModel {
             mu_st,
             mu_angmin,
             mu_angmax,
+            p_imbalance_mw,
+            overload_mw,
+            penalty,
             objective: solution.f + constant,
             status: solution.status,
             iterations: solution.iterations,
@@ -574,6 +770,21 @@ impl DcOpfModel {
             solver: solution,
             first_attempt,
         })
+    }
+}
+
+/// Bounds the soft limits' slacks, from column `first`, between 0 and their blocks' sizes, for
+/// `nb` buses and `nl` limited branches
+fn slack_bounds(
+    soft: &SoftBlocks,
+    nb: usize,
+    nl: usize,
+    first: usize,
+    xmin: &mut [f64],
+    xmax: &mut [f64],
+) {
+    for (j, (_, size)) in soft.columns(nb, nl).enumerate() {
+        (xmin[first + j], xmax[first + j]) = (0.0, size);
     }
 }
 

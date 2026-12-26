@@ -1567,11 +1567,37 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
   power flow refuses them.
 
 **The items:**
-- [ ] **Soft limits in the DC OPF:** `DcOpfOptions` (or an argument, if the options must stay
+- [x] **Soft limits in the DC OPF:** `DcOpfOptions` (or an argument, if the options must stay
       `Copy`) takes S3's `SoftLimits`' flow and real balance penalties; a reactive one is
       refused. Each penalty block is a variable bounded by its size, priced linearly, as S3's
       AC form. Tested: with no violation needed, the hard OPF's solution; with a limit no
       dispatch meets, the overload priced block by block.
+      - **Done (2026-12-26):** `soft_limits` in `DcOpfOptions`, which is no longer `Copy`, as
+        `AcOpfOptions` in S3. The slacks are the columns after the piecewise costs' helpers:
+        each bus's surplus and shortfall blocks in its balance row, and each limited branch's
+        blocks above its rating and below its negative in its one flow row, each bounded by
+        its block's size and starting at 0, as the AC OPF starts them. `DcOpfSolution` reports
+        `p_imbalance_mw`, `overload_mw` and `penalty`; a reactive balance is refused with
+        `InvalidPenalty`; `DcOpfModel::with_options` builds for the blocks, and the slacks map
+        by their keys in a warm start.
+      - **Found: the objective must be scaled.** The DC OPF runs MATPOWER's QP unscaled, and
+        Table 50's last block, 1e8 $/hr per p.u., makes MIPS and the predictor-corrector both
+        fail on their first step on case30, as soon as any kind is soft. At `cost_mult` =
+        1e-4, the AC OPF's scale, both converge on every variant tried (each kind, and both,
+        at Table 50's prices and at 10/50/100 $/MW; case30 and case30 at twice its load), MIPS
+        within 2e-6 of the predictor-corrector's objective. The default options stay unscaled,
+        so the hard OPF still matches MATPOWER; `DcOpfOptions::with_soft_limits` scales both
+        solvers. To the maintainer with the item: whether the scale should instead follow
+        whenever a soft limit is set.
+      - **Tests** (`opf_soft_limits_test.rs`, six beside S3's): case30 with its most loaded
+        branch rated at 90% of its DC OPF flow, where the hard limit is worth 16.8 $/MWh.
+        Priced at 10× that, the hard OPF's solution (objective within 5.9e-7, outputs within
+        3.1e-5 MW); at ¼, 0.946 MW over and the limit worth its price. Each bus's balance at
+        1 $/MW for its first 2 MW takes the block; twice the load is supplied from outside at
+        Table 50's prices, MIPS converging itself, generation less load equal to the
+        imbalance. The model is refused other blocks, and a reactive balance; a warm start
+        maps the slacks. Mutations: 13 of 14 caught; the survivor swaps the flow slacks'
+        directions, which share their blocks and prices, so no result changes.
 - [ ] **Constraints of the caller's in the DC OPF:** linear rows on the angles and outputs, in
       case rows and the case's units, each with bounds and optionally a penalty, as MATPOWER's
       `mpc.A`, `mpc.l`, `mpc.u`. The API is settled in this item from MATPOWER's and

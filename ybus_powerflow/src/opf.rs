@@ -159,6 +159,9 @@ pub(crate) enum Key {
     /// surplus (`true`) or shortfall, and block `j` of a branch's flow limit's
     BalanceSlack(usize, bool, bool, usize),
     FlowSlack(usize, usize),
+    /// A DC soft flow limit's slack: block `j` of a branch's overload above its rating (`true`)
+    /// or below its negative
+    DirectedFlowSlack(usize, bool, usize),
 }
 
 /// An OPF problem's variables and constraints, each by its [`Key`], in the problem's order:

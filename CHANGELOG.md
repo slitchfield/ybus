@@ -151,6 +151,22 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
     245,702 contingencies, every solution stays feasible, and the summed objective falls to
     27% of the carried-over baseline's. Most of the rest fall back for a voltage past its
     emergency bounds, which only an OPF's response could avoid.
+- **Soft limits in the DC OPF, `soft_limits` in `DcOpfOptions`** (goal 3, phase S5): S3's
+  `SoftLimits`, of which the DC OPF takes the real power balance and the flow limits, as the
+  AC OPF takes them: a slack per block and direction, bounded by the block's size and priced
+  at its price, so the penalty is the formulation's exactly. A reactive balance is refused with
+  `PowerflowError::InvalidPenalty`. All are hard by default, so the OPF is unchanged unless one
+  is set. `DcOpfSolution` reports each bus's `p_imbalance_mw`, each branch's `overload_mw`, and
+  the `penalty`, which `objective` includes.
+- **`DcOpfOptions::with_soft_limits`,** the default options with soft limits and the objective
+  scaled by `cost_mult` = 1e-4 in both solvers, as the AC OPF scales it. Unscaled, as
+  MATPOWER's DC OPF runs and the default options keep, Table 50's last price, 1e6 $/MW-hr,
+  makes both solvers fail on their first step on case30; scaled, MIPS converges itself, also
+  on case30 with twice its load, which the hard OPF can't supply.
+- **`DcOpfModel::with_options`,** a model built for the options' soft limits' number of blocks
+  of each kind, which decide its structure, as `AcOpfModel::with_options`. `DcOpfModel::new`
+  builds for the default, and a solve with options that choose otherwise is refused with
+  `PowerflowError::OptionsMismatch`.
 
 ### Changed
 
@@ -191,6 +207,9 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 - **Breaking: `AcSolution` is `#[non_exhaustive]`, with a new field, `delta_mw`** (goal 3,
   phase S4): the distributed slack's `Δ`, `None` with the reference bus's slack. Code outside
   the crate can no longer build one by struct literal, or match it without `..`.
+- **Breaking: `DcOpfOptions` is no longer `Copy`,** since its `soft_limits` hold their blocks
+  in a `Vec` (goal 3, phase S5), as `AcOpfOptions` in S3. Clone it where it was copied.
+  `DcOpfSolution` has new fields, which its `#[non_exhaustive]` allows.
 
 ## [0.5.0](https://github.com/slitchfield/ybus/compare/v0.4.2...v0.5.0) - 2026-12-24
 
