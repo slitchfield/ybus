@@ -8,8 +8,8 @@ in detail. The later phases are coarse, and each is planned with the maintainer 
 comes. Each unchecked item of a planned phase is sized to be one commit.
 
 **Decision points** are marked **(Decision)**. The decisions of phases S0, S1 and S2 are made
-(2026-12-24), and S3's (2026-12-25); the rest are decided with the maintainer before the phase
-that needs each.
+(2026-12-24), and S3's and S4's (2026-12-25); the rest are decided with the maintainer before
+the phase that needs each.
 
 ## Goals
 
@@ -1203,24 +1203,302 @@ and the slacks can't be tested end to end without the reports.
 
 ## Phase S4: The contingency response
 
-Coarse. One contingency's response to a given base case, the problem behind `solution2.txt`:
-voltages, angles, reactive outputs, shunts and `Δ_k`, minimizing that contingency's penalty,
-with the base case fixed. Each contingency is independent given the base case, so they batch
-in parallel as `opf::batch` does, warm from the base case.
-- **The real power response (86):** `p_gk` is a function of `Δ_k` alone, so the projection can
-  be written as bounds and a few rows per generator, or handled by the complementarity
-  technique below.
-- **(Decision) The reactive response's complementarity (93 to 95):** an interior-point solver
-  can't take a disjunction directly. The options to weigh:
-  - **PV/PQ switching by repeated solves,** as `ac::ReactiveLimits` does for the power flow:
-    each generator holds its voltage, and one at a limit is switched and the problem solved
-    again. It reuses what we have, but the switching can cycle.
-  - **A relaxed complementarity** (`x·y ≤ ε`, driven to 0), or a smoothing function, inside one
-    NLP: one solve, but a degenerate problem for the solver.
-  - **The big-M MIP (96 to 101):** out of scope, with no MIP solver.
-- **(Decision) Prerequisite:** whether the warm-start fall-back (`OptimizationChecklist.md`)
-  lands first, since every response starts warm, and the GO survey found warm starts that fail
-  or run slower than cold.
+**Complete (2026-12-25):** each contingency's response by a power flow, with a distributed
+slack and two-way voltage control, and the survey met its bar
+([`scopf-s4-responses-2026-12-25.md`](benchmarks/scopf-s4-responses-2026-12-25.md)).
+
+Planned 2026-12-25. One contingency's response to a given base case, the problem behind
+`solution2.txt`: its voltages, angles, reactive outputs, shunts and `Δ_k`, with the base case
+fixed. Each contingency is independent given the base case, so they run in parallel. S2's
+baseline carries the base case over with no response, so the real power a contingency takes
+out goes unbalanced, and its contingencies' penalties are most of its score
+([`scopf-s2-evaluation-2026-12-25.md`](benchmarks/scopf-s2-evaluation-2026-12-25.md)). The
+evaluator scores a response as it is: S2's `evaluate_contingency` and `contingency_real_power`
+(the projection of 86) are its parts.
+
+**How others do it** (read 2026-12-25): LANL's PowerModelsSecurityConstrained.jl, written for
+Challenge 1 (`src/prob/contingency-stage.jl`), solves each contingency by a power flow, not an
+OPF:
+- **The real power response:** `apply_c1_pg_response!` finds `Δ_k` by water-filling. Each
+  pass adds the shortfall over the participating generators' total factor, and a generator
+  whose `p_g + α_g·Δ_k` passes a limit is held at it and leaves the total. In the power flow,
+  a free participating generator's output is `p_g + α_g·Δ_k`, with `Δ_k` a variable.
+- **The reactive response:** `run_c1_fixpoint_pf_pvpq!` solves, then switches and solves again
+  while anything switches. A bus whose generators reach a reactive limit lets its voltage go,
+  with their outputs held at the limit. A bus whose voltage is free and whose generators come
+  back inside their limits holds its voltage again, checked against the base case's voltage as
+  (93 to 95) require. A cycle is stopped by comparing the last `Δ_k`s.
+- **Its fall-back:** if a voltage or reactive bound is still broken by more than 1e-4, it
+  solves an AC OPF (`run_c1_fixpoint_opf!`) that pays 5e5 per p.u. of reactive and 1e7 per
+  p.u. of voltage overrun, not Table 50's prices.
+
+What the AC power flow lacks for this: it has one slack bus, and its `ReactiveLimits`, as
+MATPOWER's `enforce_q_lims`, only switches a bus from PV to PQ, never back.
+
+**Decisions** (decided with the maintainer, 2026-12-25):
+- [x] **How a contingency is solved.** Decided: by an AC power flow, as
+      PowerModelsSecurityConstrained does. Newton's method solves for the voltages and `Δ_k`.
+      `Δ_k` is spread over the participating generators by their factors and projected onto
+      their limits (86) by holding each one that passes a limit at it. Voltage control
+      switches both ways at reactive limits (93 to 95). Switched shunts stay at the base
+      case's values. It is fast, and reuses the AC power flow, which gains a distributed
+      slack and the two-way switching. The alternatives were an AC OPF for each contingency
+      (`Δ_k` a variable, shunts free, the penalty minimised, the complementarity relaxed),
+      closer to optimal but needing S3's soft limits, which MIPS can't solve yet, and a
+      degenerate complementarity; and both, with PowerModelsSecurityConstrained's
+      fall-back OPF built now.
+- [x] **The fall-back.** Decided: where the power flow fails, or ends breaking a hard bound
+      (a voltage outside EVLO and EVHI, by the evaluator's tolerance), the response is S2's
+      carried-over base case, which S2's survey found feasible in every contingency. The
+      survey counts each kind. An OPF fall-back waits for S6 or goal 7, once soft limits solve
+      reliably. The alternative was PowerModelsSecurityConstrained's penalty OPF now.
+- [x] **The warm-start prerequisite.** Decided: not needed. Newton's method starts from the
+      base case, as PowerModelsSecurityConstrained's does, so the interior-point warm starts'
+      failures don't arise. `OptimizationChecklist.md`'s follow-up stays open, for S6's OPFs.
+      The alternative was landing it first.
+- [x] **The base case's balance residual.** Decided: deferred to S6 and goal 7. A power flow
+      response balances itself, so the residual is only in the base case's own penalty, which
+      is S6's. S4's survey records it again. The alternative was an opt-in MIPS option testing
+      feasibility without scaling.
+
+**Settled by the scope:**
+- **The base case is given:** the AC OPF's, S3's baseline. Choosing it with the contingencies
+  in mind is S5's and S6's.
+- **The contingency's data:** `contingency_case()`'s, with RATE_C and EVHI and EVLO. A power
+  flow doesn't use ratings; the evaluator prices the flows.
+- **The participating generators,** `G_Pk` (198, 199), and the projection, are the
+  evaluator's, so the response's real outputs are the ones it recomputes from `Δ_k`.
+
+**The items:**
+- [x] **A distributed slack in the AC power flow:** the slack's real power spread over chosen
+      generators by weights, with one unknown, `Δ`, beside the voltages. The reference bus's
+      angle stays fixed, and its real power balance joins the equations. Its API is settled in
+      this item, from how mature tools weight theirs. `AcOptions` is `Copy`, so the weights may
+      go in an argument rather than in it. The power flow without it solves bit for bit as
+      before. Tested by finite differences on the Jacobian's new column and row, and on case30
+      against the single slack with one weight.
+      - **How pandapower does it** (`pypower/newtonpf.py`, develop branch, read 2026-12-25):
+        `runpp(distributed_slack=True)`, with a `slack_weight` per generator, not normalized.
+        `newtonpf` adds one unknown, the slack, and the reference bus's real mismatch, with
+        `mis = V·conj(Ybus·V) − Sbus + weights·slack`. With several reference buses, the
+        first keeps the angle and the rest become PV buses.
+      - **Done:** `AcModel::solve_distributed(case, options, &DistributedSlack)`, and
+        `ac_power_flow_distributed`. `DistributedSlack` (`#[non_exhaustive]`, for items 2 and
+        3) holds one weight per generator row, as pandapower's column, unnormalized, so
+        Challenge 1's `α_g` give `Δ_k` itself. It is an argument, so `AcOptions` stays
+        `Copy`. Each weighted generator's output is its schedule plus its weight times `Δ`,
+        reported as `AcSolution::delta_mw` (`AcSolution` is now `#[non_exhaustive]`, a
+        breaking change in 0.6.0). Several references are handled as pandapower does.
+      - **Refused, as `InvalidSlack`:** a weight per generator missing, negative or not finite;
+        no positive weight on a generator in service (one out of service takes no part,
+        whatever its weight); a network of more than one island, which would need a `Δ`
+        each; and methods other than Newton's, or reactive limits, until items 2 and 3.
+      - **The single slack is untouched:** `Unknowns` gains an optional slack, and the
+        Jacobian's layout adds its row and column only when it's there. The existing tests,
+        MATPOWER's references included, pass unchanged.
+      - **Tests:** the new row and column against central differences on the three-bus
+        triangle; on the four-bus network and case30 (data-gated), one weight on the
+        reference's generator gives the single slack's solution (measured: the voltages
+        identical on case30 and within 1.8e-13 degrees on case118, the outputs within 6.1e-9
+        MW, in the same 3 iterations); weights 1 and 3 spread the load and losses, every bus
+        balancing; an unweighted reference keeping its schedule; a second reference made PV;
+        and each refusal. Five mutations (the column's sign, the mismatch's sign, the
+        reference row's magnitude entries, the outputs' report, the extra reference made PQ)
+        are each caught.
+- [x] **Real power limits in the distributed slack:** a generator whose output passes a limit
+      is held at it and drops out of the weights, and the flow solved again, until none
+      passes, so the outputs are (86)'s projection. If every weighted generator is held, the
+      solve reports it as an error. Tested against `contingency_real_power` at the solution's
+      `Δ`.
+      - **Done:** `DistributedSlack::real_power_limits`, off by default, as pandapower's
+        `enforce_p_lims`. After each solve, each weighted generator's state is set from its
+        projection: held at `pmax` if `pg + w·Δ` is above it, at `pmin` if below, and free
+        otherwise. So a held generator is let go when `Δ` falls back, as
+        PowerModelsSecurityConstrained's loop releases one, and one with `pmin = pmax` can't
+        flip between them. While held, its output is its limit and its weight is left out. The
+        next solve starts from the last voltages and `Δ`. The first round is item 1's solve,
+        so a case that reaches no limit gives item 1's result exactly.
+      - **Errors:** `RealPowerLimitsInfeasible` when every weighted generator is held, and
+        `SwitchingDidNotSettle` after twice as many rounds as weighted generators, and two
+        more (item 3's switching can share it). A weighted generator with `pmin > pmax` is
+        refused as `InvalidSlack`. Unweighted generators keep their schedules, limits or not.
+      - **Tests** (each output checked as `max(pmin, min(pmax, pg + w·Δ))` within 1e-12
+        relative, every bus balancing): held at an upper limit, the reference's generator
+        taking the rest; held at a lower limit, under a surplus; held and then let go, where
+        a third generator raised to its lower limit makes `Δ` fall back; every weighted
+        generator held; inverted limits. Five mutations (never letting go, held generators
+        keeping their weight, held ones not at their limit, the share reported for a held
+        one, no lower limit) are each caught. `contingency_real_power`, which needs a GO
+        instance, checks the same projection in item 4's tests.
+- [x] **Two-way voltage control:** a new `ReactiveLimits` variant (the enum is
+      `#[non_exhaustive]`). A PV bus whose generators reach a limit becomes PQ, as now. A PQ
+      bus switched that way becomes PV again when its generators' output comes back inside
+      their limits, or when its voltage passes the set point the wrong way for the limit it's
+      held at (93 to 95). Switching that cycles is stopped and reported. MATPOWER's variants
+      are unchanged. Tested on a case built to switch back, and by (94) and (95)'s residuals
+      at the solution.
+      - **Decided with the maintainer (2026-12-25): one engine, both entry points.** The
+        switching goes into the distributed slack's round loop, beside item 2's real power
+        holding, so both settle together, as PowerModelsSecurityConstrained's fixpoint does.
+        `AcModel::solve` with the new variant runs that loop with the reference bus's
+        generator weighted alone, which item 1 showed matches the single slack. The reference
+        bus may then switch too, since it only fixes the angle. The alternatives were the
+        distributed solve only, with `solve` refusing the variant, and a second
+        implementation in MATPOWER's single-slack loop, with its reference promotion.
+      - **Planned details:** switching is per bus. `pfsoln`'s sharing gives each generator at
+        a bus the same fraction of its range, so the bus's total at the sum of its limits
+        puts every generator at its own, as the evaluator checks them, generator by
+        generator. A bus goes PQ when its total passes the sum by more than 5e-6 MVAr
+        (MATPOWER's threshold). It goes PV again when its voltage passes the set point the
+        wrong way for the limit it's held at, by more than a small deadband. Cycling ends
+        in item 2's `SwitchingDidNotSettle`.
+      - **Done:** `ReactiveLimits::TwoWay`. Each round of the distributed slack's loop
+        switches buses as planned (the deadband is 1e-6 p.u.), beside item 2's holding, and
+        solves again from the last voltages; a bus let go starts from its set point. A held
+        bus is PQ, with its generators' outputs at their limits, so `pfsoln`'s results report
+        them exactly. A held reference bus keeps its angle: its magnitude becomes an unknown
+        with its reactive row, and Newton's update now takes the angles from `pv_pq` and the
+        magnitudes from `pq`, the same arithmetic as before when they're MATPOWER's. A state
+        of the holds seen before, or twice as many rounds as weighted generators and buses
+        holding voltages, and two more, ends in `SwitchingDidNotSettle`. `AcModel::solve`
+        routes the variant through `solve_distributed` with the first generator at the first
+        reference bus weighted alone, reporting `delta_mw` as `None`. Inverted reactive
+        limits are refused as MATPOWER's loop refuses them.
+      - **Tests:** a case built to switch back, where MATPOWER's `AllAtOnce` holds both buses
+        and leaves one above its set point at its upper limit, and `TwoWay` lets it go; one
+        where none goes back, matching `AllAtOnce`; the reference bus held, keeping the
+        angle; holding with the distributed slack's real power limits, both settling; and
+        the refusals. Each checks every bus's balance and (94) and (95) at every generator
+        holding a voltage. Six mutations (never letting go, letting go the wrong way, no set
+        point on release, a held bus left PV, no upper hold, no lower hold) are each caught.
+        The cycle detection has no test: no case built here cycled.
+      - **Against MATPOWER's `AllAtOnce`** (a throwaway comparison): the same holds and
+        voltages within 9e-16 on case118 (6 held) and none on case30. case300 holds the same
+        21, with voltages within 5.8e-5, where MATPOWER moves the reference. On case2383wp,
+        MATPOWER holds 266 and breaks (94) and (95) by up to 8.9e-2 p.u.; `TwoWay` holds 248
+        and meets them (6.7e-16), in 25 iterations to 16. On case9241pegase, 197 against 196,
+        with MATPOWER's residual 8.0e-5.
+      - **Not in the C interface yet,** as the distributed slack isn't: `limits_code` maps
+        only C's three codes.
+- [x] **`scopf::response`:** one contingency's response from a base case. It builds the
+      contingency's case from `contingency_case()`, with the base case's voltages as set
+      points and its outputs and shunts, weights the participating generators by their
+      factors, solves, and returns a `ContingencySolution`. The response is the power flow's
+      unless it fails, or breaks a hard bound, or pays more than carrying the base case over
+      would, by `evaluate_contingency`; then it is the carried-over one. It reports which,
+      and why. `ScopfSolution`'s constructor for a whole instance runs the contingencies in
+      parallel with `rayon`, as `opf::batch` does.
+      - **Done:** `respond(&Evaluator, c, &base)` gives a `Response`: the
+        `ContingencySolution`, its `ResponseSource`, and its `CaseEvaluation`.
+        `respond_all(&Evaluator, base)`, and `par_respond_all` with `rayon` (`opf::batch`'s
+        `par_map`), give `Responses`: the `ScopfSolution`, with each contingency's source and
+        evaluation. They are free functions taking the `Evaluator`, not a `ScopfSolution`
+        constructor as planned, since each response is chosen by the evaluator's score, and
+        the sources and evaluations come back beside the solution.
+      - **The contingency's case:** `contingency_case()` with the outage applied, each bus
+        starting from the base case's voltage, and each generator's output and set point the
+        base case's. Each bus with a generator in service is made PV (the reference staying
+        the reference), and the others PQ, whatever the RAW file's types: the evaluator holds
+        every generator to (93 to 95). A reference bus losing its generators becomes PQ, and
+        `bustypes` makes the first PV bus the reference, its angle the base case's.
+      - **The weights:** `participation_factors` on `Evaluator::participating_generators`
+        (new, public, with `Evaluator::instance`), with `real_power_limits`, so the outputs
+        are the evaluator's (86). `ReactiveLimits::TwoWay`, Newton's method, MATPOWER's
+        tolerance.
+      - **`ResponseSource`:** `PowerFlow { iterations }`, or `CarriedOver(Fallback)` with
+        `Failed(PowerflowError)`, `NoParticipatingGenerators` (added: such a contingency's
+        real power can't change, so the distributed slack has no unknown; a contingency with
+        no event is one), `Infeasible` or `Costlier`, each with the power flow response's
+        evaluation. A feasible power flow response stands against an infeasible carried-over
+        one at any price.
+        `ScopfSolution::carry_over`'s response is now built by one contingency at a time.
+      - **On Network 01's scenario 1** (AC OPF base case, 1.6 s for the 377 contingencies,
+        in parallel, unoptimized): 305 answered by the power flow, 69 falling back for a
+        voltage bound (68 above EVHI, by up to 8.9e-3 p.u., one below EVLO by 4.4e-2), 3 not
+        converging. The objective is 10.2 million, against 34.1 million carried over, and
+        feasible. The voltage overruns are at buses the power flow can't hold: a response
+        moving them is an OPF's, the fall-back deferred to S6 and goal 7.
+- [x] **Tests:** on the evaluator's hand-built network, a generator outage whose response
+      balances (`Δ_k` within the power flow's tolerance of the lost output over the factors),
+      with (93 to 95) within the evaluator's tolerance, scoring below the carried-over one; a
+      contingency the power flow can't meet, falling back. Data-gated, on GO Network 01's
+      scenario 1: every contingency's response is feasible, and the score is below S3's
+      baseline's.
+      - **Done** (`scopf_response_test.rs`; the network moved to `common::go_network`,
+        shared with the evaluator's tests): the network with generator (3, '2') in service
+        and its reactive range narrowed, from a base case solved by a power flow. The outage
+        of (3, '1') is answered with `Δ_k` = 6 MW within 1e-6 (30 MW over α = 5, lossless),
+        every output within 1e-9 of `contingency_real_power`'s, (3, '2') held at its lower
+        reactive limit with bus 3's voltage above the base case's, (93 to 95) within 1e-9,
+        and a penalty below 1e-6 against the carried-over one's, over $10,000. Falling back: both
+        branch outages, which island the network (`Failed`), and the contingency with no
+        event, and the generator outage without (3, '2') (`NoParticipatingGenerators`).
+        `respond_all` matches `respond` for each, and `par_respond_all` matches it. The
+        refusals. A unit test of the choice: infeasible, costlier, equal, and against an
+        infeasible carried-over response. Data-gated, Network 01's scenario 1: every power
+        flow response's outputs within 1e-9 relative of `contingency_real_power`'s, (93 to
+        95) within 1e-6, more than 250 by the power flow, feasible, and the objective below
+        half the carried-over one's.
+      - **Mutations:** seven of eight caught: every generator weighted, the RAW's set points
+        kept, its bus types kept, the shunts at BINIT, infeasible responses kept, no real
+        power limits, no reactive limits. Three (the set points, the shunts, the real power
+        limits) only by the data-gated test, so not in CI. Starting from the RAW's voltages
+        instead of the base case's isn't caught: it only moves Newton's start.
+- [x] **The survey's bar,** written before it runs. Written 2026-12-25, the maintainer having
+      asked for items 5 to 7 to go ahead together, after trials on Network 01's and Network
+      10's first scenarios (Network 10's 2,402 responses took 880 s serially).
+
+      **The bar.** `YBUS_BENCH_SOFT=0 YBUS_BENCH_RESPOND=1 scripts/benchmark-scopf.sh` on all
+      240 scenarios, as S3's: each scenario in its own process, `scopf_evaluate --no-files
+      --respond`, built with `rayon` (each OPF's factorizations kept serial, so its times
+      compare with S3's), limited to 3600 s and 10 GiB. It scores three solutions on every
+      contingency: `c_slack`; the baseline, the AC OPF's defaults carried over, as S3's; and
+      the response, the baseline's base case with each contingency's response
+      (`scopf::response`). The soft baseline is left out: S4 doesn't change it. Items 1 to 4
+      are hard: a miss goes to the maintainer before anything else is done, and the bar
+      changes only with them. Items 5 to 8 are recorded, and each failure in them is
+      diagnosed.
+      1. **Every scenario is scored:** all three solutions, every contingency, all 240
+         scenarios, within the limits. An AC OPF that returns an error leaves the baseline
+         and the response scored as `c_slack`, the competition's rule.
+      2. **The checks still hold:** the script first runs `go_evaluation_data_test`,
+         `go_opf_data_test` and `scopf_response_test` with `YBUS_REQUIRE_CASES=1`, and stops
+         if any fails.
+      3. **Every response is feasible where its baseline is.** A response that isn't the
+         power flow's is the carried-over one, so a miss is a bug in the choice.
+      4. **No response scores worse than its baseline** where the baseline is feasible: each
+         contingency's response pays at most the carried-over one's penalty, and the cost is
+         the same base case's.
+      5. **The improvement,** per scenario and network: the response's objective against the
+         baseline's and `c_slack`'s.
+      6. **The responses' sources:** how many by the power flow and by each fall-back, per
+         network; the failures by kind, and the infeasible power flow responses by their
+         largest hard violation's kind. A kind other than a voltage bound or non-convergence
+         is diagnosed, and so is any `Costlier` fall-back.
+      7. **The base case's balance residual,** recorded again (decision 4), as S3 did.
+      8. **Times and peak memory,** recorded, not targeted: the responses' time above all.
+- [x] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
+      CHANGELOG entry.
+      - **Done (2026-12-25), the bar met**
+        ([`scopf-s4-responses-2026-12-25.md`](benchmarks/scopf-s4-responses-2026-12-25.md)):
+        - **Items 1 to 4:** all 720 solutions scored on every contingency, within the limits,
+          with no OPF error; the three data tests passed first; every response feasible, and
+          every one below its baseline. The baseline is S3's bit for bit.
+        - **The improvement:** the summed objective falls to 27% of the baseline's; by
+          network, at the median, to about a quarter (Network 01), 0.002 to 0.01 (03), a
+          third to a half (05), a twentieth to a tenth (07) and 0.6 (10).
+        - **The sources:** the power flow answers 83% of the 245,702 contingencies. The rest
+          fall back for a voltage past its emergency bounds (38,591, Networks 01, 05 and 10),
+          the real power limits (3,178, Network 07's 53 line outages whose two participants
+          are at their maximum), overloads costing more than the carried-over imbalance (306,
+          eight line outages), non-convergence (59), islands of one empty bus (14), and
+          contingencies with no event (12). Each is diagnosed in the record.
+        - **Times:** 3 h 21 min, the responses 2 h 46 min of it.
+      - **Follow-ups,** none needed for the bar: an OPF response for the voltages and
+        overloads (S6, goal 7); with every participant held, a response leaving only the
+        change in losses unbalanced, which would beat carrying over on Network 07; leaving an
+        empty island out of the power flow; reusing the base case's model and Jacobian layout
+        across contingencies, the responses' main cost.
 
 ## Phase S5: A DC SCOPF, and contingency screening
 

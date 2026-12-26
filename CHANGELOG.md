@@ -108,6 +108,49 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   is feasible. With the soft limits, though, MIPS converges on none: the predictor-corrector
   fall-back converges on 205 and fails on 35 of Network 05's 40. Their robustness is left to
   goal 7's solver.
+- **A distributed slack in the AC power flow, `AcModel::solve_distributed`** (goal 3, phase
+  S4), and `ac_power_flow_distributed`: the slack spread over generators by a
+  `DistributedSlack`'s weights, one per generator, as pandapower's `distributed_slack`
+  spreads it. Newton's method gains one unknown, `Δ`, and the reference bus's real power
+  balance. Each weighted generator's output is its schedule plus its weight times `Δ`, which
+  the solution reports as `delta_mw`. With GO Challenge 1's participation factors as the
+  weights, `Δ` is the formulation's `Δ_k`. Newton's method only, with reactive limits ignored,
+  on a network of one island; the other cases are refused as `InvalidSlack`.
+  - **Real power limits,** with `real_power_limits` (off by default, as pandapower's
+    `enforce_p_lims`): a weighted generator whose share would take it past a limit is held
+    at it, and let go once it's back within, solving again until none changes, so each
+    output is Challenge 1's projection, `max(pmin, min(pmax, pg + α·Δ))` (equation 86). The
+    solution lists the held generators in `real_limited_generators`. New errors:
+    `RealPowerLimitsInfeasible`, when every weighted generator is held, and
+    `SwitchingDidNotSettle`, when the holding doesn't settle.
+- **Two-way reactive limits, `ReactiveLimits::TwoWay`** (goal 3, phase S4): GO Challenge 1's
+  PV/PQ condition (equations 93 to 95), which MATPOWER's `enforce_q_lims` doesn't meet. A bus
+  past its generators' reactive limits is made PQ with them at their limits, as MATPOWER does,
+  and holds its voltage again once its voltage passes its set point the wrong way for the
+  limit, which MATPOWER never does. Newton's method, with the distributed slack, where it
+  settles together with the real power limits, or with the reference bus's (`AcModel::solve`
+  takes the first generator at the first reference bus as the only weight). The reference
+  bus may switch too, keeping the angles fixed. On case2383wp, MATPOWER's `AllAtOnce` holds
+  266 generators and ends with the condition broken by up to 0.089 p.u.; `TwoWay` lets 18
+  go and meets it.
+- **Each contingency's response by a power flow, `scopf::response`** (goal 3, phase S4), as
+  PowerModelsSecurityConstrained.jl answers Challenge 1's contingencies. Given a base case,
+  `respond` answers one contingency and `respond_all` (`par_respond_all` with `rayon`) every
+  one. Each is solved by the distributed slack over the contingency's participating
+  generators, weighted by their factors and held within their real power limits, with
+  `TwoWay` reactive limits around the base case's voltages and the switched shunts at the
+  base case's values. Where the power flow fails, or no generator participates, or its
+  response breaks a hard constraint or pays more than carrying the base case over, the
+  response is the carried-over one, and `ResponseSource` says why. On GO Network 01's first
+  scenario, from the AC OPF's base case, 305 of the 377 contingencies are answered by the
+  power flow, and the objective falls from 34.1 million to 10.2 million, still feasible.
+  - `Evaluator::instance` and `Evaluator::participating_generators` (`G_Pk`).
+  - `scopf_evaluate --respond` scores the responses too, and `scripts/benchmark-scopf.sh`
+    passes it with `YBUS_BENCH_RESPOND=1`. Surveyed on all 240 Original Dataset scenarios
+    (`docs/benchmarks/scopf-s4-responses-2026-12-25.md`): the power flow answers 83% of the
+    245,702 contingencies, every solution stays feasible, and the summed objective falls to
+    27% of the carried-over baseline's. Most of the rest fall back for a voltage past its
+    emergency bounds, which only an OPF's response could avoid.
 
 ### Changed
 
@@ -145,6 +188,9 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   by struct literal needs the field, or `..` from an existing branch. MATPOWER files read as
   `ApparentPower`. A GO case's lines read as `Current` and its transformers as
   `ApparentPower`, as Challenge 1 rates them.
+- **Breaking: `AcSolution` is `#[non_exhaustive]`, with a new field, `delta_mw`** (goal 3,
+  phase S4): the distributed slack's `Δ`, `None` with the reference bus's slack. Code outside
+  the crate can no longer build one by struct literal, or match it without `..`.
 
 ## [0.5.0](https://github.com/slitchfield/ybus/compare/v0.4.2...v0.5.0) - 2026-12-24
 

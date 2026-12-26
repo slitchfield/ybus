@@ -56,6 +56,8 @@ pub mod ac_fixture;
 pub mod accuracy;
 /// Hand-built cases for the DC power flow tests.
 pub mod dc_fixture;
+/// The SCOPF evaluator's hand-built GO network.
+pub mod go_network;
 /// MATPOWER's DC power flow results, to compare against.
 pub mod reference;
 

@@ -9,8 +9,9 @@
 //! [`GoInstance`] for the problem, with [`crate::case::go`].
 //!
 //! [`solution_files`] reads and writes the two files ([`ScopfSolution::read_files`],
-//! [`ScopfSolution::write_files`]), and [`evaluation`] scores a solution as the competition's
-//! evaluator did ([`evaluation::evaluate`]).
+//! [`ScopfSolution::write_files`]), [`evaluation`] scores a solution as the competition's
+//! evaluator did ([`evaluation::evaluate`]), and [`response`] answers each contingency of a
+//! given base case by a power flow ([`response::respond_all`]).
 //!
 //! Solutions are in the files' units (MW, MVAr, degrees and per unit), indexed by the
 //! instance's rows: bus row `i` is `instance.raw.buses[i]`, generator row `k` is
@@ -18,6 +19,7 @@
 //! `instance.contingencies.contingencies[c]`.
 
 pub mod evaluation;
+pub mod response;
 pub mod solution_files;
 
 use crate::case::go::GoInstance;
@@ -218,19 +220,20 @@ impl ScopfSolution {
     /// moves. What's left to fail is the flows, which no longer balance where a contingency
     /// took something out.
     pub fn carry_over(instance: &GoInstance, base: OperatingPoint) -> ScopfSolution {
-        let contingencies = instance
-            .outages
-            .iter()
-            .map(|outage| {
-                let mut point = base.clone();
-                for &k in &outage.generators {
-                    point.pg_mw[k] = 0.0;
-                    point.qg_mvar[k] = 0.0;
-                }
-                ContingencySolution::new(point, 0.0)
-            })
+        let contingencies = (0..instance.outages.len())
+            .map(|c| ScopfSolution::carried_over(instance, c, &base))
             .collect();
         ScopfSolution::new(base, contingencies)
+    }
+
+    /// [`ScopfSolution::carry_over`]'s response to contingency `c`
+    fn carried_over(instance: &GoInstance, c: usize, base: &OperatingPoint) -> ContingencySolution {
+        let mut point = base.clone();
+        for &k in &instance.outages[c].generators {
+            point.pg_mw[k] = 0.0;
+            point.qg_mvar[k] = 0.0;
+        }
+        ContingencySolution::new(point, 0.0)
     }
 
     /// Checks that the solution fits `instance`: a response per contingency, and in the base
