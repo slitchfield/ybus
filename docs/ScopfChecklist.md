@@ -1780,6 +1780,52 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
       case's soft limits, then check, cut, and solve again. It reports each round's cuts, cost
       and largest overload. Its defaults (`N`, the tolerance, the round limit) are set from
       trials on Networks 01 and 10, and reported to the maintainer before they're fixed.
+      - **Planned (2026-12-26):**
+        - **The API:** `scopf::dc::dc_scopf(instance, &DcScopfOptions)` and, with `rayon`,
+          `par_dc_scopf`, whose check runs in parallel (the OPF doesn't). The name follows
+          `dc_opf`. `DcScopfOptions` holds the round's `DcOpfOptions` (its `soft_limits` and
+          `constraints` set by the loop), the cuts per round `N`, the overload tolerance (MW),
+          the round limit and whether rounds warm-start.
+        - **Round 0** is the DC OPF of the instance's case with the base case's soft limits:
+          `base_case_soft_limits()` less its reactive balance, the real balance and the flow
+          limits at `δ` × Table 50, as the evaluator prices them and S6 will use; scaled by
+          `DcOpfOptions::with_soft_limits`.
+        - **Each round** checks every contingency at the round's dispatch (one
+          factorization, `DcCheck`'s), then chooses its candidates: for each contingency, its
+          worst overloaded branch, over the tolerance, whose pair isn't settled. A pair is
+          settled if it has a cut whose flow at the dispatch is the check's within the
+          tolerance: the OPF chose to pay its penalty, knowing it. So a contingency's second
+          branch can be cut once its worst is settled. The `N` largest candidates by overload
+          enter (ranking by overload is ranking by penalty, as decided): a new pair is
+          appended as a soft cut at `contingency_flow_penalty(K)`; a pair already cut, whose
+          cut no longer matches (a generator outage whose held participants changed), is
+          re-made in its place, keeping its row's position. All by one `DcCheck::cuts`.
+        - **It stops** when no candidate is left (`Secure`, even if settled pairs pay), at the
+          round limit (`RoundLimit`), or when a round's OPF fails, MIPS and its fall-back both
+          (`NotConverged`, with the solver's status), keeping the last converged round. A
+          failed round 0 is an error, as `dc_opf`'s.
+        - **Unchecked contingencies** (islands, short) are never cut; the solution reports them.
+        - **Each round's model** is built for its rows (`DcOpfModel::with_options`); a warm
+          start maps the last round's solution by its keys, the cuts by position, new rows at
+          0. Warm or cold is for the trials, after item 2's 18 iterations to the cold 13.
+        - **The solution:** the last converged round's `DcOpfSolution`, its cuts as
+          `(contingency, branch, LinearConstraint)`, the last check, the stop reason, and each
+          round's record: cuts added and re-made, generation cost, penalty (base case and
+          cuts), the largest overload and the number over the tolerance, settled or not,
+          iterations, and the time to solve and to check.
+        - **Trials** on Networks 01 and 10 (scenario 1) for the defaults, reported to the
+          maintainer before they're fixed: `N` of 10, 50 and every candidate; the tolerance at
+          1e-3 and 1e-2 MW (PowerModelsSecurityConstrained's is 1 MW, 0.01 p.u.); warm and
+          cold; the round limit from where the rounds stop.
+      - **Decided (2026-12-26), with the maintainer:**
+        - **The candidates:** each contingency's worst unsettled pair, as above. Refines the
+          decided rule (each violated contingency's worst branch), under which soft cuts the OPF
+          chooses to pay would keep the loop running to its limit. The alternatives were the
+          worst pair only, settled or not, and stopping on the overloads alone.
+        - **A failed round** stops the loop with the last converged round's dispatch. The
+          alternative was an error.
+        - **The base case's real balance** is soft, as the evaluator prices it. The alternative
+          was a hard balance.
 - [ ] **Tests:** on the evaluator's hand-built network, a contingency whose overload makes the
       loop redispatch, ending with no overload over the tolerance and a cost at least the DC
       OPF's; a contingency no dispatch can meet, paying its penalty, the loop still ending.
