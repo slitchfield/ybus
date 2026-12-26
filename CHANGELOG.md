@@ -145,6 +145,12 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   scenario, from the AC OPF's base case, 305 of the 377 contingencies are answered by the
   power flow, and the objective falls from 34.1 million to 10.2 million, still feasible.
   - `Evaluator::instance` and `Evaluator::participating_generators` (`G_Pk`).
+  - `scopf_evaluate --respond` scores the responses too, and `scripts/benchmark-scopf.sh`
+    passes it with `YBUS_BENCH_RESPOND=1`. Surveyed on all 240 Original Dataset scenarios
+    (`docs/benchmarks/scopf-s4-responses-2026-12-25.md`): the power flow answers 83% of the
+    245,702 contingencies, every solution stays feasible, and the summed objective falls to
+    27% of the carried-over baseline's. Most of the rest fall back for a voltage past its
+    emergency bounds, which only an OPF's response could avoid.
 
 ### Changed
 

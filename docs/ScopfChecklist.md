@@ -1203,6 +1203,10 @@ and the slacks can't be tested end to end without the reports.
 
 ## Phase S4: The contingency response
 
+**Complete (2026-12-25):** each contingency's response by a power flow, with a distributed
+slack and two-way voltage control, and the survey met its bar
+([`scopf-s4-responses-2026-12-25.md`](benchmarks/scopf-s4-responses-2026-12-25.md)).
+
 Planned 2026-12-25. One contingency's response to a given base case, the problem behind
 `solution2.txt`: its voltages, angles, reactive outputs, shunts and `Δ_k`, with the base case
 fixed. Each contingency is independent given the base case, so they run in parallel. S2's
@@ -1404,8 +1408,8 @@ MATPOWER's `enforce_q_lims`, only switches a bus from PV to PQ, never back.
       - **`ResponseSource`:** `PowerFlow { iterations }`, or `CarriedOver(Fallback)` with
         `Failed(PowerflowError)`, `NoParticipatingGenerators` (added: such a contingency's
         real power can't change, so the distributed slack has no unknown; a contingency with
-        no event is one), `Infeasible { evaluation }` (the power flow response's) or
-        `Costlier`. A feasible power flow response stands against an infeasible carried-over
+        no event is one), `Infeasible` or `Costlier`, each with the power flow response's
+        evaluation. A feasible power flow response stands against an infeasible carried-over
         one at any price.
         `ScopfSolution::carry_over`'s response is now built by one contingency at a time.
       - **On Network 01's scenario 1** (AC OPF base case, 1.6 s for the 377 contingencies,
@@ -1473,8 +1477,28 @@ MATPOWER's `enforce_q_lims`, only switches a bus from PV to PQ, never back.
          is diagnosed, and so is any `Costlier` fall-back.
       7. **The base case's balance residual,** recorded again (decision 4), as S3 did.
       8. **Times and peak memory,** recorded, not targeted: the responses' time above all.
-- [ ] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
+- [x] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
       CHANGELOG entry.
+      - **Done (2026-12-25), the bar met**
+        ([`scopf-s4-responses-2026-12-25.md`](benchmarks/scopf-s4-responses-2026-12-25.md)):
+        - **Items 1 to 4:** all 720 solutions scored on every contingency, within the limits,
+          with no OPF error; the three data tests passed first; every response feasible, and
+          every one below its baseline. The baseline is S3's bit for bit.
+        - **The improvement:** the summed objective falls to 27% of the baseline's; by
+          network, at the median, to about a quarter (Network 01), 0.002 to 0.01 (03), a
+          third to a half (05), a twentieth to a tenth (07) and 0.6 (10).
+        - **The sources:** the power flow answers 83% of the 245,702 contingencies. The rest
+          fall back for a voltage past its emergency bounds (38,591, Networks 01, 05 and 10),
+          the real power limits (3,178, Network 07's 53 line outages whose two participants
+          are at their maximum), overloads costing more than the carried-over imbalance (306,
+          eight line outages), non-convergence (59), islands of one empty bus (14), and
+          contingencies with no event (12). Each is diagnosed in the record.
+        - **Times:** 3 h 21 min, the responses 2 h 46 min of it.
+      - **Follow-ups,** none needed for the bar: an OPF response for the voltages and
+        overloads (S6, goal 7); with every participant held, a response leaving only the
+        change in losses unbalanced, which would beat carrying over on Network 07; leaving an
+        empty island out of the power flow; reusing the base case's model and Jacobian layout
+        across contingencies, the responses' main cost.
 
 ## Phase S5: A DC SCOPF, and contingency screening
 

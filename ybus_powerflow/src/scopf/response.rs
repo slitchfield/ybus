@@ -79,10 +79,9 @@ pub enum Fallback {
     },
     /// The power flow's response pays more penalty than the carried-over one
     Costlier {
-        /// The power flow's penalty ($/h, weighted as it enters the objective)
-        power_flow: f64,
-        /// The carried-over response's penalty
-        carried_over: f64,
+        /// The power flow response's evaluation: its penalty is `evaluation.penalty`, against
+        /// the carried-over response's in [`Response::evaluation`]
+        evaluation: Box<CaseEvaluation>,
     },
 }
 
@@ -239,8 +238,7 @@ fn fallback(power_flow: &CaseEvaluation, carried_over: &CaseEvaluation) -> Optio
         })
     } else if !carried_over.infeasible && power_flow.penalty > carried_over.penalty {
         Some(Fallback::Costlier {
-            power_flow: power_flow.penalty,
-            carried_over: carried_over.penalty,
+            evaluation: Box::new(power_flow.clone()),
         })
     } else {
         None
@@ -381,8 +379,7 @@ mod tests {
         assert_eq!(
             fallback(&evaluation(150.0, 0.0), &carried),
             Some(Fallback::Costlier {
-                power_flow: 150.0,
-                carried_over: 100.0
+                evaluation: Box::new(evaluation(150.0, 0.0))
             })
         );
         assert_eq!(
