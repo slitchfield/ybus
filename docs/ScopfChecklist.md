@@ -1551,6 +1551,14 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
       cut stays linear in the base dispatch. The check uses the evaluator's projected response
       (86), so a cut that's wrong where limits bind is corrected by a later round's. The
       alternative was branch outages only, as PyPSA has it.
+      - **Changed (2026-12-26, with the maintainer, planning item 4):** a later round would add
+        the same row again, so nothing would correct it, and limits bind almost everywhere: at
+        the DC OPF's dispatch, every checked generator outage has participants at a limit
+        (Network 01: 51 of 51, 2,053 of 2,550 participants' responses; Network 10: 31 of 31,
+        4,507 of 17,639). A cut is made at the response the check found instead, those at a
+        limit held there and the rest sharing by `α`: still linear, exact at that dispatch and
+        wherever the same participants are at their limits, and replaced by the loop when a
+        later check of the pair moves. See item 4.
 - [x] **How S5 is judged.** Decided: as a DC problem. Its survey records the rounds, the cuts,
       the time, the cost over the DC OPF's, and the DC overloads the check still finds.
       Scoring by the evaluator waits for S6, where an AC base case can use what S5 learns. The
@@ -1719,6 +1727,36 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
 - [ ] **The cuts:** a (contingency, branch) pair as a soft row of the previous items, in the
       form above. Tested: at a dispatch where no participant reaches a limit, the row's value
       is the check's flow.
+      - **Planned (2026-12-26):** `DcCheck::cut(c, branch, va_deg, pg_mw)`, a hard
+        `LinearConstraint` on the post-outage flow of `branch` (MW, in the angles and outputs),
+        bounded by ±RATE_C, which the loop makes soft with the new
+        `contingency_flow_penalty(K)`: Table 50 at `(1 − δ)/max(1, K)`, priced once per branch,
+        as the evaluator prices a branch on the larger of its ends.
+        - **No event:** `f_l = Bf_l·Va + pfinj_l`.
+        - **A branch outage `k`:** `f_l + LODF_lk·f_k`, terms on both branches' end angles
+          (merged where they share a bus), the phase shifts' constants in the bounds; one LODF
+          column.
+        - **A generator outage** (lost output `P_g`), at the check's response at the point:
+          the participants it found at a limit, `A`, held at it (`lim_j`), the rest, `F`,
+          sharing by `α`, so `Δ = (P_g − Σ_A (lim_j − p_j)) / Σ_F α_j`. With `w_l` the
+          `α`-weighted mean of branch `l`'s PTDF over `F`'s buses, the flow is
+          `Bf_l·Va + (w_l − PTDF_l,g)·P_g + Σ_A (w_l − PTDF_l,j)·p_j` plus the constant
+          `Σ_A (PTDF_l,j − w_l)·lim_j`: one PTDF row, and slack-independent, every injection
+          balancing. Exact at that dispatch, and wherever the same participants are at their
+          limits.
+        - **Refused,** with a new error naming the pair and why: an outage that islands the
+          network, a response the check finds short or that takes out several branches, the
+          outaged branch, or a branch out of service. `RowOutOfRange` for a row past its table.
+        - **The loop** (item 5) replaces a pair's cut when a later check finds it still over:
+          the same row, its position and blocks kept, the values read on the next solve.
+        - **Tests:** at the point it's made from, every cut's value (its terms at the angles
+          and outputs, less its constant) is the check's flow, within 1e-9 MW on the
+          hand-built ring and data-gated on Network 01's first scenario for every overloaded
+          contingency's worst branch; a branch outage's cut at any other point too; a
+          generator outage's at another dispatch with the same participants at their limits,
+          and not at one where a held participant comes off its limit; a DC OPF with a cut
+          keeps the check's flow within the rating; the refusals; the penalty's prices;
+          mutations.
 - [ ] **The screening loop:** `scopf::dc` (name settled in the item): the DC OPF with the base
       case's soft limits, then check, cut, and solve again. It reports each round's cuts, cost
       and largest overload. Its defaults (`N`, the tolerance, the round limit) are set from
