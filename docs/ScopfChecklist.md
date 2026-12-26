@@ -8,8 +8,8 @@ in detail. The later phases are coarse, and each is planned with the maintainer 
 comes. Each unchecked item of a planned phase is sized to be one commit.
 
 **Decision points** are marked **(Decision)**. The decisions of phases S0, S1 and S2 are made
-(2026-12-24), and S3's and S4's (2026-12-25); the rest are decided with the maintainer before
-the phase that needs each.
+(2026-12-24), S3's and S4's (2026-12-25), and S5's (2026-12-26); the rest are decided with
+the maintainer before the phase that needs each.
 
 ## Goals
 
@@ -1502,15 +1502,100 @@ MATPOWER's `enforce_q_lims`, only switches a bus from PV to PQ, never back.
 
 ## Phase S5: A DC SCOPF, and contingency screening
 
-Coarse, and kept only if S0 decides so. The DC preventive SCOPF of the goal's coarse plan,
-reshaped toward Challenge 1:
-- **Post-contingency flows by LODF** (branch outages) and by participation (generator outages,
-  `Δ_k` spread by `α_g`), as linear constraints on the base case dispatch, soft as in S3.
-- **Screening:** solve with a few contingencies, check all of them by the fast DC machinery, add
-  the worst, and solve again, until none is violated. This loop is what the AC SCOPF (S6) needs
-  too, so it's tested here on the cheap model first.
-- **(Decision)** The screening's rule: how many contingencies enter per round, and by which
-  measure (largest violation, or penalty).
+Planned 2026-12-26. A DC preventive SCOPF of Challenge 1: the base case dispatch chosen so that
+each contingency's post-outage DC flows stay within RATE_C, or pay for it as the evaluator
+prices overloads. Too many (contingency, branch) pairs to write out (Network 10: 2,402
+contingencies over about 10,000 branches), so contingencies enter by screening: solve, check
+every contingency, add the worst as cuts, and solve again. The loop is what S6 needs too, tried
+here on the cheap model first. S0 kept the phase.
+
+**How others do it** (read 2026-12-26):
+- **PowerModelsSecurityConstrained.jl** (`run_c1_scopf_ptdf_cuts!`, `src/util/scopf-iterative.jl`,
+  and `check_c1_contingencies_branch_power`, `src/util/contingency-filters.jl`), written for
+  Challenge 1:
+  - **The check:** each round, every contingency by a DC power flow on a copy of the network,
+    a generator outage's lost output spread over its area's participating generators by `α`.
+    A contingency is violated if its worst branch is over RATE_C by more than 0.01 p.u.
+  - **The cuts:** one per violated contingency, on its worst branch: a linear limit on that
+    branch's post-outage flow, written with PTDF weights on the base injections. At most
+    `k` new cuts in round `k`, and at most 10 of each kind (generator, branch); contingencies
+    are taken in order of equipment size, not of violation.
+  - **Hard limits:** an infeasible round stops the loop. A soft variant, with slacks at 5e5,
+    exists but the loop doesn't use it. The loop stops when no cut is found, or on its time
+    limit; its iteration limit is never read, and repeated cuts aren't blocked.
+- **PyPSA** (`optimize_security_constrained`): every branch outage's post-outage limits on
+  every branch at once, by BODF (its LODF), hard, with no screening. No generator outages.
+- **GridCal** (now VeraGrid): contingency analysis by LODF, but no contingency-constrained OPF
+  found.
+- **MATPOWER** has no SCOPF, but lets a caller add linear constraints on the OPF's variables
+  (`mpc.A`, `mpc.l`, `mpc.u`), the vehicle the cuts need here.
+
+What the library has: the DC OPF (MIPS, or the predictor-corrector), the DC model's `Bf`, and
+PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits in the DC OPF
+(S3 left them to S5), and a way to add constraints of the caller's.
+
+**Decisions** (decided with the maintainer, 2026-12-26):
+- [x] **The screening's rule.** Decided: each round, each violated contingency's worst branch,
+      ranked by its overload, the `N` largest entering as cuts (`N` a setting). It stops when no
+      overload is over a tolerance, or after a number of rounds. A single overload's penalty is
+      the same convex function of its size for every branch and contingency, so ranking by
+      overload is ranking by penalty. The alternatives were every violated pair each round,
+      PowerModelsSecurityConstrained's growing cap, and every pair at once, as PyPSA has it.
+- [x] **Hard or soft.** Decided: soft. Each cut's overload is priced in Table 50's blocks at
+      the contingency weight, `(1 − δ)/K`, and the base case's flow limits at `δ`, as the
+      evaluator scores them, so every round is feasible. The DC OPF gains the soft limits S3
+      deferred. The alternatives were hard limits, as both tools have them, and hard with a
+      soft fall-back.
+- [x] **Generator outages.** Decided: in the cuts, linearly: the lost generator's base output,
+      a variable, spread over its area's participating generators by `α`, unprojected, so a
+      cut stays linear in the base dispatch. The check uses the evaluator's projected response
+      (86), so a cut that's wrong where limits bind is corrected by a later round's. The
+      alternative was branch outages only, as PyPSA has it.
+- [x] **How S5 is judged.** Decided: as a DC problem. Its survey records the rounds, the cuts,
+      the time, the cost over the DC OPF's, and the DC overloads the check still finds.
+      Scoring by the evaluator waits for S6, where an AC base case can use what S5 learns. The
+      alternative was an AC trial now, the cuts added to the AC OPF.
+
+**Settled by the scope:**
+- **The data:** `contingency_case()`'s RATE_C for the cuts and the check, the base case's
+  RATE_A for its own limits. In DC a current rating is the MVA one, since `v` is 1.
+- **A cut's form:** a branch outage `k`'s flow on branch `l` is `Bf_l·Va + LODF_lk·Bf_k·Va`
+  (plus the phase shifters' constants), a sparse row in the angles. A generator outage's is
+  `Bf_l·Va + c_l·Pg_lost`, with `c_l` the PTDF row's weights on the participants' share minus
+  the lost generator's bus: one more coefficient. Neither is a dense PTDF row.
+- **Contingencies that island the network** are skipped by the check and reported, as S4's
+  power flow refuses them.
+
+**The items:**
+- [ ] **Soft limits in the DC OPF:** `DcOpfOptions` (or an argument, if the options must stay
+      `Copy`) takes S3's `SoftLimits`' flow and real balance penalties; a reactive one is
+      refused. Each penalty block is a variable bounded by its size, priced linearly, as S3's
+      AC form. Tested: with no violation needed, the hard OPF's solution; with a limit no
+      dispatch meets, the overload priced block by block.
+- [ ] **Constraints of the caller's in the DC OPF:** linear rows on the angles and outputs, in
+      case rows and the case's units, each with bounds and optionally a penalty, as MATPOWER's
+      `mpc.A`, `mpc.l`, `mpc.u`. The API is settled in this item from MATPOWER's and
+      PowerModels'. Tested: a row that binds moves the dispatch as the same constraint written
+      by hand into a case's limits does; a soft one pays its penalty.
+- [ ] **The DC check:** for a DC dispatch, each contingency's post-outage flows, by LODF
+      (branch outages) and PTDF with the projected `α` response (generator outages), their
+      overloads against RATE_C, and each contingency's worst branch. Tested against a DC power
+      flow of each outage, with the outputs set as the evaluator's (86) sets them.
+- [ ] **The cuts:** a (contingency, branch) pair as a soft row of the previous items, in the
+      form above. Tested: at a dispatch where no participant reaches a limit, the row's value
+      is the check's flow.
+- [ ] **The screening loop:** `scopf::dc` (name settled in the item): the DC OPF with the base
+      case's soft limits, then check, cut, and solve again. It reports each round's cuts, cost
+      and largest overload. Its defaults (`N`, the tolerance, the round limit) are set from
+      trials on Networks 01 and 10, and reported to the maintainer before they're fixed.
+- [ ] **Tests:** on the evaluator's hand-built network, a contingency whose overload makes the
+      loop redispatch, ending with no overload over the tolerance and a cost at least the DC
+      OPF's; a contingency no dispatch can meet, paying its penalty, the loop still ending.
+      Data-gated, on Network 01's scenario 1: the loop ends within its limits, with fewer
+      overloads than the DC OPF's dispatch.
+- [ ] **The survey's bar,** written before it runs.
+- [ ] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
+      CHANGELOG entry.
 
 ## Phase S6: The AC SCOPF
 
