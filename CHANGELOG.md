@@ -133,6 +133,18 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   bus may switch too, keeping the angles fixed. On case2383wp, MATPOWER's `AllAtOnce` holds
   266 generators and ends with the condition broken by up to 0.089 p.u.; `TwoWay` lets 18
   go and meets it.
+- **Each contingency's response by a power flow, `scopf::response`** (goal 3, phase S4), as
+  PowerModelsSecurityConstrained.jl answers Challenge 1's contingencies. Given a base case,
+  `respond` answers one contingency and `respond_all` (`par_respond_all` with `rayon`) every
+  one. Each is solved by the distributed slack over the contingency's participating
+  generators, weighted by their factors and held within their real power limits, with
+  `TwoWay` reactive limits around the base case's voltages and the switched shunts at the
+  base case's values. Where the power flow fails, or no generator participates, or its
+  response breaks a hard constraint or pays more than carrying the base case over, the
+  response is the carried-over one, and `ResponseSource` says why. On GO Network 01's first
+  scenario, from the AC OPF's base case, 305 of the 377 contingencies are answered by the
+  power flow, and the objective falls from 34.1 million to 10.2 million, still feasible.
+  - `Evaluator::instance` and `Evaluator::participating_generators` (`G_Pk`).
 
 ### Changed
 

@@ -597,6 +597,25 @@ impl<'a> Evaluator<'a> {
             .collect())
     }
 
+    /// The instance this evaluator scores solutions of.
+    pub fn instance(&self) -> &'a GoInstance {
+        self.instance
+    }
+
+    /// Which generators participate in contingency `c`'s real power response, counting from 0
+    /// (`evaluation.py`'s `set_ctg_data`, the formulation's `G_Pk`, equations 198 and 199):
+    /// those in service in the base case and not taken out by the contingency, in an area
+    /// whose generator or branch the contingency takes out (a branch touches both its ends'
+    /// areas). One entry per generator row.
+    ///
+    /// # Errors
+    ///
+    /// [`PowerflowError::RowOutOfRange`] if the instance has no contingency `c`.
+    pub fn participating_generators(&self, c: usize) -> Result<Vec<bool>, PowerflowError> {
+        self.check_contingency(c)?;
+        Ok(self.contingency_generators(c).1)
+    }
+
     fn check_contingency(&self, c: usize) -> Result<(), PowerflowError> {
         let count = self.instance.outages.len();
         if c < count {

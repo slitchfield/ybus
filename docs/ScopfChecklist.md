@@ -1376,7 +1376,7 @@ MATPOWER's `enforce_q_lims`, only switches a bus from PV to PQ, never back.
         with MATPOWER's residual 8.0e-5.
       - **Not in the C interface yet,** as the distributed slack isn't: `limits_code` maps
         only C's three codes.
-- [ ] **`scopf::response`:** one contingency's response from a base case. It builds the
+- [x] **`scopf::response`:** one contingency's response from a base case. It builds the
       contingency's case from `contingency_case()`, with the base case's voltages as set
       points and its outputs and shunts, weights the participating generators by their
       factors, solves, and returns a `ContingencySolution`. The response is the power flow's
@@ -1384,12 +1384,61 @@ MATPOWER's `enforce_q_lims`, only switches a bus from PV to PQ, never back.
       would, by `evaluate_contingency`; then it is the carried-over one. It reports which,
       and why. `ScopfSolution`'s constructor for a whole instance runs the contingencies in
       parallel with `rayon`, as `opf::batch` does.
-- [ ] **Tests:** on the evaluator's hand-built network, a generator outage whose response
+      - **Done:** `respond(&Evaluator, c, &base)` gives a `Response`: the
+        `ContingencySolution`, its `ResponseSource`, and its `CaseEvaluation`.
+        `respond_all(&Evaluator, base)`, and `par_respond_all` with `rayon` (`opf::batch`'s
+        `par_map`), give `Responses`: the `ScopfSolution`, with each contingency's source and
+        evaluation. They are free functions taking the `Evaluator`, not a `ScopfSolution`
+        constructor as planned, since each response is chosen by the evaluator's score, and
+        the sources and evaluations come back beside the solution.
+      - **The contingency's case:** `contingency_case()` with the outage applied, each bus
+        starting from the base case's voltage, and each generator's output and set point the
+        base case's. Each bus with a generator in service is made PV (the reference staying
+        the reference), and the others PQ, whatever the RAW file's types: the evaluator holds
+        every generator to (93 to 95). A reference bus losing its generators becomes PQ, and
+        `bustypes` makes the first PV bus the reference, its angle the base case's.
+      - **The weights:** `participation_factors` on `Evaluator::participating_generators`
+        (new, public, with `Evaluator::instance`), with `real_power_limits`, so the outputs
+        are the evaluator's (86). `ReactiveLimits::TwoWay`, Newton's method, MATPOWER's
+        tolerance.
+      - **`ResponseSource`:** `PowerFlow { iterations }`, or `CarriedOver(Fallback)` with
+        `Failed(PowerflowError)`, `NoParticipatingGenerators` (added: such a contingency's
+        real power can't change, so the distributed slack has no unknown; a contingency with
+        no event is one), `Infeasible { max_hard }` or `Costlier`. A feasible power flow
+        response stands against an infeasible carried-over one at any price.
+        `ScopfSolution::carry_over`'s response is now built by one contingency at a time.
+      - **On Network 01's scenario 1** (AC OPF base case, 1.6 s for the 377 contingencies,
+        in parallel, unoptimized): 305 answered by the power flow, 69 falling back for a
+        voltage bound (68 above EVHI, by up to 8.9e-3 p.u., one below EVLO by 4.4e-2), 3 not
+        converging. The objective is 10.2 million, against 34.1 million carried over, and
+        feasible. The voltage overruns are at buses the power flow can't hold: a response
+        moving them is an OPF's, the fall-back deferred to S6 and goal 7.
+- [x] **Tests:** on the evaluator's hand-built network, a generator outage whose response
       balances (`Δ_k` within the power flow's tolerance of the lost output over the factors),
       with (93 to 95) within the evaluator's tolerance, scoring below the carried-over one; a
       contingency the power flow can't meet, falling back. Data-gated, on GO Network 01's
       scenario 1: every contingency's response is feasible, and the score is below S3's
       baseline's.
+      - **Done** (`scopf_response_test.rs`; the network moved to `common::go_network`,
+        shared with the evaluator's tests): the network with generator (3, '2') in service
+        and its reactive range narrowed, from a base case solved by a power flow. The outage
+        of (3, '1') is answered with `Δ_k` = 6 MW within 1e-6 (30 MW over α = 5, lossless),
+        every output within 1e-9 of `contingency_real_power`'s, (3, '2') held at its lower
+        reactive limit with bus 3's voltage above the base case's, (93 to 95) within 1e-9,
+        and a penalty below 1e-6 against the carried-over one's, over $10,000. Falling back: both
+        branch outages, which island the network (`Failed`), and the contingency with no
+        event, and the generator outage without (3, '2') (`NoParticipatingGenerators`).
+        `respond_all` matches `respond` for each, and `par_respond_all` matches it. The
+        refusals. A unit test of the choice: infeasible, costlier, equal, and against an
+        infeasible carried-over response. Data-gated, Network 01's scenario 1: every power
+        flow response's outputs within 1e-9 relative of `contingency_real_power`'s, (93 to
+        95) within 1e-6, more than 250 by the power flow, feasible, and the objective below
+        half the carried-over one's.
+      - **Mutations:** seven of eight caught: every generator weighted, the RAW's set points
+        kept, its bus types kept, the shunts at BINIT, infeasible responses kept, no real
+        power limits, no reactive limits. Three (the set points, the shunts, the real power
+        limits) only by the data-gated test, so not in CI. Starting from the RAW's voltages
+        instead of the base case's isn't caught: it only moves Newton's start.
 - [ ] **The survey's bar,** written before it runs.
 - [ ] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
       CHANGELOG entry.

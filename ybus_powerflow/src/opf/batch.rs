@@ -246,7 +246,7 @@ pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync 
 }
 
 #[cfg(not(feature = "rayon"))]
-fn par_map<T, R>(_: &[T], _: impl Fn(&T) -> R) -> Vec<R> {
+pub(crate) fn par_map<T, R>(_: &[T], _: impl Fn(&T) -> R) -> Vec<R> {
     unreachable!("the parallel forms need the rayon feature")
 }
 
