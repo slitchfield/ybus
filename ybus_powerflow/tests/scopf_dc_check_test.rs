@@ -10,9 +10,14 @@ use common::go_network::{self, GEN_3_1_OUT, LINE_1_2, NO_EVENT, RAW, TRANSFORMER
 use ybus_powerflow::case::go::GoInstance;
 use ybus_powerflow::case::Case;
 use ybus_powerflow::dc::{dc_power_flow, DcModel, DcOptions};
-use ybus_powerflow::opf::dc::dc_opf;
+use ybus_powerflow::opf::ac::SoftLimits;
+use ybus_powerflow::opf::dc::{
+    dc_opf, dc_opf_with_options, DcOpfOptions, DcVariable, LinearConstraint,
+};
 use ybus_powerflow::scopf::dc::{ContingencyCheck, DcCheck, PostOutage, Unchecked};
-use ybus_powerflow::scopf::evaluation::Evaluator;
+use ybus_powerflow::scopf::evaluation::{
+    contingency_flow_penalty, Evaluator, BASE_CASE_WEIGHT, PENALTY_BLOCKS_MVA, PENALTY_PRICES,
+};
 use ybus_powerflow::PowerflowError;
 
 /// The hand-built network closed into a ring by a line 1–4 (x = 0.2, rated 100 MVA, 120 in a
@@ -39,6 +44,59 @@ fn shifted_ring() -> String {
     let raw = ring();
     assert!(raw.contains(winding));
     raw.replacen(winding, "1.0,230.0,10.0,50.0,0.0,60.0,", 1)
+}
+
+/// The ring with bus 2 in area 2 and its load at 250 MW, so (2, '1') ([50, 150] MW, α = 3)
+/// joins (3, '2') in making up (3, '1')'s outage
+fn two_participants() -> String {
+    let bus_2 = "2,'',230.0,2,1,1,1,";
+    let load = "2,'1',1,1,1,100.0,";
+    let raw = ring();
+    assert!(raw.contains(bus_2) && raw.contains(load));
+    raw.replacen(bus_2, "2,'',230.0,2,2,1,1,", 1)
+        .replacen(load, "2,'1',1,1,1,250.0,", 1)
+}
+
+/// The flow (MW) a cut describes at a point: its terms' value, plus the constant its bounds
+/// carry, `rating − upper`
+fn cut_flow(cut: &LinearConstraint, rating: f64, va_deg: &[f64], pg_mw: &[f64]) -> f64 {
+    let value: f64 = (cut.terms.iter())
+        .map(|&(variable, a)| match variable {
+            DcVariable::Va(i) => a * va_deg[i],
+            DcVariable::Pg(k) => a * pg_mw[k],
+        })
+        .sum();
+    value + rating - cut.upper
+}
+
+/// The largest difference (MW) between the flow on every branch in service, but an outaged
+/// one, of every checked contingency at `at`, and its cut's, made at `from`
+fn cut_difference(
+    instance: &GoInstance,
+    check: &DcCheck,
+    from: (&[f64], &[f64]),
+    at: (&[f64], &[f64]),
+    contingencies: &[usize],
+) -> f64 {
+    let mut worst = 0.0_f64;
+    for &c in contingencies {
+        let PostOutage::Flows(flows) = check.post_outage(c, at.0, at.1).unwrap() else {
+            continue;
+        };
+        for (k, branch) in instance.case.branch.iter().enumerate() {
+            if !branch.status || instance.outages[c].branches.contains(&k) {
+                continue;
+            }
+            let cut = check.cut(c, k, from.0, from.1).unwrap();
+            assert!(cut.penalty.is_none());
+            // Bounds of ±rating, less the same constant
+            let constant = branch.rate_c_mva - cut.upper;
+            assert!((cut.lower + branch.rate_c_mva + constant).abs() < 1e-9);
+            let found = cut_flow(&cut, branch.rate_c_mva, at.0, at.1);
+            worst = worst.max((found - flows.pf_mw()[k]).abs());
+        }
+    }
+    worst
 }
 
 /// A balanced DC point of `instance` with the generators at `pg_mw`, the reference bus's
@@ -324,6 +382,238 @@ fn a_contingency_taking_out_several_branches_is_not_checked() {
 }
 
 #[test]
+fn every_cut_is_the_check_s_flow_at_its_point() {
+    let all = [LINE_1_2, GEN_3_1_OUT, NO_EVENT, TRANSFORMER_OUT];
+    for (test, raw) in [("ring_cuts", ring()), ("shifted_ring_cuts", shifted_ring())] {
+        let instance = go_network::network_from(test, &raw);
+        let check = DcCheck::new(&Evaluator::new(&instance).unwrap()).unwrap();
+        let (va_deg, pg_mw, _) = dc_point(&instance, &[0.0, 50.0, 30.0, 10.0]);
+        let point = (&va_deg[..], &pg_mw[..]);
+        let difference = cut_difference(&instance, &check, point, point, &all);
+        assert!(difference < 1e-9, "{test}: {difference}");
+        // A branch outage's cut, at any other point
+        let (va_other, pg_other, _) = dc_point(&instance, &[0.0, 80.0, 5.0, 60.0]);
+        let other = (&va_other[..], &pg_other[..]);
+        let difference = cut_difference(
+            &instance,
+            &check,
+            point,
+            other,
+            &[LINE_1_2, NO_EVENT, TRANSFORMER_OUT],
+        );
+        assert!(difference < 1e-9, "{test}: {difference}");
+    }
+    // A contingency taking out a generator and a branch, which Challenge 1's don't, with two
+    //   participants, one held at its limit
+    let mut instance = go_network::network_from("mixed_cuts", &two_participants());
+    instance.outages[GEN_3_1_OUT].branches.push(0);
+    let check = DcCheck::new(&Evaluator::new(&instance).unwrap()).unwrap();
+    let (va_deg, pg_mw, _) = dc_point(&instance, &[0.0, 145.0, 30.0, 10.0]);
+    let point = (&va_deg[..], &pg_mw[..]);
+    let PostOutage::Flows(flows) = check.post_outage(GEN_3_1_OUT, point.0, point.1).unwrap() else {
+        panic!("checked");
+    };
+    assert_eq!(flows.pf_mw()[0], 0.0);
+    let difference = cut_difference(&instance, &check, point, point, &[GEN_3_1_OUT]);
+    assert!(difference < 1e-9, "{difference}");
+}
+
+#[test]
+fn a_generator_outage_s_cut_holds_while_the_same_participants_are_at_their_limits() {
+    let instance = go_network::network_from("two_participants", &two_participants());
+    let evaluator = Evaluator::new(&instance).unwrap();
+    assert_eq!(
+        evaluator.participating_generators(GEN_3_1_OUT).unwrap(),
+        [false, true, false, true]
+    );
+    let check = DcCheck::new(&evaluator).unwrap();
+    // (3, '1')'s 30 MW: (2, '1'), from 145 MW, reaches its 150 MW maximum at Δ = 5/3, and
+    //   (3, '2') makes up the other 25 MW, at Δ = 5
+    let (va_deg, pg_mw, _) = dc_point(&instance, &[0.0, 145.0, 30.0, 10.0]);
+    let PostOutage::Flows(flows) = check.post_outage(GEN_3_1_OUT, &va_deg, &pg_mw).unwrap() else {
+        panic!("checked");
+    };
+    assert!((flows.delta_mw - 5.0).abs() < 1e-12);
+    let point = (&va_deg[..], &pg_mw[..]);
+    assert!(cut_difference(&instance, &check, point, point, &[GEN_3_1_OUT]) < 1e-9);
+    // The held participant's term, (w − PTDF) on its output, makes the cut exact as it moves
+    //   at its limit: from 148 MW, (3, '2') makes up 28 MW
+    let (va_other, pg_other, _) = dc_point(&instance, &[0.0, 148.0, 30.0, 20.0]);
+    let other = (&va_other[..], &pg_other[..]);
+    let difference = cut_difference(&instance, &check, point, other, &[GEN_3_1_OUT]);
+    assert!(difference < 1e-9, "{difference}");
+    // From 130 MW, (2, '1') stays within its limits, sharing by α, and the cut, holding it
+    //   at 150, is wrong
+    let (va_off, pg_off, _) = dc_point(&instance, &[0.0, 130.0, 30.0, 10.0]);
+    let off = (&va_off[..], &pg_off[..]);
+    let difference = cut_difference(&instance, &check, point, off, &[GEN_3_1_OUT]);
+    assert!(difference > 1.0, "{difference}");
+    // Re-made there, it's exact again
+    assert!(cut_difference(&instance, &check, off, off, &[GEN_3_1_OUT]) < 1e-9);
+
+    // (3, '1') drawing 20 MW: they shed it, (2, '1') from 55 MW to its 50 MW minimum at
+    //   Δ = −5/3, and (3, '2') the other 15 MW, at Δ = −3
+    let (va_deg, pg_mw, _) = dc_point(&instance, &[0.0, 55.0, -20.0, 40.0]);
+    let PostOutage::Flows(flows) = check.post_outage(GEN_3_1_OUT, &va_deg, &pg_mw).unwrap() else {
+        panic!("checked");
+    };
+    assert!((flows.delta_mw + 3.0).abs() < 1e-12);
+    let point = (&va_deg[..], &pg_mw[..]);
+    assert!(cut_difference(&instance, &check, point, point, &[GEN_3_1_OUT]) < 1e-9);
+    let (va_other, pg_other, _) = dc_point(&instance, &[0.0, 52.0, -20.0, 30.0]);
+    let other = (&va_other[..], &pg_other[..]);
+    let difference = cut_difference(&instance, &check, point, other, &[GEN_3_1_OUT]);
+    assert!(difference < 1e-9, "{difference}");
+}
+
+#[test]
+fn a_dc_opf_with_a_cut_keeps_the_contingency_s_flow_within_its_rating() {
+    // Bus 2's load at 150 MW, its generator ((2, '1'), [50, 150] MW) dearer than the others:
+    //   the OPF imports 100 MW, which with line 1–2 out all reaches bus 2 through the
+    //   transformer, rated 60 MW in a contingency
+    let load = "2,'1',1,1,1,100.0,";
+    let raw = ring().replacen(load, "2,'1',1,1,1,150.0,", 1);
+    let instance = go_network::network_from("ring_opf_cut", &raw);
+    let check = DcCheck::new(&Evaluator::new(&instance).unwrap()).unwrap();
+    let opf = dc_opf(&instance.case).unwrap();
+    assert!(opf.converged());
+    assert!((opf.pg_mw[1] - 50.0).abs() < 1e-4, "{}", opf.pg_mw[1]);
+    let overloads =
+        |va_deg: &[f64], pg_mw: &[f64]| match &check.check(va_deg, pg_mw).unwrap()[LINE_1_2] {
+            ContingencyCheck::Checked(overloads) => overloads.worst.unwrap(),
+            other => panic!("{other:?}"),
+        };
+    let worst = overloads(&opf.va_deg, &opf.pg_mw);
+    assert_eq!(worst.branch, RING_TRANSFORMER);
+    assert!((worst.excess_mw - 40.0).abs() < 1e-3, "{}", worst.excess_mw);
+    let cut = check
+        .cut(LINE_1_2, RING_TRANSFORMER, &opf.va_deg, &opf.pg_mw)
+        .unwrap();
+    // Hard, and soft at the evaluator's price, which is dearer than the 10 $/MWh it costs to
+    //   keep: either way, (2, '1') makes up 40 MW more, and the transformer carries 60 MW
+    let penalty = contingency_flow_penalty(instance.outages.len());
+    for constraint in [cut.clone(), cut.soft(penalty)] {
+        let soft = constraint.penalty.is_some();
+        let mut options = DcOpfOptions::with_soft_limits(SoftLimits::default());
+        options.constraints = vec![constraint];
+        let secure = dc_opf_with_options(&instance.case, &options).unwrap();
+        assert!(secure.converged(), "soft {soft}");
+        assert!(
+            (secure.pg_mw[1] - 90.0).abs() < 1e-3,
+            "soft {soft}: {}",
+            secure.pg_mw[1]
+        );
+        let worst = overloads(&secure.va_deg, &secure.pg_mw);
+        assert!(worst.excess_mw < 1e-3, "soft {soft}: {}", worst.excess_mw);
+        assert!((secure.constraint_value[0] - worst.flow_mw).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn a_contingency_flow_is_priced_as_the_evaluator_weights_it() {
+    let penalty = contingency_flow_penalty(4);
+    let weight = (1.0 - BASE_CASE_WEIGHT) / 4.0;
+    let [first, second] = PENALTY_BLOCKS_MVA;
+    let expected: Vec<(f64, f64)> = [first, second, f64::INFINITY]
+        .into_iter()
+        .zip(PENALTY_PRICES.map(|price| weight * price))
+        .collect();
+    let blocks: Vec<(f64, f64)> = (penalty.blocks().iter())
+        .map(|block| (block.size, block.price))
+        .collect();
+    assert_eq!(blocks, expected);
+    // With no contingencies, as one
+    assert_eq!(contingency_flow_penalty(0), contingency_flow_penalty(1));
+}
+
+#[test]
+fn cuts_that_can_t_be_written_are_refused() {
+    let instance = go_network::network("chain_cuts");
+    let check = DcCheck::new(&Evaluator::new(&instance).unwrap()).unwrap();
+    let (va_deg, pg_mw, _) = dc_point(&instance, &[0.0, 50.0, 30.0, 0.0]);
+    let reason = |c: usize, k: usize| match check.cut(c, k, &va_deg, &pg_mw) {
+        Err(PowerflowError::InvalidCut {
+            contingency,
+            branch,
+            reason,
+        }) => {
+            assert_eq!((contingency, branch), (c, k));
+            reason
+        }
+        other => panic!("{other:?}"),
+    };
+    // A bridge, and (3, '1') with nobody to make it up
+    assert_eq!(reason(LINE_1_2, 1), "the contingency islands the network");
+    assert_eq!(
+        reason(GEN_3_1_OUT, 1),
+        "the participants can't make up the contingency's lost output"
+    );
+    assert_eq!(
+        reason(TRANSFORMER_OUT, 2),
+        "the contingency takes the branch out"
+    );
+    // Several at once: the first refusal, in order
+    assert!(matches!(
+        check.cuts(
+            &[(NO_EVENT, 0), (TRANSFORMER_OUT, 2), (LINE_1_2, 1)],
+            &va_deg,
+            &pg_mw
+        ),
+        Err(PowerflowError::InvalidCut {
+            contingency: TRANSFORMER_OUT,
+            ..
+        })
+    ));
+    assert_eq!(check.cuts(&[], &va_deg, &pg_mw).unwrap(), []);
+    assert!(matches!(
+        check.cut(4, 0, &va_deg, &pg_mw),
+        Err(PowerflowError::RowOutOfRange {
+            table: "contingency",
+            ..
+        })
+    ));
+    assert!(matches!(
+        check.cut(NO_EVENT, 3, &va_deg, &pg_mw),
+        Err(PowerflowError::RowOutOfRange {
+            table: "branch",
+            ..
+        })
+    ));
+    assert!(matches!(
+        check.cut(NO_EVENT, 0, &va_deg[..3], &pg_mw),
+        Err(PowerflowError::SolutionMismatch { .. })
+    ));
+
+    // A branch out of service, and a contingency taking out two
+    let line_1_2 = "1,2,'1',0.0,0.1,0.0,50.0,0.0,60.0,0.0,0.0,0.0,0.0,1,";
+    let raw = ring().replacen(
+        line_1_2,
+        &line_1_2.replace(",0.0,0.0,0.0,0.0,1,", ",0.0,0.0,0.0,0.0,0,"),
+        1,
+    );
+    let mut instance = go_network::network_from("ring_cuts_refused", &raw);
+    instance.outages[TRANSFORMER_OUT].branches.push(1);
+    let check = DcCheck::new(&Evaluator::new(&instance).unwrap()).unwrap();
+    let (va_deg, pg_mw, _) = dc_point(&instance, &[0.0, 50.0, 30.0, 10.0]);
+    let reason = |c: usize, k: usize| match check.cut(c, k, &va_deg, &pg_mw) {
+        Err(PowerflowError::InvalidCut { reason, .. }) => reason,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(reason(NO_EVENT, 0), "the branch is out of service");
+    assert_eq!(
+        reason(TRANSFORMER_OUT, 2),
+        "the contingency takes out more than one branch"
+    );
+    // The outage of a branch already out leaves the base flow, as the check finds it
+    let cut = check.cut(LINE_1_2, 2, &va_deg, &pg_mw).unwrap();
+    let PostOutage::Flows(flows) = check.post_outage(LINE_1_2, &va_deg, &pg_mw).unwrap() else {
+        panic!("checked");
+    };
+    let rating = instance.case.branch[2].rate_c_mva;
+    assert!((cut_flow(&cut, rating, &va_deg, &pg_mw) - flows.pf_mw()[2]).abs() < 1e-9);
+}
+
+#[test]
 fn bad_points_and_contingencies_are_refused() {
     let instance = go_network::network("refusals");
     let evaluator = Evaluator::new(&instance).unwrap();
@@ -398,4 +688,34 @@ fn network_01_s_flows_are_dc_power_flows_of_its_outages() {
     assert_eq!(checked + islands + short, checks.len());
     assert!(checked > 300, "{checked}");
     assert!(worst < 1e-6, "{worst}");
+
+    // Each overloaded contingency's worst branch's cut is the check's flow at the point
+    let point = (&va_deg[..], &pg_mw[..]);
+    let (mut cuts, mut largest) = (0, 0.0_f64);
+    for (c, result) in checks.iter().enumerate() {
+        let ContingencyCheck::Checked(overloads) = result else {
+            continue;
+        };
+        let Some(worst) = overloads.worst.filter(|_| overloads.overloaded > 0) else {
+            continue;
+        };
+        let cut = check.cut(c, worst.branch, point.0, point.1).unwrap();
+        let found = cut_flow(&cut, worst.rating_mw, point.0, point.1);
+        largest = largest.max((found - worst.flow_mw).abs());
+        cuts += 1;
+    }
+    eprintln!("{cuts} cuts, within {largest:e} MW of the check's flows");
+    assert_eq!(cuts, overloaded);
+    assert!(largest < 1e-6, "{largest}");
+    // Made together, they're the same, in order
+    let pairs: Vec<(usize, usize)> = (checks.iter().enumerate())
+        .filter_map(|(c, result)| match result {
+            ContingencyCheck::Checked(o) if o.overloaded > 0 => Some((c, o.worst.unwrap().branch)),
+            _ => None,
+        })
+        .collect();
+    let together = check.cuts(&pairs, point.0, point.1).unwrap();
+    for (&(c, k), cut) in pairs.iter().zip(&together) {
+        assert_eq!(*cut, check.cut(c, k, point.0, point.1).unwrap());
+    }
 }

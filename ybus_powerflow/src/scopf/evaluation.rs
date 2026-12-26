@@ -76,6 +76,22 @@ pub fn base_case_soft_limits() -> SoftLimits {
     }
 }
 
+/// The price of one contingency's flow over a branch's rating, for a cut
+/// ([`DcCheck::cut`](super::dc::DcCheck::cut)) made soft with
+/// [`LinearConstraint::soft`](crate::opf::dc::LinearConstraint::soft): Table 50's blocks
+/// ([`PENALTY_BLOCKS_MVA`], then unbounded, at [`PENALTY_PRICES`]) weighted by
+/// `(1 − δ)/max(1, K)` ([`BASE_CASE_WEIGHT`]), as one of `contingencies` (`K`) contingencies'
+/// penalty enters the objective. The evaluator prices a branch once, on the larger of its
+/// ends' excesses, so one cut per branch and contingency.
+pub fn contingency_flow_penalty(contingencies: usize) -> Penalty {
+    let [first, second] = PENALTY_BLOCKS_MVA;
+    let weight = (1.0 - BASE_CASE_WEIGHT) / f64::max(1.0, contingencies as f64);
+    let blocks = [first, second, f64::INFINITY]
+        .into_iter()
+        .zip(PENALTY_PRICES.map(|price| weight * price));
+    Penalty::new(blocks).expect("Table 50 is convex")
+}
+
 /// The largest violation of one kind of constraint, and where it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]

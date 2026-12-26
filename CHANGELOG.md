@@ -190,6 +190,16 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   parallel, bit for bit. On Network 01's first scenario, every contingency's flows match a
   DC power flow of its outage within 7.2e-12 MW; on Network 10's, its 2,402 contingencies are
   checked in 1.2 s, or 0.63 s in parallel, in a test build (opt-level 1).
+- **DC contingency cuts, `DcCheck::cut` and `DcCheck::cuts`** (goal 3, phase S5): a
+  contingency's post-outage flow on a branch as a `LinearConstraint` on the base case's angles
+  and outputs, bounded by the branch's contingency rating, for a DC OPF to keep. A branch
+  outage's is exact at any point; a generator outage's is linearised at the response the check
+  finds, its participants at a limit held there, exact wherever the same ones are at their
+  limits. `cuts` makes several from one factorization (43 on Network 10 in 58 ms, against
+  3.0 s one at a time). `scopf::evaluation::contingency_flow_penalty` prices a cut as the
+  evaluator would charge its violation, and the new `PowerflowError::InvalidCut` refuses one
+  that can't be written: for a contingency whose flows aren't checked, its own outaged branch,
+  or a branch out of service.
 
 ### Changed
 

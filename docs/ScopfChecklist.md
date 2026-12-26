@@ -1724,7 +1724,7 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
         contingencies, a test build, at opt-level 1): the check in 1.19 s, 0.63 s in parallel,
         after 0.14 s to set it up; the DC OPF took 10.7 s. At its dispatch, 43 contingencies
         overload a branch, none islands, and none is short.
-- [ ] **The cuts:** a (contingency, branch) pair as a soft row of the previous items, in the
+- [x] **The cuts:** a (contingency, branch) pair as a soft row of the previous items, in the
       form above. Tested: at a dispatch where no participant reaches a limit, the row's value
       is the check's flow.
       - **Planned (2026-12-26):** `DcCheck::cut(c, branch, va_deg, pg_mw)`, a hard
@@ -1757,6 +1757,25 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
           and not at one where a held participant comes off its limit; a DC OPF with a cut
           keeps the check's flow within the rating; the refusals; the penalty's prices;
           mutations.
+      - **Done (2026-12-26):** as planned, with `DcCheck::cuts` added: each `cut` factors the
+        network, 69 ms on Network 10 (43 cuts in 3.0 s, against the check's 1.2 s), so `cuts`
+        makes several from one factorization, the same cuts in order (43 in 58 ms; Network
+        10's 31 generator outages' worst branches in 41 ms, 148 terms each on average, from the
+        held participants). A participant with `α = 0` within its limits takes no term. A
+        contingency taking out a branch and a generator, which Challenge 1 has none of, is cut
+        too: both branches' flows with the response, then the LODF.
+      - **Tests** (`scopf_dc_check_test.rs`, 14 in all with the check's): every cut on the
+        ring, with and without the phase shift, is the check's flow at its point within 1e-9
+        MW, and a branch outage's at another point; with bus 2 in area 2, so (3, '1')'s outage
+        has two participants, the cut holds with one held at its maximum as it moves there,
+        is wrong by over 1 MW once it comes off, and holds with one held at its minimum (the
+        lost generator drawing 20 MW); a mixed outage; a DC OPF of the ring at 150 MW of load
+        with the cut on the transformer after line 1–2's outage, hard and at
+        `contingency_flow_penalty`, raises (2, '1') from 50 to 90 MW and keeps the flow within
+        1e-3 MW of RATE_C; the penalty's blocks; the refusals, and `cuts`'s first in order.
+        Data-gated: Network 01's 209 overloaded contingencies' worst branches' cuts within
+        2.3e-13 MW of the check's flows, and `cuts` equal to `cut` one by one. Mutations: 17
+        of 17 caught, after the minimum hold was added for the one that survived.
 - [ ] **The screening loop:** `scopf::dc` (name settled in the item): the DC OPF with the base
       case's soft limits, then check, cut, and solve again. It reports each round's cuts, cost
       and largest overload. Its defaults (`N`, the tolerance, the round limit) are set from

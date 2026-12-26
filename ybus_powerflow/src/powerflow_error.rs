@@ -224,6 +224,17 @@ pub enum PowerflowError {
         /// What is wrong with it.
         reason: &'static str,
     },
+    /// A DC contingency cut ([`DcCheck::cut`](crate::scopf::dc::DcCheck::cut)) that can't be
+    /// written: for a contingency whose flows aren't checked, for its own outaged branch, or for
+    /// a branch out of service.
+    InvalidCut {
+        /// The contingency's index in the instance's outages.
+        contingency: usize,
+        /// The case branch row.
+        branch: usize,
+        /// Why it can't be written.
+        reason: &'static str,
+    },
     /// The AC power flow didn't meet its tolerance within its iteration limit.
     NoConvergence {
         /// How many Newton iterations were taken.
@@ -401,6 +412,14 @@ impl fmt::Display for PowerflowError {
             PowerflowError::InvalidConstraint { constraint, reason } => {
                 write!(f, "invalid DC OPF constraint {constraint}: {reason}")
             }
+            PowerflowError::InvalidCut {
+                contingency,
+                branch,
+                reason,
+            } => write!(
+                f,
+                "no cut for contingency {contingency} on branch row {branch}: {reason}"
+            ),
             PowerflowError::NoConvergence {
                 iterations,
                 mismatch_pu,

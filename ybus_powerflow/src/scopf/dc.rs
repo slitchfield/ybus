@@ -1,5 +1,5 @@
 //! The DC security-constrained OPF of Challenge 1 (S5 of `docs/ScopfChecklist.md`): so far, the
-//! DC contingency check, which screening will use to choose its cuts.
+//! DC contingency check, which screening will use to choose its cuts, and the cuts.
 //!
 //! [`DcCheck`] takes a base case DC point, the OPF's angles and outputs, and finds each
 //! contingency's post-outage DC flows and their overloads against the contingency ratings
@@ -21,13 +21,31 @@
 //! constraint written in those angles evaluates to, even where the OPF's balance is soft. A
 //! rating is taken as the evaluator takes it, literally: a RATE_C of 0 allows no flow.
 //!
+//! [`DcCheck::cut`] writes one branch's post-outage flow as a [`LinearConstraint`] on the
+//! base case's angles and outputs, bounded by its contingency rating, for a DC OPF to keep
+//! (made soft by [`contingency_flow_penalty`], as the evaluator prices it):
+//!
+//! - **A branch outage** `k`: `f_l + LODF_lk·f_k`, each base flow `Bf·Va` plus its phase
+//!   shift's constant, which goes in the bounds. Exact at any point.
+//! - **A generator outage** is linearised at the response the check finds at the given point:
+//!   the participants it finds at a limit held there, the rest sharing the lost output less
+//!   what the held ones make up by `α`. With `w_l` the `α`-weighted mean of branch `l`'s PTDF
+//!   over those free to move, the flow is `f_l + Σ (w_l − PTDF_l,g)·p_g` over the lost
+//!   generators and the held participants, plus `Σ (PTDF_l,j − w_l)·lim_j` over the held ones:
+//!   every injection it moves balanced, so it doesn't depend on the slack. Exact at that
+//!   point, and wherever the same participants are at their limits; elsewhere, a later check
+//!   finds it out. If none is free to move, the reference bus takes up the rest.
+//!
+//! [`contingency_flow_penalty`]: super::evaluation::contingency_flow_penalty
 //! [`GoInstance::contingency_case`]: crate::case::go::GoInstance::contingency_case
 //! [`DcSensitivity::lodf_columns`]: crate::dc::DcSensitivity::lodf_columns
+use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use super::evaluation::{Evaluator, Participant};
 use crate::dc::{DcModel, DcOptions};
 use crate::dc::{DcSensitivity, PtdfSlack};
+use crate::opf::dc::{DcVariable, LinearConstraint};
 use crate::powerflow_error::PowerflowError;
 
 /// How far a generator outage's participants may fall short of making up its lost output
@@ -229,18 +247,176 @@ impl DcCheck {
         va_deg: &[f64],
         pg_mw: &[f64],
     ) -> Result<PostOutage, PowerflowError> {
-        let count = self.contingencies.len();
-        if c >= count {
-            return Err(PowerflowError::RowOutOfRange {
-                table: "contingency",
-                row: c,
-                len: count,
-            });
-        }
+        self.contingency(c)?;
         let base = self.base_flows(va_deg, pg_mw)?;
         let study = self.model.study(&DcOptions::default())?;
         let sensitivity = study.sensitivity(PtdfSlack::Reference)?;
         self.flows(&sensitivity, c, &base, pg_mw)
+    }
+
+    /// Contingency `c`'s post-outage flow on the case branch row `branch`, as a hard
+    /// constraint on the base case's angles (degrees) and outputs (MW) bounded by the branch's
+    /// contingency rating (MW), linearised at the base point `va_deg` and `pg_mw`; see the
+    /// [module](self) for its form. Its terms at a point are the flow less a constant, which
+    /// its bounds carry: the flow is the terms' value plus `rating − upper`. Make it soft with
+    /// [`LinearConstraint::soft`] and [`contingency_flow_penalty`] for the penalty the
+    /// evaluator would charge.
+    ///
+    /// At the base point, the flow it describes is [`DcCheck::post_outage`]'s. Each call
+    /// factors the network; [`DcCheck::cuts`] makes several from one factorization.
+    ///
+    /// # Errors
+    ///
+    /// [`DcCheck::check`]'s; [`PowerflowError::RowOutOfRange`] if the instance has no
+    /// contingency `c` or the case no branch row `branch`; and [`PowerflowError::InvalidCut`]
+    /// for a contingency whose flows aren't checked (one that islands the network, takes out
+    /// several branches, or whose participants can't make up the lost output), for its own
+    /// outaged branch and for a branch out of service.
+    ///
+    /// [`contingency_flow_penalty`]: super::evaluation::contingency_flow_penalty
+    pub fn cut(
+        &self,
+        c: usize,
+        branch: usize,
+        va_deg: &[f64],
+        pg_mw: &[f64],
+    ) -> Result<LinearConstraint, PowerflowError> {
+        let mut cuts = self.cuts(&[(c, branch)], va_deg, pg_mw)?;
+        Ok(cuts.pop().expect("a cut per pair"))
+    }
+
+    /// [`DcCheck::cut`] for each `(contingency, branch row)` pair in `pairs`, in order, at the
+    /// base point `va_deg` and `pg_mw`, from one factorization of the network.
+    ///
+    /// # Errors
+    ///
+    /// [`DcCheck::cut`]'s, the first in `pairs`'s order.
+    pub fn cuts(
+        &self,
+        pairs: &[(usize, usize)],
+        va_deg: &[f64],
+        pg_mw: &[f64],
+    ) -> Result<Vec<LinearConstraint>, PowerflowError> {
+        self.base_flows(va_deg, pg_mw)?;
+        let study = self.model.study(&DcOptions::default())?;
+        let sensitivity = study.sensitivity(PtdfSlack::Reference)?;
+        (pairs.iter())
+            .map(|&(c, branch)| self.cut_with(&sensitivity, c, branch, pg_mw))
+            .collect()
+    }
+
+    /// Contingency `c`'s cut on `branch` at the outputs `pg_mw`, whose shape is checked
+    fn cut_with(
+        &self,
+        sensitivity: &DcSensitivity<'_>,
+        c: usize,
+        branch: usize,
+        pg_mw: &[f64],
+    ) -> Result<LinearConstraint, PowerflowError> {
+        let outage = self.contingency(c)?;
+        let branches = self.ratings_mw.len();
+        if branch >= branches {
+            return Err(PowerflowError::RowOutOfRange {
+                table: "branch",
+                row: branch,
+                len: branches,
+            });
+        }
+        let invalid = |reason| PowerflowError::InvalidCut {
+            contingency: c,
+            branch,
+            reason,
+        };
+        if outage.branches.len() > 1 {
+            return Err(invalid("the contingency takes out more than one branch"));
+        }
+        if outage.branches.contains(&branch) {
+            return Err(invalid("the contingency takes the branch out"));
+        }
+        let internal = |row: usize| self.model.branch_rows().iter().position(|&r| r == row);
+        let Some(l) = internal(branch) else {
+            return Err(invalid("the branch is out of service"));
+        };
+        // The outaged branch, if it's in service, with its LODF entry on this branch
+        let mut outaged = None;
+        if let Some(&k) = outage.branches.first() {
+            match sensitivity.lodf_columns(&[k]) {
+                Ok(columns) => {
+                    let column = &columns[0];
+                    if column[k].is_nan() {
+                        return Err(invalid("the contingency islands the network"));
+                    }
+                    let k_internal = internal(k).expect("an in-service branch has a column");
+                    outaged = Some((k, k_internal, column[branch]));
+                }
+                Err(PowerflowError::BranchOutOfService { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // The generators' part, as `(generator, coefficient)` and a constant, of each
+        //   branch's flow, before any branch outage
+        let mut flow = self.base_terms(l);
+        let mut outaged_flow = outaged.map(|(_, k_internal, _)| self.base_terms(k_internal));
+        if !outage.lost.is_empty() {
+            let lost: f64 = outage.lost.iter().map(|&(k, _)| pg_mw[k]).sum();
+            let points: Vec<(f64, &Participant)> = (outage.participants.iter())
+                .map(|g| (pg_mw[g.row], g))
+                .collect();
+            let delta_mw = balance(&points, lost).map_err(|_| {
+                invalid("the participants can't make up the contingency's lost output")
+            })?;
+            let mut rows = vec![branch];
+            rows.extend(outaged.map(|(k, _, _)| k));
+            let ptdf = sensitivity.ptdf_rows(&rows)?;
+            response_terms(&mut flow, &ptdf[0], outage, &points, delta_mw);
+            if let Some(outaged_flow) = &mut outaged_flow {
+                response_terms(outaged_flow, &ptdf[1], outage, &points, delta_mw);
+            }
+        }
+        if let (Some((_, _, lodf)), Some(outaged_flow)) = (outaged, outaged_flow) {
+            flow.add(&outaged_flow, lodf);
+        }
+        let rating = self.ratings_mw[branch];
+        let terms = (flow.angles.into_iter())
+            .map(|(bus, a)| (DcVariable::Va(bus), a))
+            .chain((flow.outputs.into_iter()).map(|(generator, a)| (DcVariable::Pg(generator), a)))
+            .filter(|&(_, a)| a != 0.0);
+        Ok(LinearConstraint::new(
+            terms,
+            -rating - flow.constant,
+            rating - flow.constant,
+        ))
+    }
+
+    /// Contingency `c`'s outage, or [`PowerflowError::RowOutOfRange`]
+    fn contingency(&self, c: usize) -> Result<&Outage, PowerflowError> {
+        let count = self.contingencies.len();
+        self.contingencies
+            .get(c)
+            .ok_or(PowerflowError::RowOutOfRange {
+                table: "contingency",
+                row: c,
+                len: count,
+            })
+    }
+
+    /// Internal branch `l`'s base flow (MW) as terms on the angles (degrees) and a constant:
+    /// `baseMVA · (Bf_l·θ + pfinj_l)`
+    fn base_terms(&self, l: usize) -> FlowTerms {
+        let model = &self.model;
+        let base = model.base_mva();
+        let row = model.bf().row(l).expect("Bf has a row per branch");
+        let angles = (row.indices().iter().zip(row.values()))
+            .map(|(&i, &b)| (model.bus_rows()[i], base * b * PI / 180.0))
+            .fold(BTreeMap::new(), |mut angles, (bus, a)| {
+                *angles.entry(bus).or_insert(0.0) += a;
+                angles
+            });
+        FlowTerms {
+            angles,
+            outputs: BTreeMap::new(),
+            constant: base * model.pfinj_pu()[l],
+        }
     }
 
     fn check_with(
@@ -383,6 +559,61 @@ impl DcCheck {
             overloaded,
             total_overload_mw,
         }
+    }
+}
+
+/// A flow (MW) as terms on the angles (degrees, by case bus row) and outputs (MW, by
+/// generator row), and a constant
+#[derive(Clone, Debug, Default, PartialEq)]
+struct FlowTerms {
+    angles: BTreeMap<usize, f64>,
+    outputs: BTreeMap<usize, f64>,
+    constant: f64,
+}
+
+impl FlowTerms {
+    /// Adds `scale` times `other`
+    fn add(&mut self, other: &FlowTerms, scale: f64) {
+        for (&bus, &a) in &other.angles {
+            *self.angles.entry(bus).or_insert(0.0) += scale * a;
+        }
+        for (&generator, &a) in &other.outputs {
+            *self.outputs.entry(generator).or_insert(0.0) += scale * a;
+        }
+        self.constant += scale * other.constant;
+    }
+}
+
+/// Adds to `flow` a generator outage's change in a branch's flow, with `ptdf` the branch's PTDF
+/// row (one entry per case bus row), linearised at the response at `Δ` of the participants at
+/// `points`: those beyond a limit at `Δ` held at it, those with `α > 0` within their limits
+/// free, sharing what's left by `α` (see the module)
+fn response_terms(
+    flow: &mut FlowTerms,
+    ptdf: &[f64],
+    outage: &Outage,
+    points: &[(f64, &Participant)],
+    delta_mw: f64,
+) {
+    let mut held = Vec::new();
+    let (mut weighted, mut alpha) = (0.0, 0.0);
+    for &(p, g) in points {
+        let linear = p + g.alpha * delta_mw;
+        if linear < g.pmin_mw || linear > g.pmax_mw {
+            held.push((g, response(p, g, delta_mw)));
+        } else if g.alpha > 0.0 {
+            weighted += g.alpha * ptdf[g.bus];
+            alpha += g.alpha;
+        }
+    }
+    // With nobody free, the reference bus, whose PTDF is 0
+    let w = if alpha > 0.0 { weighted / alpha } else { 0.0 };
+    for &(k, bus) in &outage.lost {
+        *flow.outputs.entry(k).or_insert(0.0) += w - ptdf[bus];
+    }
+    for (g, limit) in held {
+        *flow.outputs.entry(g.row).or_insert(0.0) += w - ptdf[g.bus];
+        flow.constant += (ptdf[g.bus] - w) * limit;
     }
 }
 
