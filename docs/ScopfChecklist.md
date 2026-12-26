@@ -1663,6 +1663,36 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
       (branch outages) and PTDF with the projected `α` response (generator outages), their
       overloads against RATE_C, and each contingency's worst branch. Tested against a DC power
       flow of each outage, with the outputs set as the evaluator's (86) sets them.
+      - **Planned (2026-12-26):**
+        - **A branch outage `k`:** `f′ = f + LODF[:,k]·f_k`, from one LODF column, a sparse
+          solve against the kept factorization. A bridge's column is NaN: the outage islands
+          the network, and it's skipped and reported, as settled above.
+        - **A generator outage:** the evaluator's response (86), each participant at
+          `clamp(p_g + α_g·Δ)`. Without losses, Δ makes the participants make up the lost
+          output exactly, and it's solved exactly, their total being piecewise linear in Δ.
+          The flow change is one sparse solve of the lost generator's and the participants'
+          injections, with `DcSensitivity`'s solve.
+        - **A contingency with no event,** or on equipment already out of service: the base
+          flows, against RATE_C.
+        - **Where:** in `scopf::dc`, a checker built once per instance (the DC model and its
+          factorization, the evaluator's participants and `α`), with a parallel variant under
+          `rayon`, as `par_respond_all`.
+        - **What it reports, per contingency:** its worst branch with its flow and overload,
+          how many branches are over and by how much in all, and Δ for a generator outage; or
+          why it was skipped.
+        - **Tests:** on the evaluator's hand-built network, and data-gated on Network 01's
+          scenario 1, every contingency's flows against a DC power flow of its outage
+          (`solve_outage` for a branch; for a generator, the case with it out of service and
+          the outputs set by (86)); the bridge skipped; a generator outage with participants
+          at their limits; the serial and parallel checks bit for bit; mutations.
+      - **Decided (2026-12-26), with the maintainer:**
+        - **The base point** is the OPF's angles and outputs as given: the base flows are
+          `Bf·Va` plus the phase shifts, so the check's flows are what item 4's cuts evaluate
+          to there, even where the OPF's balance is soft. The alternative was the outputs only,
+          with a DC power flow.
+        - **A generator outage whose participants can't make up the lost output** is reported
+          with its shortfall (MW) and its flows aren't checked, as an islanding outage. The
+          alternative was checking it with the shortfall spread by `α` past the limits.
 - [ ] **The cuts:** a (contingency, branch) pair as a soft row of the previous items, in the
       form above. Tested: at a dispatch where no participant reaches a limit, the row's value
       is the check's flow.
