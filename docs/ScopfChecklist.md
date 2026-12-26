@@ -1598,7 +1598,7 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
         imbalance. The model is refused other blocks, and a reactive balance; a warm start
         maps the slacks. Mutations: 13 of 14 caught; the survivor swaps the flow slacks'
         directions, which share their blocks and prices, so no result changes.
-- [ ] **Constraints of the caller's in the DC OPF:** linear rows on the angles and outputs, in
+- [x] **Constraints of the caller's in the DC OPF:** linear rows on the angles and outputs, in
       case rows and the case's units, each with bounds and optionally a penalty, as MATPOWER's
       `mpc.A`, `mpc.l`, `mpc.u`. The API is settled in this item from MATPOWER's and
       PowerModels'. Tested: a row that binds moves the dispatch as the same constraint written
@@ -1641,6 +1641,24 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
         on one branch's angle difference, as the same `rate_a` does; a soft row priced below
         its worth is violated until it's worth its price, and pays exactly its penalty; the
         refusals; a warm start into a model with one more row; mutations.
+      - **Done (2026-12-26):** `constraints: Vec<LinearConstraint>` in `DcOpfOptions`, each
+        with its terms on `DcVariable::Va` and `Pg`, its bounds and an optional `Penalty`. The
+        model scales each row by `1/baseMVA`, as a power, and puts its rows after the
+        piecewise costs' segments and before the ties, which a solve without them drops from
+        the end; its slacks follow the soft limits'. The solution reports `constraint_value`,
+        `mu_constraint_lower`, `mu_constraint_upper` and `constraint_violation`, and the new
+        `PowerflowError::InvalidConstraint` refuses as decided.
+      - **Tests** (`opf_constraints_test.rs`, and a unit test that the rows precede the ties):
+        a cap and a floor on an output match the same `pmax` and `pmin` (outputs within
+        1.6e-8 MW, multipliers within 1e-3); a row on a branch's angle difference matches the
+        same `rate_a` (within 1.4e-10 MW, worth 16.8 $/MWh either way); an equality holds;
+        a soft row at a quarter of its worth is violated 0.946 MW, its multiplier its price;
+        two blocks are taken in turn; the refusals; a model refuses other rows or blocks; a
+        warm start maps the rows by position. Mutations: 18 of 19 caught; the survivor swaps
+        the slacks' directions, which share their blocks and prices.
+      - **For item 5:** the warm start into the model with one more row reached the same
+        objective in 18 iterations, to the cold start's 13, on case30. Whether the loop warm
+        starts its rounds is for its trials to measure.
 - [ ] **The DC check:** for a DC dispatch, each contingency's post-outage flows, by LODF
       (branch outages) and PTDF with the projected `α` response (generator outages), their
       overloads against RATE_C, and each contingency's worst branch. Tested against a DC power

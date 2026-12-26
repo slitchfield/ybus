@@ -214,6 +214,16 @@ pub enum PowerflowError {
         /// What is wrong with it.
         reason: &'static str,
     },
+    /// A [`LinearConstraint`](crate::opf::dc::LinearConstraint) of the DC OPF's can't be used:
+    /// no terms, a coefficient that isn't finite, bounds no value meets, or a term on a
+    /// variable the OPF doesn't choose (an isolated bus's angle, or the output of a generator
+    /// that's out of service or at an isolated bus).
+    InvalidConstraint {
+        /// The constraint's index in [`DcOpfOptions::constraints`](crate::opf::dc::DcOpfOptions).
+        constraint: usize,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
     /// The AC power flow didn't meet its tolerance within its iteration limit.
     NoConvergence {
         /// How many Newton iterations were taken.
@@ -387,6 +397,9 @@ impl fmt::Display for PowerflowError {
             PowerflowError::InvalidSlack { reason } => write!(f, "invalid PTDF slack: {reason}"),
             PowerflowError::InvalidPenalty { reason } => {
                 write!(f, "invalid soft limit penalty: {reason}")
+            }
+            PowerflowError::InvalidConstraint { constraint, reason } => {
+                write!(f, "invalid DC OPF constraint {constraint}: {reason}")
             }
             PowerflowError::NoConvergence {
                 iterations,

@@ -167,6 +167,18 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   of each kind, which decide its structure, as `AcOpfModel::with_options`. `DcOpfModel::new`
   builds for the default, and a solve with options that choose otherwise is refused with
   `PowerflowError::OptionsMismatch`.
+- **Constraints of the caller's in the DC OPF, `constraints` in `DcOpfOptions`** (goal 3,
+  phase S5): `LinearConstraint`s, `lower ≤ Σ coefficient·variable ≤ upper` over the angles
+  and outputs (`DcVariable::Va` and `Pg`, by case row), as MATPOWER's `mpc.A`, `mpc.l` and
+  `mpc.u`, but in the case's units, degrees and MW. Each is hard, or soft with a `Penalty`
+  priced above its upper bound and below its lower, as the soft limits are. `DcOpfSolution`
+  reports each one's `constraint_value`, its bounds' multipliers (`mu_constraint_lower` and
+  `mu_constraint_upper`) and its `constraint_violation`, and `penalty` includes the soft
+  ones'. A kept `DcOpfModel` is built for their number and each one's blocks, and a warm start
+  maps them by their position. The new `PowerflowError::InvalidConstraint` refuses one with no
+  terms, a coefficient that isn't finite, bounds no value meets, or a term on a variable the
+  OPF doesn't choose (an isolated bus's angle, or a generator that's out of service or at an
+  isolated bus).
 
 ### Changed
 
