@@ -239,6 +239,16 @@ mod parallel {
 
     const THREADS: [usize; 4] = [1, 2, 7, 28];
 
+    /// The thread counts for a case's batches: case2383wp's AC solves take about 20 s a batch,
+    ///   so it runs only with fewer threads than outages and with more; the pool of one and the
+    ///   oversubscribed one are case118's to cover
+    fn threads_for(name: &str) -> &'static [usize] {
+        match name {
+            "case2383wp" => &[2, 7],
+            _ => &THREADS,
+        }
+    }
+
     /// `f` on a rayon pool of `threads` threads
     fn on<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
         rayon::ThreadPoolBuilder::new()
@@ -272,7 +282,7 @@ mod parallel {
                 };
                 for (solver, options) in dc_solvers {
                     let serial = dc_opf_outages(&base, &list, &options, start).unwrap();
-                    for threads in THREADS {
+                    for &threads in threads_for(name) {
                         let parallel = on(threads, || {
                             par_dc_opf_outages(&base, &list, &options, start)
                         })
@@ -291,7 +301,7 @@ mod parallel {
                 };
                 for (solver, options) in solvers {
                     let serial = ac_opf_outages(&base, &list, &options, start).unwrap();
-                    for threads in THREADS {
+                    for &threads in threads_for(name) {
                         let parallel = on(threads, || {
                             par_ac_opf_outages(&base, &list, &options, start)
                         })

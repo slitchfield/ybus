@@ -65,9 +65,9 @@ AI-generated code can be plausible and still wrong, so it was not accepted on tr
   backward stable.
 - **Regressions:** bugs were reproduced with a failing test before they were fixed.
 - **CI:** every change runs five jobs:
-  - **Check:** `./check.sh`: formatting, clippy with warnings as errors, and the tests with each
-    feature combination, with the MATPOWER cases fetched and required, so the comparisons with
-    MATPOWER always run.
+  - **Check:** `./check.sh`: formatting, clippy with warnings as errors under each feature
+    combination, and the tests with no features and with all features, with the MATPOWER cases
+    fetched and required, so the comparisons with MATPOWER always run.
   - **MSRV:** the tests on the minimum supported Rust version.
   - **Dependencies:** `cargo deny` over the dependencies (advisories, licenses, banned crates
     and sources).

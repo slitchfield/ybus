@@ -1754,8 +1754,10 @@ mod tests {
             assert!(ldlt.two_by_two() > 0, "the saddle point has 2×2 pivots");
             check("saddle point", &kkt, true);
             // Large enough for fronts past the default cutoffs, which it runs with: forcing every
-            //   pivot's update onto threads would only cost the test time
-            check("large saddle point", &saddle(70, 2, 3), false);
+            //   pivot's update onto threads would only cost the test time. In natural order its
+            //   tree is a chain of 30 subtrees past the subtree cutoff, as at g = 70 (61), which
+            //   took 19 s a factorization at the test profile's opt-level against 0.7 s here
+            check("large saddle point", &saddle(40, 2, 3), false);
         }
 
         /// `f` with this thread's solves at `cutoff` (see `SOLVE_CUTOFF`)
@@ -1836,7 +1838,7 @@ mod tests {
                 "2×2 pivots and delays"
             );
             check_solves("saddle point", &kkt, real);
-            check_solves("large saddle point", &saddle(70, 2, 3), real);
+            check_solves("large saddle point", &saddle(40, 2, 3), real);
             // Two independent blocks: two roots, side by side
             let base = indefinite(150, 2, 80, 5);
             let mut entries = vec![];

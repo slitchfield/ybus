@@ -29,10 +29,13 @@ completed one that followed it: optimal power flow, interior-point solvers and a
 - **MSRV:** Rust 1.88, set in `[workspace.package]` in the root `Cargo.toml` and checked by a CI
   job.
 - **`./check.sh`:** runs everything the Check CI job runs, over the whole workspace: fmt,
-  clippy with `-D warnings`, and the tests with no features, all features and each optional
-  feature alone, plus doc tests (including the `ybus_sparse` README's example).
-  The benchmarks run once, as tests, in the first of those passes only. It ends with the
-  Package job's dry run, below, on the working tree with its uncommitted changes.
+  clippy with `-D warnings` under no features, all features and each optional feature alone,
+  the tests with no features and with all features, plus doc tests (including the
+  `ybus_sparse` README's example). The benchmarks run once, as tests, in the first of those
+  passes only. It ends with the Package job's dry run, below, on the working tree with its
+  uncommitted changes. Each step is logged with the time it started.
+  - **`./check.sh --quick`:** for a change in progress: fmt, the C header and symbols, clippy
+    and the tests with all features, and the doc tests. Run the full check before pushing.
 - **Packages:** `scripts/check-package.sh` dry-runs the publish of the four published crates,
   building each from its package as crates.io would, and fails on any warning but the accepted
   ones for the tests, examples and benches left out
