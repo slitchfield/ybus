@@ -235,6 +235,14 @@ pub enum PowerflowError {
         /// Why it can't be written.
         reason: &'static str,
     },
+    /// A setting that can't be used, such as no rounds for
+    /// [`dc_scopf`](crate::scopf::dc::dc_scopf).
+    InvalidOption {
+        /// The setting's field.
+        option: &'static str,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
     /// The AC power flow didn't meet its tolerance within its iteration limit.
     NoConvergence {
         /// How many Newton iterations were taken.
@@ -420,6 +428,9 @@ impl fmt::Display for PowerflowError {
                 f,
                 "no cut for contingency {contingency} on branch row {branch}: {reason}"
             ),
+            PowerflowError::InvalidOption { option, reason } => {
+                write!(f, "invalid setting {option}: {reason}")
+            }
             PowerflowError::NoConvergence {
                 iterations,
                 mismatch_pu,

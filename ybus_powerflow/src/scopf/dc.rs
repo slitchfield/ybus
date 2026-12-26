@@ -1,5 +1,6 @@
-//! The DC security-constrained OPF of Challenge 1 (S5 of `docs/ScopfChecklist.md`): so far, the
-//! DC contingency check, which screening will use to choose its cuts, and the cuts.
+//! The DC security-constrained OPF of Challenge 1 (S5 of `docs/ScopfChecklist.md`): the DC
+//! contingency check, the cuts it chooses, and the screening loop that adds them,
+//! [`dc_scopf`].
 //!
 //! [`DcCheck`] takes a base case DC point, the OPF's angles and outputs, and finds each
 //! contingency's post-outage DC flows and their overloads against the contingency ratings
@@ -41,6 +42,14 @@
 //! [`DcSensitivity::lodf_columns`]: crate::dc::DcSensitivity::lodf_columns
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
+
+mod screening;
+#[cfg(feature = "rayon")]
+pub use screening::par_dc_scopf;
+pub use screening::{
+    dc_scopf, dc_scopf_soft_limits, DcCut, DcScopfOptions, DcScopfRound, DcScopfSolution,
+    DcScopfStop,
+};
 
 use super::evaluation::{Evaluator, Participant};
 use crate::dc::{DcModel, DcOptions};
@@ -305,7 +314,8 @@ impl DcCheck {
             .collect()
     }
 
-    /// Contingency `c`'s cut on `branch` at the outputs `pg_mw`, whose shape is checked
+    /// Contingency `c`'s cut on `branch` at the outputs `pg_mw`, whose shape is checked, from
+    /// `sensitivity`, this check's model's
     fn cut_with(
         &self,
         sensitivity: &DcSensitivity<'_>,

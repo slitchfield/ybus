@@ -1776,7 +1776,7 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
         Data-gated: Network 01's 209 overloaded contingencies' worst branches' cuts within
         2.3e-13 MW of the check's flows, and `cuts` equal to `cut` one by one. Mutations: 17
         of 17 caught, after the minimum hold was added for the one that survived.
-- [ ] **The screening loop:** `scopf::dc` (name settled in the item): the DC OPF with the base
+- [x] **The screening loop:** `scopf::dc` (name settled in the item): the DC OPF with the base
       case's soft limits, then check, cut, and solve again. It reports each round's cuts, cost
       and largest overload. Its defaults (`N`, the tolerance, the round limit) are set from
       trials on Networks 01 and 10, and reported to the maintainer before they're fixed.
@@ -1826,11 +1826,78 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
           alternative was an error.
         - **The base case's real balance** is soft, as the evaluator prices it. The alternative
           was a hard balance.
-- [ ] **Tests:** on the evaluator's hand-built network, a contingency whose overload makes the
+      - **Done (2026-12-26):** as planned, in `scopf/dc/screening.rs`: `dc_scopf(evaluator,
+        &options)` and `par_dc_scopf`, `DcScopfOptions` (`opf`, `cuts_per_round`,
+        `tolerance_mw`, `max_rounds`, `warm_start`), `DcScopfSolution` (`opf`, `cuts` as
+        `DcCut`s, `check`, `rounds` as `DcScopfRound`s, `stop` as `DcScopfStop`),
+        `dc_scopf_soft_limits`, and `PowerflowError::InvalidOption` for no cuts or rounds, or a
+        tolerance that isn't a nonnegative number. One change from the plan: a failed round 0
+        returns its own unconverged solution with `NotConverged { round: 0 }`, as `dc_opf`
+        returns one with its status, not an error. Each round factors the network once for its
+        check and its cuts.
+      - **Trials** (scenario 1, the test build at opt-level 1, `par_dc_scopf`; 1e-3 MW unless
+        noted):
+
+        | Network | `N` | Start | Rounds | Cuts | Time | Cost |
+        |---|---|---|---|---|---|---|
+        | 01 | 10 | cold | 6 | 15 | 2.8 s | +18.55% |
+        | 01 | 10 | warm | 6 | 15 | 2.8 s | +18.55% |
+        | 01 | 50 | cold | 7 | 55 | 10.1 s | +18.36% |
+        | 01 | 50 | warm | 7 | 55 | 10.6 s | +18.36% |
+        | 01 | every | cold | 7 | 199 | 38.7 s | +18.36% |
+        | 01 | every | warm | 7 | 199 | 23.2 s | +18.36% |
+        | 01 | 50, 1e-2 MW | cold | 7 | 55 | 8.9 s | +18.36% |
+        | 10 | 10 | cold | 9 | 76 | 322 s | +0.59% |
+        | 10 | 10 | warm | 9 | 76 | 184 s | +0.59% |
+        | 10 | 50 | cold | 7 | 92 | 252 s | +0.59% |
+        | 10 | 50 | warm | 7 | 92 | 153 s | +0.59% |
+        | 10 | every | cold | 7 | 92 | 226 s | +0.59% |
+        | 10 | every | warm | 7 | 92 | 155 s | +0.59% |
+        | 10 | 50, 1e-2 MW | cold | 7 | 92 | 260 s | +0.59% |
+
+        Every run ended `Secure`. Network 01's pairs over the tolerance went from 269 to 7, all
+        settled, the largest 30.6–32.5 MW over; Network 10's from 103 to 74, all settled, the
+        largest 52 MW over: the OPF pays Table 50's first two blocks, 2 + 50 MW, at the
+        contingency weight `(1 − δ)/K`, cheap with `K` in the hundreds or thousands, and stops at
+        the third, 1e6 $/MW. The time is the OPF's: Network 10's check took 4–6 s in all. The
+        cost is the generators' only; with `N` = 10, Network 01's cut penalty is 505 $/hr to
+        `N` = 50's 681. A warm start took round 1 in about 50 iterations to the cold start's 24
+        on Network 01, but Network 10's later rounds in 26, to the cold start's 37. A tolerance of 1e-2 MW
+        changed nothing but the count at round 0.
+      - **Defaults, decided with the maintainer (2026-12-26):** `N` = 50, warm starts, 1e-3 MW,
+        20 rounds: the fastest on Network 10, at 153 s; the most rounds seen was 9. The
+        alternatives were `N` = 10, fastest on Network 01 (2.8 s) but 184 s on Network 10, and
+        cold starts (252 s).
+- [x] **Tests:** on the evaluator's hand-built network, a contingency whose overload makes the
       loop redispatch, ending with no overload over the tolerance and a cost at least the DC
       OPF's; a contingency no dispatch can meet, paying its penalty, the loop still ending.
       Data-gated, on Network 01's scenario 1: the loop ends within its limits, with fewer
       overloads than the DC OPF's dispatch.
+      - **Done (2026-12-26),** with item 5 (`scopf_dc_screening_test.rs`, 10 tests, and a unit
+        test of a violation's price), on the ring with bus 2's load raised:
+        - **At 150 MW,** round 0 imports 100 MW, 40 over the transformer's or line 1–2's RATE_C
+          after the other's outage; both pairs are cut and round 1 raises (2, '1') from 50 to
+          90 MW, ending `Secure` with no overload and the cost 400 $/hr up, as 40 MW from 10
+          to 20 $/MWh. Round 0 is the DC OPF with the soft limits, and the last check the
+          dispatch's.
+        - **At 250 MW,** no dispatch meets them: both pairs are settled, each cut's violation
+          the check's overload, and the objective is the cost and the penalties.
+        - **The settings:** one cut a round takes the earlier of two equal overloads, or the
+          larger of unequal ones, and is enough; one round stops at `RoundLimit` with nothing
+          cut; an overload within the tolerance (110.0005 MW of load, 0.5 kW over) is left. A
+          round 0 limited to 2 iterations returns itself, unconverged; a round 1 limited to
+          round 0's returns round 0's dispatch. Warm starts end at the cold loop's objective
+          within 1e-6, round 1 in 8 iterations to 14; the parallel loop is the serial one.
+          Unchecked contingencies (the chain's islands) are reported and never cut; bad
+          settings are refused.
+        - **Data-gated, Network 01:** `Secure` within the round limit; the overloads not
+          settled fewer than round 0's; each round's cuts its predecessor's plus those added,
+          at most `N` made a round; the objective at least round 0's; round 0's cuts its
+          check's 50 largest worst overloads, in order; and round 1's re-made cut replaces its
+          pair's in place, made at round 1's dispatch, no pair cut twice.
+        - **Mutations:** 19 of 20 caught, after tests for the tolerance and the re-made cut
+          were added for three that survived. The one left skips the outaged branch, whose
+          post-outage flow is exactly 0, so it's equivalent.
 - [ ] **The survey's bar,** written before it runs.
 - [ ] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
       CHANGELOG entry.
