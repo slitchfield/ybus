@@ -179,6 +179,17 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   terms, a coefficient that isn't finite, bounds no value meets, or a term on a variable the
   OPF doesn't choose (an isolated bus's angle, or a generator that's out of service or at an
   isolated bus).
+- **The DC contingency check, `scopf::dc::DcCheck`** (goal 3, phase S5): for a base case DC
+  point, the OPF's angles and outputs, each contingency's post-outage DC flows and their
+  overloads against the contingency ratings (RATE_C): its worst branch, how many branches are
+  over and by how much in all, and `Δ` for a generator outage. A branch outage moves its flow
+  by an LODF column; a generator outage is made up by its participants as the evaluator's
+  response sets their outputs, with `Δ` found exactly. An outage that islands the network,
+  or whose participants can't make up the lost output, is reported unchecked, with why.
+  `post_outage` gives one contingency's flows, and `par_check` (feature `rayon`) checks in
+  parallel, bit for bit. On Network 01's first scenario, every contingency's flows match a
+  DC power flow of its outage within 7.2e-12 MW; on Network 10's, its 2,402 contingencies are
+  checked in 1.2 s, or 0.63 s in parallel, in a test build (opt-level 1).
 
 ### Changed
 

@@ -1659,7 +1659,7 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
       - **For item 5:** the warm start into the model with one more row reached the same
         objective in 18 iterations, to the cold start's 13, on case30. Whether the loop warm
         starts its rounds is for its trials to measure.
-- [ ] **The DC check:** for a DC dispatch, each contingency's post-outage flows, by LODF
+- [x] **The DC check:** for a DC dispatch, each contingency's post-outage flows, by LODF
       (branch outages) and PTDF with the projected `α` response (generator outages), their
       overloads against RATE_C, and each contingency's worst branch. Tested against a DC power
       flow of each outage, with the outputs set as the evaluator's (86) sets them.
@@ -1693,6 +1693,29 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
         - **A generator outage whose participants can't make up the lost output** is reported
           with its shortfall (MW) and its flows aren't checked, as an islanding outage. The
           alternative was checking it with the shortfall spread by `α` past the limits.
+      - **Done (2026-12-26):** `scopf::dc::DcCheck`, built from an `Evaluator`: `check` (and
+        `par_check`) gives each contingency's `ContingencyCheck`, its `Overloads` (the worst
+        branch's `BranchExcess`, the first in row order among equals and never the outaged
+        branch, the number over and their total, and `Δ`) or why it's `Unchecked` (`Islands`,
+        `Short`, or `SeveralBranches`, which Challenge 1 has none of); `post_outage` gives one
+        contingency's flows. A rating is the evaluator's, literally: a RATE_C of 0 allows no
+        flow. `DcSensitivity` gained a crate-internal solve of balanced injections, and the
+        evaluator a crate-internal view of a contingency's lost generators and participants.
+      - **Tests** (`scopf_dc_check_test.rs`, and a unit test of the `Δ` solve): on the
+        hand-built network closed into a ring, with (3, '2') in service, every contingency's
+        flows match a DC power flow of its outage within 1e-9 MW, with the transformer
+        shifting the phase too; the overloads are the flows past RATE_C; ties and the outaged
+        branch; the chain's islands and a generator outage nobody can make up, short by its
+        output; a participant made up to its maximum exactly; a branch already out; several
+        branches; refusals; serial and parallel bit for bit. Data-gated, on Network 01's first
+        scenario at the DC OPF's dispatch: all 377 contingencies (51 generator outages)
+        checked, within 7.2e-12 MW of the DC power flows, 209 of them overloading a branch.
+        Mutations: 16 of 18 caught; of the two left, one is equivalent (the total's `|excess|`
+        inside `excess > 0`) and one moves the boundary to an excess of exactly 0.
+      - **Measured** on Network 10's first scenario (7,977 buses, 11,445 branches, 2,402
+        contingencies, a test build, at opt-level 1): the check in 1.19 s, 0.63 s in parallel,
+        after 0.14 s to set it up; the DC OPF took 10.7 s. At its dispatch, 43 contingencies
+        overload a branch, none islands, and none is short.
 - [ ] **The cuts:** a (contingency, branch) pair as a soft row of the previous items, in the
       form above. Tested: at a dispatch where no participant reaches a limit, the row's value
       is the check's flow.
