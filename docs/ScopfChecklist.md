@@ -1404,8 +1404,9 @@ MATPOWER's `enforce_q_lims`, only switches a bus from PV to PQ, never back.
       - **`ResponseSource`:** `PowerFlow { iterations }`, or `CarriedOver(Fallback)` with
         `Failed(PowerflowError)`, `NoParticipatingGenerators` (added: such a contingency's
         real power can't change, so the distributed slack has no unknown; a contingency with
-        no event is one), `Infeasible { max_hard }` or `Costlier`. A feasible power flow
-        response stands against an infeasible carried-over one at any price.
+        no event is one), `Infeasible { evaluation }` (the power flow response's) or
+        `Costlier`. A feasible power flow response stands against an infeasible carried-over
+        one at any price.
         `ScopfSolution::carry_over`'s response is now built by one contingency at a time.
       - **On Network 01's scenario 1** (AC OPF base case, 1.6 s for the 377 contingencies,
         in parallel, unoptimized): 305 answered by the power flow, 69 falling back for a
@@ -1439,7 +1440,39 @@ MATPOWER's `enforce_q_lims`, only switches a bus from PV to PQ, never back.
         power limits, no reactive limits. Three (the set points, the shunts, the real power
         limits) only by the data-gated test, so not in CI. Starting from the RAW's voltages
         instead of the base case's isn't caught: it only moves Newton's start.
-- [ ] **The survey's bar,** written before it runs.
+- [x] **The survey's bar,** written before it runs. Written 2026-12-25, the maintainer having
+      asked for items 5 to 7 to go ahead together, after trials on Network 01's and Network
+      10's first scenarios (Network 10's 2,402 responses took 880 s serially).
+
+      **The bar.** `YBUS_BENCH_SOFT=0 YBUS_BENCH_RESPOND=1 scripts/benchmark-scopf.sh` on all
+      240 scenarios, as S3's: each scenario in its own process, `scopf_evaluate --no-files
+      --respond`, built with `rayon` (each OPF's factorizations kept serial, so its times
+      compare with S3's), limited to 3600 s and 10 GiB. It scores three solutions on every
+      contingency: `c_slack`; the baseline, the AC OPF's defaults carried over, as S3's; and
+      the response, the baseline's base case with each contingency's response
+      (`scopf::response`). The soft baseline is left out: S4 doesn't change it. Items 1 to 4
+      are hard: a miss goes to the maintainer before anything else is done, and the bar
+      changes only with them. Items 5 to 8 are recorded, and each failure in them is
+      diagnosed.
+      1. **Every scenario is scored:** all three solutions, every contingency, all 240
+         scenarios, within the limits. An AC OPF that returns an error leaves the baseline
+         and the response scored as `c_slack`, the competition's rule.
+      2. **The checks still hold:** the script first runs `go_evaluation_data_test`,
+         `go_opf_data_test` and `scopf_response_test` with `YBUS_REQUIRE_CASES=1`, and stops
+         if any fails.
+      3. **Every response is feasible where its baseline is.** A response that isn't the
+         power flow's is the carried-over one, so a miss is a bug in the choice.
+      4. **No response scores worse than its baseline** where the baseline is feasible: each
+         contingency's response pays at most the carried-over one's penalty, and the cost is
+         the same base case's.
+      5. **The improvement,** per scenario and network: the response's objective against the
+         baseline's and `c_slack`'s.
+      6. **The responses' sources:** how many by the power flow and by each fall-back, per
+         network; the failures by kind, and the infeasible power flow responses by their
+         largest hard violation's kind. A kind other than a voltage bound or non-convergence
+         is diagnosed, and so is any `Costlier` fall-back.
+      7. **The base case's balance residual,** recorded again (decision 4), as S3 did.
+      8. **Times and peak memory,** recorded, not targeted: the responses' time above all.
 - [ ] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
       CHANGELOG entry.
 

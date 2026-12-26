@@ -2,13 +2,17 @@
 //! `scopf::evaluation`, for phase S2's cross-check against the competition's `evaluation.py`
 //! and the S2 and S3 surveys (`docs/ScopfChecklist.md`).
 //!
-//! Usage: `scopf_evaluate <scenario-dir> <out-dir> [--trim N] [--no-files] [--soft]`, or
-//! `scopf_evaluate --header`.
+//! Usage: `scopf_evaluate <scenario-dir> <out-dir> [--trim N] [--no-files] [--soft]
+//! [--respond]`, or `scopf_evaluate --header`.
 //!
 //! - **The solutions:** `c_slack`'s (`ScopfSolution::c_slack`), and the baseline: the AC OPF's
 //!   base case, with the library's default options, carried over (`ScopfSolution::carry_over`).
 //!   With `--soft`, a third, `soft`: the same with Challenge 1's soft limits
-//!   (`scopf::evaluation::base_case_soft_limits`).
+//!   (`scopf::evaluation::base_case_soft_limits`). With `--respond`, a fourth, `response`
+//!   (phase S4): the baseline's base case with each contingency's response by a power flow
+//!   (`scopf::response`, in parallel with the `rayon` feature, though each OPF's
+//!   factorizations stay serial), and in its folder
+//!   `sources.csv`, where each response came from.
 //! - **`--trim N`** keeps the first `N` contingencies in `case.con`'s order, plus the first
 //!   generator outage if none is among them, and writes that list to `<out-dir>/case.con` for
 //!   another evaluator to read.
@@ -22,7 +26,11 @@
 //!   OPF's status, iterations and time, the status of the first solver where it fell back, and
 //!   the OPF's own penalty (`AcOpfSolution::penalty`, 0 without soft limits).
 //!   If the AC OPF returns an error, the baseline's row has its message as the status and
-//!   `c_slack`'s objective as its score, the competition's rule, and nothing else.
+//!   `c_slack`'s objective as its score, the competition's rule, and nothing else, and so has
+//!   the response's. The response's row repeats the baseline's OPF columns, the OPF it shares,
+//!   and adds how many responses came from the power flow and
+//!   from each fall-back, the responses' time and largest iteration count, the failures by
+//!   kind, and the infeasible power flow responses by their largest hard violation's kind.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -31,14 +39,21 @@ use std::time::Instant;
 use ybus_powerflow::case::go::{ContingencyEvent, GoInstance};
 use ybus_powerflow::opf::ac::{ac_opf_with_options, AcOpfOptions};
 use ybus_powerflow::scopf::evaluation::{
-    base_case_soft_limits, CaseEvaluation, Evaluation, Evaluator, Violation,
+    base_case_soft_limits, CaseEvaluation, Evaluation, Evaluator, Violation, Violations,
 };
+use ybus_powerflow::scopf::response::{Fallback, ResponseSource, Responses};
 use ybus_powerflow::scopf::{OperatingPoint, ScopfSolution};
+use ybus_powerflow::PowerflowError;
 
 const HEADER: &str = "scenario,solution,contingencies,objective,cost,penalty,infeasible,\
     max_soft_violation,max_hard_violation,c_slack,score,opf_status,opf_seconds,eval_seconds,\
     read_seconds,base_penalty,base_max_balance,base_max_flow,infeasible_contingencies,\
-    opf_iterations,opf_first_attempt,opf_penalty";
+    opf_iterations,opf_first_attempt,opf_penalty,responses_power_flow,responses_failed,\
+    responses_no_participants,responses_infeasible,responses_costlier,respond_seconds,\
+    response_iterations_max,response_failures,response_infeasible_kinds";
+
+/// The response columns' empty fields, for the other solutions' rows
+const NO_RESPONSE: &str = ",,,,,,,,";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -50,6 +65,7 @@ fn main() {
     let mut trim = None;
     let mut files = true;
     let mut soft = false;
+    let mut respond = false;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -59,13 +75,17 @@ fn main() {
             }
             "--no-files" => files = false,
             "--soft" => soft = true,
+            "--respond" => respond = true,
             _ => positional.push(PathBuf::from(arg)),
         }
     }
     let [scenario, out] = positional.as_slice() else {
-        fail("usage: scopf_evaluate <scenario-dir> <out-dir> [--trim N] [--no-files] [--soft]");
+        fail(
+            "usage: scopf_evaluate <scenario-dir> <out-dir> [--trim N] [--no-files] [--soft] \
+             [--respond]",
+        );
     };
-    if let Err(err) = run(scenario, out, trim, files, soft) {
+    if let Err(err) = run(scenario, out, trim, files, soft, respond) {
         fail(&format!("{}: {err}", scenario.display()));
     }
 }
@@ -81,6 +101,7 @@ fn run(
     trim: Option<usize>,
     files: bool,
     soft: bool,
+    respond: bool,
 ) -> Result<(), String> {
     let started = Instant::now();
     let mut instance = GoInstance::from_scenario_dir(scenario).map_err(|e| e.to_string())?;
@@ -142,7 +163,13 @@ fn run(
     };
     write("c_slack", &c_slack_solution, &c_slack)?;
     // c_slack has no OPF: its status, time, iterations, first attempt and penalty are empty
-    row("c_slack", &c_slack, ",", c_slack_seconds, ",,");
+    row(
+        "c_slack",
+        &c_slack,
+        ",",
+        c_slack_seconds,
+        &format!(",,,{NO_RESPONSE}"),
+    );
 
     let mut baselines = vec![("baseline", AcOpfOptions::default())];
     if soft {
@@ -152,22 +179,34 @@ fn run(
     }
     for (label, options) in baselines {
         let started = Instant::now();
-        let opf = match ac_opf_with_options(&instance.case, &options) {
+        // Serial factorizations with the `rayon` feature too, so the OPF's times compare with
+        //   earlier surveys' (the results are the same either way)
+        let solved = ybus_sparse::compressed_matrix::serially(|| {
+            ac_opf_with_options(&instance.case, &options)
+        });
+        let opf = match solved {
             Ok(opf) => opf,
             Err(err) => {
                 // It scores c_slack's objective, as the competition scored a failure
                 let message = err.to_string().replace([',', '\n'], ";");
-                println!(
-                    "{name},{label},{count},,,,,,,{cap:?},{cap:?},error: {message},{:.3},,\
-                     {read_seconds:.3},,,,,,,",
-                    started.elapsed().as_secs_f64()
-                );
+                let labels: &[&str] = if label == "baseline" && respond {
+                    &["baseline", "response"]
+                } else {
+                    &[label]
+                };
+                for label in labels {
+                    println!(
+                        "{name},{label},{count},,,,,,,{cap:?},{cap:?},error: {message},{:.3},,\
+                         {read_seconds:.3},,,,,,,,{NO_RESPONSE}",
+                        started.elapsed().as_secs_f64()
+                    );
+                }
                 continue;
             }
         };
         let opf_seconds = started.elapsed().as_secs_f64();
         let base = OperatingPoint::from_ac_opf(&instance, &opf).map_err(|e| e.to_string())?;
-        let solution = ScopfSolution::carry_over(&instance, base);
+        let solution = ScopfSolution::carry_over(&instance, base.clone());
         let started = Instant::now();
         let evaluation = evaluator.evaluate(&solution).map_err(|e| e.to_string())?;
         let seconds = started.elapsed().as_secs_f64();
@@ -177,15 +216,177 @@ fn run(
             .as_ref()
             .map(|s| format!("{:?}", s.status))
             .unwrap_or_default();
+        let opf_columns = format!("{:?},{opf_seconds:.3}", opf.status);
+        let opf_tail = format!("{},{first},{:?}", opf.iterations, opf.penalty);
         row(
             label,
             &evaluation,
-            &format!("{:?},{opf_seconds:.3}", opf.status),
+            &opf_columns,
             seconds,
-            &format!("{},{first},{:?}", opf.iterations, opf.penalty),
+            &format!("{opf_tail},{NO_RESPONSE}"),
+        );
+        if label != "baseline" || !respond {
+            continue;
+        }
+        let started = Instant::now();
+        let responses = respond_all(&evaluator, base).map_err(|e| e.to_string())?;
+        let respond_seconds = started.elapsed().as_secs_f64();
+        let started = Instant::now();
+        let evaluation = evaluator
+            .evaluate(&responses.solution)
+            .map_err(|e| e.to_string())?;
+        let seconds = started.elapsed().as_secs_f64();
+        write("response", &responses.solution, &evaluation)?;
+        std::fs::write(
+            out.join("response").join("sources.csv"),
+            sources(&instance, &responses),
+        )
+        .map_err(|e| e.to_string())?;
+        row(
+            "response",
+            &evaluation,
+            &opf_columns,
+            seconds,
+            &format!(
+                "{opf_tail},{}",
+                response_columns(&responses, respond_seconds)
+            ),
         );
     }
     Ok(())
+}
+
+/// Every contingency's response, in parallel with the `rayon` feature
+fn respond_all(evaluator: &Evaluator, base: OperatingPoint) -> Result<Responses, PowerflowError> {
+    #[cfg(feature = "rayon")]
+    return ybus_powerflow::scopf::response::par_respond_all(evaluator, base);
+    #[cfg(not(feature = "rayon"))]
+    return ybus_powerflow::scopf::response::respond_all(evaluator, base);
+}
+
+/// An error's variant name, such as `NoConvergence`
+fn kind(error: &PowerflowError) -> String {
+    format!("{error:?}")
+        .split([' ', '(', '{'])
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The name and value of the largest of `violations`' hard kinds, the first of equal ones
+fn largest_hard(violations: &Violations) -> (&'static str, f64) {
+    let v = violations;
+    [
+        ("vm_max", v.vm_max),
+        ("vm_min", v.vm_min),
+        ("bs_max", v.bs_max),
+        ("bs_min", v.bs_min),
+        ("pg_max", v.pg_max),
+        ("pg_min", v.pg_min),
+        ("qg_max", v.qg_max),
+        ("qg_min", v.qg_min),
+        ("pvpq_under", v.pvpq_under),
+        ("pvpq_over", v.pvpq_over),
+    ]
+    .into_iter()
+    .fold(("", 0.0), |best, (name, x)| {
+        if x.value > best.1 {
+            (name, x.value)
+        } else {
+            best
+        }
+    })
+}
+
+/// `counts` as `name:count` pairs, joined by `;`, by name
+fn tally(counts: std::collections::BTreeMap<String, usize>) -> String {
+    counts
+        .iter()
+        .map(|(name, n)| format!("{name}:{n}"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// The response row's own columns
+fn response_columns(responses: &Responses, seconds: f64) -> String {
+    let (mut power_flow, mut failed, mut none, mut infeasible, mut costlier) = (0, 0, 0, 0, 0);
+    let mut iterations = 0;
+    let mut failures = std::collections::BTreeMap::new();
+    let mut kinds = std::collections::BTreeMap::new();
+    for source in &responses.sources {
+        match source {
+            ResponseSource::PowerFlow { iterations: n } => {
+                power_flow += 1;
+                iterations = iterations.max(*n);
+            }
+            ResponseSource::CarriedOver(Fallback::Failed(error)) => {
+                failed += 1;
+                *failures.entry(kind(error)).or_insert(0) += 1;
+            }
+            ResponseSource::CarriedOver(Fallback::NoParticipatingGenerators) => none += 1,
+            ResponseSource::CarriedOver(Fallback::Infeasible { evaluation }) => {
+                infeasible += 1;
+                let (name, _) = largest_hard(&evaluation.violations);
+                *kinds.entry(name.to_string()).or_insert(0) += 1;
+            }
+            ResponseSource::CarriedOver(Fallback::Costlier { .. }) => costlier += 1,
+            _ => unreachable!("a response source this example doesn't know"),
+        }
+    }
+    format!(
+        "{power_flow},{failed},{none},{infeasible},{costlier},{seconds:.3},{iterations},{},{}",
+        tally(failures),
+        tally(kinds)
+    )
+}
+
+/// Each contingency's response source: its label, where it came from (`power_flow`, or the
+/// fall-back's kind), the power flow's iterations, the failure's message, the infeasible
+/// response's largest hard violation's kind and value, and the chosen response's penalty
+fn sources(instance: &GoInstance, responses: &Responses) -> String {
+    let mut text = String::from("ctg,source,iterations,failure,hard_kind,hard_value,penalty\n");
+    for ((contingency, source), evaluation) in instance
+        .contingencies
+        .contingencies
+        .iter()
+        .zip(&responses.sources)
+        .zip(&responses.evaluations)
+    {
+        let (name, iterations, failure, hard) = match source {
+            ResponseSource::PowerFlow { iterations } => (
+                "power_flow",
+                iterations.to_string(),
+                String::new(),
+                ("", 0.0),
+            ),
+            ResponseSource::CarriedOver(Fallback::Failed(error)) => (
+                "failed",
+                String::new(),
+                error.to_string().replace([',', '\n'], ";"),
+                ("", 0.0),
+            ),
+            ResponseSource::CarriedOver(Fallback::NoParticipatingGenerators) => {
+                ("no_participants", String::new(), String::new(), ("", 0.0))
+            }
+            ResponseSource::CarriedOver(Fallback::Infeasible { evaluation }) => (
+                "infeasible",
+                String::new(),
+                String::new(),
+                largest_hard(&evaluation.violations),
+            ),
+            ResponseSource::CarriedOver(Fallback::Costlier { .. }) => {
+                ("costlier", String::new(), String::new(), ("", 0.0))
+            }
+            _ => unreachable!("a response source this example doesn't know"),
+        };
+        writeln!(
+            text,
+            "{},{name},{iterations},{failure},{},{:?},{:?}",
+            contingency.label, hard.0, hard.1, evaluation.penalty
+        )
+        .unwrap();
+    }
+    text
 }
 
 /// Keeps the first `n` contingencies, plus the first generator outage if none is among them,

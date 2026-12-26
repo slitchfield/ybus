@@ -73,8 +73,9 @@ pub enum Fallback {
     /// The power flow's response breaks a hard constraint, such as a voltage bound, by more
     /// than [`HARD_TOLERANCE`](super::evaluation::HARD_TOLERANCE)
     Infeasible {
-        /// Its largest hard violation (p.u.)
-        max_hard: f64,
+        /// The power flow response's evaluation: its largest hard violation is
+        /// `evaluation.violations.max_hard()`
+        evaluation: Box<CaseEvaluation>,
     },
     /// The power flow's response pays more penalty than the carried-over one
     Costlier {
@@ -234,7 +235,7 @@ fn respond_with(
 fn fallback(power_flow: &CaseEvaluation, carried_over: &CaseEvaluation) -> Option<Fallback> {
     if power_flow.infeasible {
         Some(Fallback::Infeasible {
-            max_hard: power_flow.violations.max_hard(),
+            evaluation: Box::new(power_flow.clone()),
         })
     } else if !carried_over.infeasible && power_flow.penalty > carried_over.penalty {
         Some(Fallback::Costlier {
@@ -386,14 +387,18 @@ mod tests {
         );
         assert_eq!(
             fallback(&evaluation(50.0, 2e-4), &carried),
-            Some(Fallback::Infeasible { max_hard: 2e-4 })
+            Some(Fallback::Infeasible {
+                evaluation: Box::new(evaluation(50.0, 2e-4))
+            })
         );
         // Against an infeasible carried-over response, a feasible one stands at any price
         let infeasible = evaluation(1.0, 2e-4);
         assert_eq!(fallback(&evaluation(150.0, 0.0), &infeasible), None);
         assert_eq!(
             fallback(&evaluation(0.5, 3e-4), &infeasible),
-            Some(Fallback::Infeasible { max_hard: 3e-4 })
+            Some(Fallback::Infeasible {
+                evaluation: Box::new(evaluation(0.5, 3e-4))
+            })
         );
     }
 }
