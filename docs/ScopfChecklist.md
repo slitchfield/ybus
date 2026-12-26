@@ -1898,7 +1898,47 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
         - **Mutations:** 19 of 20 caught, after tests for the tolerance and the re-made cut
           were added for three that survived. The one left skips the outaged branch, whose
           post-outage flow is exactly 0, so it's equivalent.
-- [ ] **The survey's bar,** written before it runs.
+- [x] **The survey's bar,** written before it runs. Written 2026-12-26 with the maintainer,
+      after the trials on Network 01's and Network 10's first scenarios (item 5).
+
+      **The bar.** `YBUS_BENCH_DC=1 scripts/benchmark-scopf.sh` on all 240 scenarios (Networks
+      01, 03 and 07 sixty each, 05 forty, 10 twenty): a new mode, which runs a new example,
+      `dc_scopf`, in place of `scopf_evaluate`, each scenario in its own process, built with
+      `rayon` (`par_dc_scopf`: the check in parallel, the OPF serially), limited to 3600 s
+      and 10 GiB, at the loop's defaults (`N` = 50, warm starts, 1e-3 MW, 20 rounds). It's
+      judged as a DC problem, as decided: the evaluator's score waits for S6. Items 1 to 4 are
+      hard: a miss goes to the maintainer before anything else is done, and the bar changes
+      only with them. Items 5 to 9 are recorded, and each failure in them is diagnosed.
+      1. **Every scenario ends secure:** `dc_scopf` returns for all 240 within the limits,
+         round 0 converges, and the loop stops at `Secure` within its 20 rounds: no
+         `RoundLimit`, no `NotConverged`.
+      2. **The checks still hold:** the script first runs `go_opf_data_test`,
+         `scopf_dc_check_test` and `scopf_dc_screening_test` with `YBUS_REQUIRE_CASES=1`, and
+         stops if any fails.
+      3. **The check is a DC power flow of each outage:** for each scenario, the final
+         dispatch's ten contingencies with the largest worst-branch excess (overloaded or not)
+         are recomputed by a DC power flow, every branch within 1e-6 MW of the check's flows.
+         The power flow's case is the instance's with the final outputs and each bus's
+         imbalance taken off its load, so its angles are the OPF's; a branch outage takes the
+         branch out, and a generator outage sets the outputs as the evaluator's (86) does at
+         the check's `Δ`, the lost generator's at 0. A miss is a bug in the check.
+      4. **Every remaining overload is paid for knowingly:** at the final dispatch, every
+         pair over the tolerance is settled, its cut's flow within the tolerance of the
+         check's; and the cuts' penalty is their violations priced at
+         `contingency_flow_penalty`. Both follow from `Secure` and the loop's bookkeeping, so
+         a miss is a bug in the loop.
+      5. **The rounds and cuts:** per scenario and network, the rounds, the cuts made and
+         re-made, and how many cuts are generator outages'.
+      6. **The cost:** the final generation cost against round 0's (the DC OPF with the base
+         case's soft limits) and against the hard DC OPF's, per scenario and network; and the
+         base case's and the cuts' penalties.
+      7. **The overloads:** the pairs over the tolerance at round 0 and at the end, the
+         largest overload at each, and how many of the settled pairs sit at Table 50's 52 MW
+         block edge, as all of Network 10's first scenario's did.
+      8. **The unchecked contingencies,** by kind (islands, short, several branches), per
+         network: they are never cut.
+      9. **Times and peak memory,** recorded, not targeted: the OPF's and the check's time,
+         per round and in all, and the iterations per round.
 - [ ] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
       CHANGELOG entry.
 
