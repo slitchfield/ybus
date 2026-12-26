@@ -1603,6 +1603,44 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
       `mpc.A`, `mpc.l`, `mpc.u`. The API is settled in this item from MATPOWER's and
       PowerModels'. Tested: a row that binds moves the dispatch as the same constraint written
       by hand into a case's limits does; a soft one pays its penalty.
+      - **How others do it** (read 2026-12-26):
+        - **MATPOWER** keeps the rows in the case, `mpc.A`, `mpc.l` and `mpc.u`, added as the
+          constraint set `'usr'` (`opf_setup.m`). A DC OPF's columns are `[Va, Pg]` in its
+          internal units, radians and per unit. An `A` written for the AC variables loses its
+          `Vm` and `Qg` columns, or errors if they hold anything. It has no soft rows: a
+          penalty needs user variables `z` with costs (`N`, `H`, `Cw`, `fparm`), and its DC
+          OPF takes only quadratic ones, which can't price Table 50's blocks.
+        - **PowerModels** has no table of the caller's constraints: a caller builds the model
+          (`instantiate_model`) and adds JuMP constraints to it before solving.
+        - **PowerModelsSecurityConstrained** keeps its cuts as data, appended each round to
+          `network["branch_flow_cuts"]` (a branch and its bus injections), and turns them into
+          rows by constraint functions with hard and `_soft` variants.
+        - Not confirmed: how MATPOWER reports the rows' multipliers, what `ext2int` does with
+          a row on a generator or bus it removes, and PyPSA's (its page didn't load).
+      - **Decided (2026-12-26), with the maintainer:**
+        - **Where:** `constraints` in `DcOpfOptions`, beside `soft_limits`. Only the DC OPF
+          sees them, so nothing else that takes a `Case` has to refuse them.
+        - **Soft form:** an optional `Penalty` per row, with slacks per block above its upper
+          bound and below its lower, as the soft flow limits. MATPOWER's user variables and
+          costs can't express Table 50.
+        - **A term on a variable the OPF doesn't choose** (an out-of-service generator's
+          output, an isolated bus's angle) is refused, with a new error naming the row and the
+          term. The cuts never write one.
+      - **Settled by the scope:**
+        - Rows name case rows, in the case's units: MW and degrees, as `DcOpfSolution`
+          reports them. A row with equal bounds is an equality.
+        - The rows are the model's structure, as the soft limits are: `DcOpfModel::with_options`
+          builds for their number and each one's blocks, a solve with others is refused with
+          `OptionsMismatch`, and their coefficients, bounds and prices are read on each solve.
+        - A row's warm-start key is its position. The loop only appends cuts, so a round's
+          solution maps into the next round's model, the new rows' multipliers at 0.
+        - The solution reports each row's value, its bounds' multipliers and its violation
+          (names settled in the item). A row past a table's end is `RowOutOfRange`; a NaN or
+          inverted bounds, the new error.
+      - **Tests:** a row capping one output moves the dispatch as the same `pmax` does; a row
+        on one branch's angle difference, as the same `rate_a` does; a soft row priced below
+        its worth is violated until it's worth its price, and pays exactly its penalty; the
+        refusals; a warm start into a model with one more row; mutations.
 - [ ] **The DC check:** for a DC dispatch, each contingency's post-outage flows, by LODF
       (branch outages) and PTDF with the projected `α` response (generator outages), their
       overloads against RATE_C, and each contingency's worst branch. Tested against a DC power
