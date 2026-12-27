@@ -2001,8 +2001,23 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
          network: they are never cut.
       9. **Times and peak memory,** recorded, not targeted: the OPF's and the check's time,
          per round and in all, and the iterations per round.
-- [ ] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
+- [x] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
       CHANGELOG entry.
+      - **Done (2026-12-26), the bar met**
+        ([`scopf-s5-dc-2026-12-26.md`](benchmarks/scopf-s5-dc-2026-12-26.md)), on its second
+        run, after the revision of item 5; two scenarios at a time, as decided with the
+        maintainer, so item 9's times are a shared machine's (25–30% longer a loop, measured):
+        - **Items 1 to 4:** all 240 `Secure`, in 3 to 11 rounds, within the limits, every
+          round 0 converged; the three data tests passed first; the cross-check within
+          1.2e-9 MW; no pair left unsettled, the penalty's gap 0.
+        - **The cost:** at the median 9.6% over round 0's on Network 01, 0.002% on 03, 0.30%
+          on 05, 0.42% on 07, 0.12% on 10; Network 03's overloads all removed.
+        - **The overloads:** 2 to 460 pairs a scenario left elsewhere, all settled, none past
+          52 MW; 172 of the 5,560 settled at the edge. Item 7's note, that all of Network
+          10's first scenario's were, was wrong: 1 of its 74.
+        - **Unchecked:** 176 of 245,702 contingencies, 14 islanding, 162 short (Network 07).
+        - **Times:** 30 min in all; the loops 54 min, 93% of it the OPF's; the slowest 153 s,
+          the largest peak 1.8 GB.
 
 ## Phase S6: The AC SCOPF
 

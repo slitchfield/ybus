@@ -216,6 +216,14 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   defaults (50 cuts a round, warm-started rounds, a 1e-3 MW tolerance, 20 rounds) are from
   trials on GO Networks 01 and 10, where every setting tried ended secure: Network 10 in 7
   rounds, 92 cuts and 38.7 s in a release build, its generation cost 0.59% over round 0's.
+  - The `dc_scopf` example, and `scripts/benchmark-scopf.sh`'s `YBUS_BENCH_DC=1` mode, which
+    runs it. Surveyed on all 240 Original Dataset scenarios
+    (`docs/benchmarks/scopf-s5-dc-2026-12-26.md`): every scenario ends secure, in 3 to 11
+    rounds, its check matching a DC power flow within 1.2e-9 MW, at a median cost 0.002% to
+    9.6% over the DC OPF's by network, in 30 min with two scenarios at a time.
+  - `scripts/benchmark-scopf.sh` records each scenario's result as it ends, resumes an
+    interrupted survey with `YBUS_BENCH_RESUME=1`, and runs `YBUS_BENCH_JOBS` scenarios at
+    once.
 
 ### Changed
 
