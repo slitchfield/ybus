@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use common::go_network::{self, ring, LINE_1_2, RING_TRANSFORMER, TRANSFORMER_OUT};
 use ybus_powerflow::case::go::GoInstance;
-use ybus_powerflow::opf::dc::{dc_opf_with_options, DcOpfOptions};
+use ybus_powerflow::opf::dc::dc_opf_with_options;
 use ybus_powerflow::opf::OpfSolver;
 use ybus_powerflow::scopf::dc::{
-    dc_scopf, dc_scopf_soft_limits, ContingencyCheck, DcCheck, DcScopfOptions, DcScopfSolution,
-    DcScopfStop, Unchecked,
+    dc_scopf, dc_scopf_soft_limits, ContingencyCheck, DcCheck, DcCut, DcScopfOptions,
+    DcScopfSolution, DcScopfStop, Unchecked,
 };
 use ybus_powerflow::scopf::evaluation::{contingency_flow_penalty, Evaluator};
 use ybus_powerflow::PowerflowError;
@@ -85,7 +85,8 @@ fn an_overload_after_an_outage_makes_the_loop_redispatch() {
     assert!((added - 400.0).abs() < 1e-2, "{added}");
     assert!(second.cut_penalty.abs() < 1e-2 && second.base_penalty.abs() < 1e-2);
     // Round 0 is the DC OPF with the base case's soft limits
-    let mut round_0 = DcOpfOptions::with_soft_limits(dc_scopf_soft_limits());
+    let mut round_0 = DcScopfOptions::default().opf;
+    round_0.soft_limits = dc_scopf_soft_limits();
     round_0.constraints.clear();
     let opf = dc_opf_with_options(&instance.case, &round_0).unwrap();
     assert!((opf.objective - first.generation_cost - first.base_penalty).abs() < 1e-9);
@@ -352,8 +353,11 @@ fn network_01_s_loop_ends_within_its_limits_with_fewer_overloads() {
     );
     assert_eq!(last.candidates, 0);
     for pair in rounds.windows(2) {
-        assert_eq!(pair[1].cuts, pair[0].cuts + pair[0].cuts_added);
-        assert!(pair[0].cuts_added + pair[0].cuts_remade <= options.cuts_per_round);
+        assert_eq!(
+            pair[1].cuts,
+            pair[0].cuts + pair[0].cuts_added + pair[0].cuts_remade
+        );
+        assert!(pair[0].cuts_added <= options.cuts_per_round);
     }
     assert_eq!(solution.cuts.len(), last.cuts);
     // Securing the dispatch costs: the final objective at least round 0's
@@ -372,7 +376,8 @@ fn network_01_s_loop_ends_within_its_limits_with_fewer_overloads() {
     two.max_rounds = 2;
     let second = dc_scopf(&evaluator, &two).unwrap();
     assert_eq!(second.stop, DcScopfStop::RoundLimit);
-    let mut round_0 = DcOpfOptions::with_soft_limits(dc_scopf_soft_limits());
+    let mut round_0 = DcScopfOptions::default().opf;
+    round_0.soft_limits = dc_scopf_soft_limits();
     round_0.constraints.clear();
     let opf = dc_opf_with_options(&instance.case, &round_0).unwrap();
     let mut worst: Vec<(usize, usize, f64)> = (check.check(&opf.va_deg, &opf.pg_mw).unwrap())
@@ -394,35 +399,75 @@ fn network_01_s_loop_ends_within_its_limits_with_fewer_overloads() {
         .collect();
     assert_eq!(cut, expected);
 
-    // A cut re-made from round 1's check replaces its pair's in place, made at round 1's
-    //   dispatch; the others are kept
+    // From round 1's check, a pair already cut gets another version, appended, made at round
+    //   1's dispatch, its earlier ones kept; new pairs too
     assert!(rounds[1].cuts_remade > 0, "{:?}", rounds[1]);
     let mut three = options.clone();
     three.max_rounds = 3;
     let third = dc_scopf(&evaluator, &three).unwrap();
     let (before, after) = (&second.cuts, &third.cuts);
-    assert_eq!(after.len(), before.len() + rounds[1].cuts_added);
+    assert_eq!(after[..before.len()], before[..]);
+    let made = &after[before.len()..];
+    assert_eq!(made.len(), rounds[1].cuts_added + rounds[1].cuts_remade);
     let penalty = contingency_flow_penalty(instance.outages.len());
-    let mut remade = 0;
-    for (i, cut) in after.iter().enumerate() {
-        let pair = (cut.contingency, cut.branch);
-        let made = check
-            .cut(pair.0, pair.1, &second.opf.va_deg, &second.opf.pg_mw)
+    let pair = |cut: &DcCut| (cut.contingency, cut.branch);
+    let again = (made.iter())
+        .filter(|cut| before.iter().any(|kept| pair(kept) == pair(cut)))
+        .count();
+    assert_eq!(again, rounds[1].cuts_remade);
+    for cut in made {
+        let expected = check
+            .cut(
+                cut.contingency,
+                cut.branch,
+                &second.opf.va_deg,
+                &second.opf.pg_mw,
+            )
             .unwrap()
             .soft(penalty.clone());
-        match before.get(i) {
-            Some(kept) if *kept == *cut => {}
-            Some(kept) => {
-                assert_eq!((kept.contingency, kept.branch), pair);
-                assert_eq!(cut.constraint, made);
-                remade += 1;
-            }
-            None => assert_eq!(cut.constraint, made),
-        }
+        assert_eq!(cut.constraint, expected);
+        assert!((before.iter()).all(|kept| kept.constraint != cut.constraint));
     }
-    assert_eq!(remade, rounds[1].cuts_remade);
-    let mut pairs: Vec<(usize, usize)> = after.iter().map(|c| (c.contingency, c.branch)).collect();
+}
+
+#[test]
+fn network_03_s_pairs_that_moved_keep_every_version_and_the_loop_ends() {
+    // Network 03's second offline scenario: with each re-made cut replacing its pair's, the
+    //   loop traded two of them back and forth every round to its limit
+    let Some(dir) = common::go_c1_dir() else {
+        return;
+    };
+    let scenario = Path::new("Challenge_1_Original_Dataset_1_Scenarios")
+        .join("Original_Dataset_Offline_Edition_1")
+        .join("Network_03O-10")
+        .join("scenario_2");
+    let instance = GoInstance::from_scenario_dir(dir.join(scenario)).unwrap();
+    let evaluator = Evaluator::new(&instance).unwrap();
+    let solution = dc_scopf(&evaluator, &DcScopfOptions::default()).unwrap();
+    assert_eq!(solution.stop, DcScopfStop::Secure);
+    let remade: usize = solution.rounds.iter().map(|r| r.cuts_remade).sum();
+    assert!(remade > 0);
+    let mut pairs: Vec<(usize, usize)> = (solution.cuts.iter())
+        .map(|cut| (cut.contingency, cut.branch))
+        .collect();
     pairs.sort_unstable();
     pairs.dedup();
-    assert_eq!(pairs.len(), after.len());
+    assert_eq!(pairs.len() + remade, solution.cuts.len());
+
+    // Another version doesn't count against N: with one new pair a round, a round re-makes
+    //   two
+    let mut one = DcScopfOptions::default();
+    one.cuts_per_round = 1;
+    let solution = dc_scopf(&evaluator, &one).unwrap();
+    let rounds: Vec<(usize, usize)> = (solution.rounds.iter())
+        .map(|r| (r.cuts_added, r.cuts_remade))
+        .collect();
+    assert!(rounds.iter().all(|&(added, _)| added <= 1));
+    for pair in solution.rounds.windows(2) {
+        assert_eq!(
+            pair[1].cuts,
+            pair[0].cuts + pair[0].cuts_added + pair[0].cuts_remade
+        );
+    }
+    assert!(rounds.iter().any(|&(_, remade)| remade > 1), "{rounds:?}");
 }

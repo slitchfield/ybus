@@ -205,13 +205,17 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   (`dc_scopf_soft_limits`, the real balance and flow limits at δ × Table 50); each round checks
   every contingency, cuts the `N` largest of each contingency's worst overload whose pair isn't
   settled (cut, and the cut matching the check, so the OPF chose to pay it), and solves again.
+  A pair already cut whose cut no longer matches (a generator outage's, made at another
+  dispatch) gets another version beside its others, outside the `N`. Each round's DC OPF
+  factors its KKT matrix by the pivoted LDLᵀ, which the cuts' dense rows don't slow as they
+  slow LU.
   It stops when no candidate is left (`DcScopfStop::Secure`), at its round limit, or when a
   round's OPF doesn't converge, keeping the last converged round. `DcScopfSolution` holds the
   dispatch, the cuts, the last check and each round's record: cuts, costs, penalties, overloads
   and times. A new `PowerflowError::InvalidOption` refuses a setting that can't be used. The
   defaults (50 cuts a round, warm-started rounds, a 1e-3 MW tolerance, 20 rounds) are from
   trials on GO Networks 01 and 10, where every setting tried ended secure: Network 10 in 7
-  rounds, 92 cuts and 153 s in a test build, its generation cost 0.59% over round 0's.
+  rounds, 92 cuts and 38.7 s in a release build, its generation cost 0.59% over round 0's.
 
 ### Changed
 

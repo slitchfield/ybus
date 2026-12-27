@@ -1800,6 +1800,7 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
           appended as a soft cut at `contingency_flow_penalty(K)`; a pair already cut, whose
           cut no longer matches (a generator outage whose held participants changed), is
           re-made in its place, keeping its row's position. All by one `DcCheck::cuts`.
+          (Revised after the survey's first run: see below.)
         - **It stops** when no candidate is left (`Secure`, even if settled pairs pay), at the
           round limit (`RoundLimit`), or when a round's OPF fails, MIPS and its fall-back both
           (`NotConverged`, with the solver's status), keeping the last converged round. A
@@ -1826,6 +1827,45 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
           alternative was an error.
         - **The base case's real balance** is soft, as the evaluator prices it. The alternative
           was a hard balance.
+      - **Revised (2026-12-26), with the maintainer, after the survey's first run:** 26 of
+        its first 91 scenarios stopped at `RoundLimit` (Network 03's scenarios 2, 3 and 9,
+        offline and real-time; Network 07's 1, 2, 3 and 5 to 10; Network 10's offline 4 and
+        6), missing the bar's item 1. Two causes:
+        - **Cycling:** a generator outage's cut, re-made in place at each round's dispatch,
+          traded the pair's dispatch back and forth between two sets of held participants,
+          mostly every other round, never settling.
+        - **Starving:** the re-made cuts counted against `N`, so on Network 10's sixth
+          scenario, with 613 candidates, 50 were re-made each round and nothing new was cut.
+
+        The fix, as decided: **every version kept,** a re-made cut appended beside its
+        pair's others, and only new pairs count against `N`. That ended the cycling (Network
+        03's offline second scenario `Secure` in 4 rounds, Network 07's first in 10, its fifth
+        in 8, Network 10's fourth in 5), but Network 10's sixth scenario grew 28, 31, 92 and
+        104 versions a round, and its solves took 25, 31, 48, 87 and 336 s by round 4, with
+        505 cuts to solve with next: stopped there.
+        - **Tried and rejected: at most two versions a pair, and cuts slack three rounds
+          running dropped.** It bounded the rows (round 4 with 278 cuts in 76 s), but the
+          dispatch kept losing versions it needed: by round 8, 306 versions made and 256
+          retired in a round, 575 candidates, against 627 at round 0. The purge dropped 17
+          cuts in all.
+        - **The slowdown was the factorization's.** MIPS factored the KKT matrix by LU,
+          COLAMD-ordered, as MATPOWER does. The cuts are dense rows, 138 terms each on round
+          4's 278, 98% of them on generator outputs. Measured on that scenario's matrices (3
+          iterations each): LU's factor grew from 7.56 M entries and 2.65 s a factorization
+          with no cut to 18.5 M and 47.0 s with 478 (doubling between 378 and 428), the
+          pivoted LDLᵀ's, AMD-ordered, from 1.07 M and 0.49 s to 1.64 M and 1.29 s; the
+          matched ordering's matched AMD's.
+        - **So, as decided:** every version kept, and each round's MIPS factoring by the
+          LDLᵀ, AMD-ordered (the loop's default `opf`; the DC OPF's own default keeps LU, and
+          MATPOWER's results). Network 10's sixth scenario is then `Secure` in 9 rounds, 710
+          cuts, 147 s, 1.9 GB at peak, with another run beside it; its solves 9 to 24 s.
+        - **Recorded for later:** purging cuts slack for several rounds, the usual management
+          of a cutting-plane method's rows, untried with every version kept: if a scenario's
+          OPF grows too large.
+        - **Ties:** under the LDLᵀ, Network 01's round-0 cuts order contingencies 9 to 12, and
+          39 to 43, on branch 308 differently, their overloads equal within 1e-13 MW (4.2402
+          and 3.9774 MW) under both factorizations; the test now takes round 0 from the
+          loop's own settings.
       - **Done (2026-12-26):** as planned, in `scopf/dc/screening.rs`: `dc_scopf(evaluator,
         &options)` and `par_dc_scopf`, `DcScopfOptions` (`opf`, `cuts_per_round`,
         `tolerance_mw`, `max_rounds`, `warm_start`), `DcScopfSolution` (`opf`, `cuts` as
@@ -1864,8 +1904,30 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
         `N` = 50's 681. A warm start took round 1 in about 50 iterations to the cold start's 24
         on Network 01, but Network 10's later rounds in 26, to the cold start's 37. A tolerance of 1e-2 MW
         changed nothing but the count at round 0.
+      - **Trials again, after the revision** (every version kept, the LDLᵀ; a release build,
+        `par_dc_scopf` on 4 threads; 1e-3 MW unless noted). Each run reached the dispatch,
+        rounds and cuts above (Network 01 one more cut, 56, its pair's second version):
+
+        | Network | `N` | Start | Rounds | Cuts | Time |
+        |---|---|---|---|---|---|
+        | 01 | 10 | cold / warm | 6 | 15 | 2.8 / 2.2 s |
+        | 01 | 50 | cold / warm | 7 | 56 | 1.9 / 2.2 s |
+        | 01 | every | cold / warm | 7 | 200 | 2.4 / 2.7 s |
+        | 01 | 50, 1e-2 MW | warm | 7 | 56 | 2.2 s |
+        | 10 | 10 | cold / warm | 9 | 76 | 57.4 / 47.4 s |
+        | 10 | 50 | cold / warm | 7 | 92 | 44.4 / 38.7 s |
+        | 10 | every | cold / warm | 7 | 92 | 43.3 / 38.1 s |
+        | 10 | 50, 1e-2 MW | warm | 7 | 92 | 38.1 s |
+
+        The survey's misses, at the defaults, all `Secure`: Network 03's offline second
+        scenario in 4 rounds (72 cuts, 4 versions, 2.0 s), Network 07's first in 10 (75, 4,
+        13.1 s) and fifth in 8 (118, 4, 11.4 s), Network 10's fourth in 5 (121, 15, 33.4 s)
+        and sixth in 9 (710, 310, 101.5 s). The defaults stand: still the fastest on Network
+        10; a warm start still loses a little on Network 01, round 1 in about 50 iterations
+        to 24.
       - **Defaults, decided with the maintainer (2026-12-26):** `N` = 50, warm starts, 1e-3 MW,
-        20 rounds: the fastest on Network 10, at 153 s; the most rounds seen was 9. The
+        20 rounds: the fastest on Network 10, at 153 s (38.7 s after the revision); the most
+        rounds seen was 9 (10 after it). The
         alternatives were `N` = 10, fastest on Network 01 (2.8 s) but 184 s on Network 10, and
         cold starts (252 s).
 - [x] **Tests:** on the evaluator's hand-built network, a contingency whose overload makes the

@@ -3,13 +3,14 @@
 
 use std::time::{Duration, Instant};
 
+use ybus_ipm::kkt::{KktFactorization, KktOrdering};
 use ybus_ipm::solution::Status;
 
 use super::{ContingencyCheck, DcCheck, PostOutage};
 use crate::dc::{DcOptions, PtdfSlack};
 use crate::opf::ac::{Penalty, SoftLimits};
 use crate::opf::dc::{DcOpfModel, DcOpfOptions, DcOpfSolution, DcVariable, LinearConstraint};
-use crate::opf::OpfStart;
+use crate::opf::{OpfSolver, OpfStart};
 use crate::powerflow_error::PowerflowError;
 use crate::scopf::evaluation::{base_case_soft_limits, contingency_flow_penalty, Evaluator};
 
@@ -17,7 +18,7 @@ use crate::scopf::evaluation::{base_case_soft_limits, contingency_flow_penalty, 
 ///
 /// The defaults are set from trials on GO Networks 01 and 10 (scenario 1, S5 of
 /// `docs/ScopfChecklist.md`): every setting tried ended secure at the same dispatch, and these
-/// were the fastest on Network 10, 153 s to 184–322 s for the others.
+/// were the fastest on Network 10, 38.7 s to 38.1–57.4 s for the others (a release build).
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct DcScopfOptions {
@@ -25,10 +26,13 @@ pub struct DcScopfOptions {
     /// [`soft_limits`](DcOpfOptions::soft_limits), the base case's
     /// ([`dc_scopf_soft_limits`]), and its [`constraints`](DcOpfOptions::constraints), the
     /// cuts, whatever they hold here. By default [`DcOpfOptions::with_soft_limits`]'s,
-    /// scaled for Table 50's prices.
+    /// scaled for Table 50's prices, with MIPS factoring its KKT matrix by the pivoted LDLᵀ
+    /// ordered by AMD in place of LU: the cuts are dense rows, generator outputs mostly, and
+    /// on GO Network 10's sixth scenario LU's factorization took 2.65 s with no cut and 47.0 s
+    /// with 478, the LDLᵀ's 0.49 s and 1.29 s.
     pub opf: DcOpfOptions,
-    /// `N`, the most cuts made in a round, new or re-made: the candidates with the largest
-    /// overloads (by default 50)
+    /// `N`, the most new pairs cut in a round: the candidates with the largest overloads.
+    /// Another version of a pair already cut doesn't count (by default 50)
     pub cuts_per_round: usize,
     /// The overload (MW) a pair must exceed to be a candidate, and how close a cut's flow must
     /// be to the check's for its pair to be settled (by default 1e-3 MW)
@@ -43,8 +47,13 @@ pub struct DcScopfOptions {
 
 impl Default for DcScopfOptions {
     fn default() -> Self {
+        let mut opf = DcOpfOptions::with_soft_limits(SoftLimits::default());
+        if let OpfSolver::Mips(mips) = &mut opf.solver {
+            mips.kkt_factorization = KktFactorization::Ldlt;
+            mips.kkt_ordering = KktOrdering::Amd;
+        }
         DcScopfOptions {
-            opf: DcOpfOptions::with_soft_limits(SoftLimits::default()),
+            opf,
             cuts_per_round: 50,
             tolerance_mw: 1e-3,
             max_rounds: 20,
@@ -64,7 +73,8 @@ pub fn dc_scopf_soft_limits() -> SoftLimits {
 }
 
 /// A cut the loop keeps: contingency `contingency`'s flow on branch row `branch`
-/// ([`DcCheck::cut`]), soft at [`contingency_flow_penalty`].
+/// ([`DcCheck::cut`]), soft at [`contingency_flow_penalty`]. A pair can have several, each
+/// made at a different round's dispatch (see [`dc_scopf`]).
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct DcCut {
@@ -120,9 +130,9 @@ pub struct DcScopfRound {
     /// How many contingencies weren't checked (they island the network, or nobody can make up
     /// the lost output)
     pub unchecked: usize,
-    /// The cuts made from this round's check for the next round: new ones
+    /// The cuts made from this round's check for the next round: of new pairs
     pub cuts_added: usize,
-    /// and re-made ones, which replace a cut of the same pair in its place
+    /// and of pairs already cut, each another version, appended beside the pair's others
     pub cuts_remade: usize,
     /// The solver's iterations
     pub iterations: usize,
@@ -163,10 +173,14 @@ impl DcScopfSolution {
 /// - **Each round** checks every contingency at the round's dispatch ([`DcCheck`]) and
 ///   chooses its candidates: for each contingency, its worst branch over the tolerance whose
 ///   pair isn't settled. A pair is settled if it has a cut whose flow at the dispatch is the
-///   check's within the tolerance, so the OPF chose to pay for it, knowing it. The
-///   [`cuts_per_round`](DcScopfOptions::cuts_per_round) largest by overload are cut
-///   ([`DcCheck::cuts`]), soft at [`contingency_flow_penalty`]: a new pair's appended; a pair
-///   already cut, whose cut no longer matches, re-made in its place. Then it solves again.
+///   check's within the tolerance, so the OPF chose to pay for it, knowing it. Each candidate
+///   already cut gets another cut, made at this dispatch, beside its others: a generator
+///   outage's cut holds the participants at a limit at the dispatch it's made at, so one made
+///   at another dispatch can be wrong here, and a pair whose dispatch moves between two such
+///   sets keeps a cut for each, rather than trading one for the other every round. Of the
+///   new pairs, the [`cuts_per_round`](DcScopfOptions::cuts_per_round) largest by overload
+///   are cut. All are soft at [`contingency_flow_penalty`] ([`DcCheck::cuts`]). Then it
+///   solves again.
 /// - **It stops** when no candidate is left ([`DcScopfStop::Secure`]), after
 ///   [`max_rounds`](DcScopfOptions::max_rounds) ([`DcScopfStop::RoundLimit`]), or when a
 ///   round's OPF doesn't converge ([`DcScopfStop::NotConverged`]), keeping the last converged
@@ -305,30 +319,26 @@ fn scopf_with(
         if screened.candidates.is_empty() {
             stop = DcScopfStop::Secure;
         } else if !last_round {
-            // The largest overloads first, the earlier contingency among equals
-            let mut chosen = screened.candidates;
-            chosen.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
-            chosen.truncate(options.cuts_per_round);
-            for (c, branch, _) in chosen {
+            // Every pair already cut gets another version; the N largest new ones are cut, the
+            //   earlier contingency first among equals
+            let (mut remade, mut new): (Vec<_>, Vec<_>) = (screened.candidates.into_iter())
+                .partition(|&(c, branch, _)| {
+                    (cuts.iter()).any(|kept| (kept.contingency, kept.branch) == (c, branch))
+                });
+            new.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+            new.truncate(options.cuts_per_round);
+            record.cuts_remade = remade.len();
+            record.cuts_added = new.len();
+            remade.append(&mut new);
+            for (c, branch, _) in remade {
                 let constraint = check
                     .cut_with(&sensitivity, c, branch, &solution.pg_mw)?
                     .soft(penalty.clone());
-                let cut = DcCut {
+                cuts.push(DcCut {
                     contingency: c,
                     branch,
                     constraint,
-                };
-                match (cuts.iter_mut()).find(|kept| (kept.contingency, kept.branch) == (c, branch))
-                {
-                    Some(kept) => {
-                        *kept = cut;
-                        record.cuts_remade += 1;
-                    }
-                    None => {
-                        cuts.push(cut);
-                        record.cuts_added += 1;
-                    }
-                }
+                });
             }
         }
         record.check_time = started.elapsed();
