@@ -76,6 +76,22 @@ pub fn base_case_soft_limits() -> SoftLimits {
     }
 }
 
+/// The price of one contingency's flow over a branch's rating, for a cut
+/// ([`DcCheck::cut`](super::dc::DcCheck::cut)) made soft with
+/// [`LinearConstraint::soft`](crate::opf::dc::LinearConstraint::soft): Table 50's blocks
+/// ([`PENALTY_BLOCKS_MVA`], then unbounded, at [`PENALTY_PRICES`]) weighted by
+/// `(1 − δ)/max(1, K)` ([`BASE_CASE_WEIGHT`]), as one of `contingencies` (`K`) contingencies'
+/// penalty enters the objective. The evaluator prices a branch once, on the larger of its
+/// ends' excesses, so one cut per branch and contingency.
+pub fn contingency_flow_penalty(contingencies: usize) -> Penalty {
+    let [first, second] = PENALTY_BLOCKS_MVA;
+    let weight = (1.0 - BASE_CASE_WEIGHT) / f64::max(1.0, contingencies as f64);
+    let blocks = [first, second, f64::INFINITY]
+        .into_iter()
+        .zip(PENALTY_PRICES.map(|price| weight * price));
+    Penalty::new(blocks).expect("Table 50 is convex")
+}
+
 /// The largest violation of one kind of constraint, and where it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -263,6 +279,21 @@ struct Generator {
     alpha: f64,
     /// Its cost table's points, `p` in p.u. and strictly increasing
     cost: Vec<(f64, f64)>,
+}
+
+/// A generator taking part in a contingency's real power response (`Evaluator::real_power_response`),
+/// its output `max(pmin, min(pmax, p + α·Δ))`
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Participant {
+    /// Its generator row
+    pub(crate) row: usize,
+    /// Its bus row
+    pub(crate) bus: usize,
+    /// Its participation factor
+    pub(crate) alpha: f64,
+    /// Its limits (MW)
+    pub(crate) pmin_mw: f64,
+    pub(crate) pmax_mw: f64,
 }
 
 /// A branch's data, in p.u.: a line's or a transformer's
@@ -614,6 +645,31 @@ impl<'a> Evaluator<'a> {
     pub fn participating_generators(&self, c: usize) -> Result<Vec<bool>, PowerflowError> {
         self.check_contingency(c)?;
         Ok(self.contingency_generators(c).1)
+    }
+
+    /// Contingency `c`'s real power response, as [`Evaluator::contingency_real_power`] computes
+    /// it, for the DC check (`scopf::dc`): the generators it takes out that were in service,
+    /// and the participants. `c` must be in range.
+    pub(crate) fn real_power_response(&self, c: usize) -> (Vec<usize>, Vec<Participant>) {
+        let (_, participating) = self.contingency_generators(c);
+        let lost = (self.instance.outages[c].generators.iter())
+            .copied()
+            .filter(|&k| self.generators[k].in_service)
+            .collect();
+        let participants = (participating.iter().enumerate())
+            .filter(|&(_, &takes_part)| takes_part)
+            .map(|(k, _)| {
+                let g = &self.generators[k];
+                Participant {
+                    row: k,
+                    bus: g.bus,
+                    alpha: g.alpha,
+                    pmin_mw: g.pmin * self.base_mva,
+                    pmax_mw: g.pmax * self.base_mva,
+                }
+            })
+            .collect();
+        (lost, participants)
     }
 
     fn check_contingency(&self, c: usize) -> Result<(), PowerflowError> {

@@ -475,6 +475,22 @@ impl DcSensitivity<'_> {
         flows
     }
 
+    /// Every branch's flow change (one entry per case branch row) for `injections` at case bus
+    /// rows, which must sum to zero, so the slack takes nothing: one solve. A bus that isn't
+    /// connected injects nothing. Returns `PowerflowError::RowOutOfRange` for a row past the
+    /// bus table.
+    pub(crate) fn injection_flows(
+        &self,
+        injections: &[(usize, f64)],
+    ) -> Result<Vec<f64>, PowerflowError> {
+        let rows: Vec<usize> = injections.iter().map(|&(row, _)| row).collect();
+        let internal = self.internal_buses(&rows)?;
+        let entries: Vec<(usize, f64)> = (internal.into_iter().zip(injections))
+            .filter_map(|(bus, &(_, value))| bus.map(|bus| (bus, value)))
+            .collect();
+        Ok(self.flows(&self.solve(&entries)))
+    }
+
     /// Internal branch `k`'s susceptance, as the model stores it.
     pub(super) fn susceptance(&self, k: usize) -> f64 {
         self.model.susceptance(k)

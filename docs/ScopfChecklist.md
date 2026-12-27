@@ -8,8 +8,8 @@ in detail. The later phases are coarse, and each is planned with the maintainer 
 comes. Each unchecked item of a planned phase is sized to be one commit.
 
 **Decision points** are marked **(Decision)**. The decisions of phases S0, S1 and S2 are made
-(2026-12-24), and S3's and S4's (2026-12-25); the rest are decided with the maintainer before
-the phase that needs each.
+(2026-12-24), S3's and S4's (2026-12-25), and S5's (2026-12-26); the rest are decided with
+the maintainer before the phase that needs each.
 
 ## Goals
 
@@ -1502,15 +1502,522 @@ MATPOWER's `enforce_q_lims`, only switches a bus from PV to PQ, never back.
 
 ## Phase S5: A DC SCOPF, and contingency screening
 
-Coarse, and kept only if S0 decides so. The DC preventive SCOPF of the goal's coarse plan,
-reshaped toward Challenge 1:
-- **Post-contingency flows by LODF** (branch outages) and by participation (generator outages,
-  `Δ_k` spread by `α_g`), as linear constraints on the base case dispatch, soft as in S3.
-- **Screening:** solve with a few contingencies, check all of them by the fast DC machinery, add
-  the worst, and solve again, until none is violated. This loop is what the AC SCOPF (S6) needs
-  too, so it's tested here on the cheap model first.
-- **(Decision)** The screening's rule: how many contingencies enter per round, and by which
-  measure (largest violation, or penalty).
+Planned 2026-12-26. A DC preventive SCOPF of Challenge 1: the base case dispatch chosen so that
+each contingency's post-outage DC flows stay within RATE_C, or pay for it as the evaluator
+prices overloads. Too many (contingency, branch) pairs to write out (Network 10: 2,402
+contingencies over about 10,000 branches), so contingencies enter by screening: solve, check
+every contingency, add the worst as cuts, and solve again. The loop is what S6 needs too, tried
+here on the cheap model first. S0 kept the phase.
+
+**How others do it** (read 2026-12-26):
+- **PowerModelsSecurityConstrained.jl** (`run_c1_scopf_ptdf_cuts!`, `src/util/scopf-iterative.jl`,
+  and `check_c1_contingencies_branch_power`, `src/util/contingency-filters.jl`), written for
+  Challenge 1:
+  - **The check:** each round, every contingency by a DC power flow on a copy of the network,
+    a generator outage's lost output spread over its area's participating generators by `α`.
+    A contingency is violated if its worst branch is over RATE_C by more than 0.01 p.u.
+  - **The cuts:** one per violated contingency, on its worst branch: a linear limit on that
+    branch's post-outage flow, written with PTDF weights on the base injections. At most
+    `k` new cuts in round `k`, and at most 10 of each kind (generator, branch); contingencies
+    are taken in order of equipment size, not of violation.
+  - **Hard limits:** an infeasible round stops the loop. A soft variant, with slacks at 5e5,
+    exists but the loop doesn't use it. The loop stops when no cut is found, or on its time
+    limit; its iteration limit is never read, and repeated cuts aren't blocked.
+- **PyPSA** (`optimize_security_constrained`): every branch outage's post-outage limits on
+  every branch at once, by BODF (its LODF), hard, with no screening. No generator outages.
+- **GridCal** (now VeraGrid): contingency analysis by LODF, but no contingency-constrained OPF
+  found.
+- **MATPOWER** has no SCOPF, but lets a caller add linear constraints on the OPF's variables
+  (`mpc.A`, `mpc.l`, `mpc.u`), the vehicle the cuts need here.
+
+What the library has: the DC OPF (MIPS, or the predictor-corrector), the DC model's `Bf`, and
+PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits in the DC OPF
+(S3 left them to S5), and a way to add constraints of the caller's.
+
+**Decisions** (decided with the maintainer, 2026-12-26):
+- [x] **The screening's rule.** Decided: each round, each violated contingency's worst branch,
+      ranked by its overload, the `N` largest entering as cuts (`N` a setting). It stops when no
+      overload is over a tolerance, or after a number of rounds. A single overload's penalty is
+      the same convex function of its size for every branch and contingency, so ranking by
+      overload is ranking by penalty. The alternatives were every violated pair each round,
+      PowerModelsSecurityConstrained's growing cap, and every pair at once, as PyPSA has it.
+- [x] **Hard or soft.** Decided: soft. Each cut's overload is priced in Table 50's blocks at
+      the contingency weight, `(1 − δ)/K`, and the base case's flow limits at `δ`, as the
+      evaluator scores them, so every round is feasible. The DC OPF gains the soft limits S3
+      deferred. The alternatives were hard limits, as both tools have them, and hard with a
+      soft fall-back.
+- [x] **Generator outages.** Decided: in the cuts, linearly: the lost generator's base output,
+      a variable, spread over its area's participating generators by `α`, unprojected, so a
+      cut stays linear in the base dispatch. The check uses the evaluator's projected response
+      (86), so a cut that's wrong where limits bind is corrected by a later round's. The
+      alternative was branch outages only, as PyPSA has it.
+      - **Changed (2026-12-26, with the maintainer, planning item 4):** a later round would add
+        the same row again, so nothing would correct it, and limits bind almost everywhere: at
+        the DC OPF's dispatch, every checked generator outage has participants at a limit
+        (Network 01: 51 of 51, 2,053 of 2,550 participants' responses; Network 10: 31 of 31,
+        4,507 of 17,639). A cut is made at the response the check found instead, those at a
+        limit held there and the rest sharing by `α`: still linear, exact at that dispatch and
+        wherever the same participants are at their limits, and replaced by the loop when a
+        later check of the pair moves. See item 4.
+- [x] **How S5 is judged.** Decided: as a DC problem. Its survey records the rounds, the cuts,
+      the time, the cost over the DC OPF's, and the DC overloads the check still finds.
+      Scoring by the evaluator waits for S6, where an AC base case can use what S5 learns. The
+      alternative was an AC trial now, the cuts added to the AC OPF.
+
+**Settled by the scope:**
+- **The data:** `contingency_case()`'s RATE_C for the cuts and the check, the base case's
+  RATE_A for its own limits. In DC a current rating is the MVA one, since `v` is 1.
+- **A cut's form:** a branch outage `k`'s flow on branch `l` is `Bf_l·Va + LODF_lk·Bf_k·Va`
+  (plus the phase shifters' constants), a sparse row in the angles. A generator outage's is
+  `Bf_l·Va + c_l·Pg_lost`, with `c_l` the PTDF row's weights on the participants' share minus
+  the lost generator's bus: one more coefficient. Neither is a dense PTDF row.
+- **Contingencies that island the network** are skipped by the check and reported, as S4's
+  power flow refuses them.
+
+**The items:**
+- [x] **Soft limits in the DC OPF:** `DcOpfOptions` (or an argument, if the options must stay
+      `Copy`) takes S3's `SoftLimits`' flow and real balance penalties; a reactive one is
+      refused. Each penalty block is a variable bounded by its size, priced linearly, as S3's
+      AC form. Tested: with no violation needed, the hard OPF's solution; with a limit no
+      dispatch meets, the overload priced block by block.
+      - **Done (2026-12-26):** `soft_limits` in `DcOpfOptions`, which is no longer `Copy`, as
+        `AcOpfOptions` in S3. The slacks are the columns after the piecewise costs' helpers:
+        each bus's surplus and shortfall blocks in its balance row, and each limited branch's
+        blocks above its rating and below its negative in its one flow row, each bounded by
+        its block's size and starting at 0, as the AC OPF starts them. `DcOpfSolution` reports
+        `p_imbalance_mw`, `overload_mw` and `penalty`; a reactive balance is refused with
+        `InvalidPenalty`; `DcOpfModel::with_options` builds for the blocks, and the slacks map
+        by their keys in a warm start.
+      - **Found: the objective must be scaled.** The DC OPF runs MATPOWER's QP unscaled, and
+        Table 50's last block, 1e8 $/hr per p.u., makes MIPS and the predictor-corrector both
+        fail on their first step on case30, as soon as any kind is soft. At `cost_mult` =
+        1e-4, the AC OPF's scale, both converge on every variant tried (each kind, and both,
+        at Table 50's prices and at 10/50/100 $/MW; case30 and case30 at twice its load), MIPS
+        within 2e-6 of the predictor-corrector's objective. The default options stay unscaled,
+        so the hard OPF still matches MATPOWER; `DcOpfOptions::with_soft_limits` scales both
+        solvers. To the maintainer with the item: whether the scale should instead follow
+        whenever a soft limit is set.
+      - **Tests** (`opf_soft_limits_test.rs`, six beside S3's): case30 with its most loaded
+        branch rated at 90% of its DC OPF flow, where the hard limit is worth 16.8 $/MWh.
+        Priced at 10× that, the hard OPF's solution (objective within 5.9e-7, outputs within
+        3.1e-5 MW); at ¼, 0.946 MW over and the limit worth its price. Each bus's balance at
+        1 $/MW for its first 2 MW takes the block; twice the load is supplied from outside at
+        Table 50's prices, MIPS converging itself, generation less load equal to the
+        imbalance. The model is refused other blocks, and a reactive balance; a warm start
+        maps the slacks. Mutations: 13 of 14 caught; the survivor swaps the flow slacks'
+        directions, which share their blocks and prices, so no result changes.
+- [x] **Constraints of the caller's in the DC OPF:** linear rows on the angles and outputs, in
+      case rows and the case's units, each with bounds and optionally a penalty, as MATPOWER's
+      `mpc.A`, `mpc.l`, `mpc.u`. The API is settled in this item from MATPOWER's and
+      PowerModels'. Tested: a row that binds moves the dispatch as the same constraint written
+      by hand into a case's limits does; a soft one pays its penalty.
+      - **How others do it** (read 2026-12-26):
+        - **MATPOWER** keeps the rows in the case, `mpc.A`, `mpc.l` and `mpc.u`, added as the
+          constraint set `'usr'` (`opf_setup.m`). A DC OPF's columns are `[Va, Pg]` in its
+          internal units, radians and per unit. An `A` written for the AC variables loses its
+          `Vm` and `Qg` columns, or errors if they hold anything. It has no soft rows: a
+          penalty needs user variables `z` with costs (`N`, `H`, `Cw`, `fparm`), and its DC
+          OPF takes only quadratic ones, which can't price Table 50's blocks.
+        - **PowerModels** has no table of the caller's constraints: a caller builds the model
+          (`instantiate_model`) and adds JuMP constraints to it before solving.
+        - **PowerModelsSecurityConstrained** keeps its cuts as data, appended each round to
+          `network["branch_flow_cuts"]` (a branch and its bus injections), and turns them into
+          rows by constraint functions with hard and `_soft` variants.
+        - Not confirmed: how MATPOWER reports the rows' multipliers, what `ext2int` does with
+          a row on a generator or bus it removes, and PyPSA's (its page didn't load).
+      - **Decided (2026-12-26), with the maintainer:**
+        - **Where:** `constraints` in `DcOpfOptions`, beside `soft_limits`. Only the DC OPF
+          sees them, so nothing else that takes a `Case` has to refuse them.
+        - **Soft form:** an optional `Penalty` per row, with slacks per block above its upper
+          bound and below its lower, as the soft flow limits. MATPOWER's user variables and
+          costs can't express Table 50.
+        - **A term on a variable the OPF doesn't choose** (an out-of-service generator's
+          output, an isolated bus's angle) is refused, with a new error naming the row and the
+          term. The cuts never write one.
+      - **Settled by the scope:**
+        - Rows name case rows, in the case's units: MW and degrees, as `DcOpfSolution`
+          reports them. A row with equal bounds is an equality.
+        - The rows are the model's structure, as the soft limits are: `DcOpfModel::with_options`
+          builds for their number and each one's blocks, a solve with others is refused with
+          `OptionsMismatch`, and their coefficients, bounds and prices are read on each solve.
+        - A row's warm-start key is its position. The loop only appends cuts, so a round's
+          solution maps into the next round's model, the new rows' multipliers at 0.
+        - The solution reports each row's value, its bounds' multipliers and its violation
+          (names settled in the item). A row past a table's end is `RowOutOfRange`; a NaN or
+          inverted bounds, the new error.
+      - **Tests:** a row capping one output moves the dispatch as the same `pmax` does; a row
+        on one branch's angle difference, as the same `rate_a` does; a soft row priced below
+        its worth is violated until it's worth its price, and pays exactly its penalty; the
+        refusals; a warm start into a model with one more row; mutations.
+      - **Done (2026-12-26):** `constraints: Vec<LinearConstraint>` in `DcOpfOptions`, each
+        with its terms on `DcVariable::Va` and `Pg`, its bounds and an optional `Penalty`. The
+        model scales each row by `1/baseMVA`, as a power, and puts its rows after the
+        piecewise costs' segments and before the ties, which a solve without them drops from
+        the end; its slacks follow the soft limits'. The solution reports `constraint_value`,
+        `mu_constraint_lower`, `mu_constraint_upper` and `constraint_violation`, and the new
+        `PowerflowError::InvalidConstraint` refuses as decided.
+      - **Tests** (`opf_constraints_test.rs`, and a unit test that the rows precede the ties):
+        a cap and a floor on an output match the same `pmax` and `pmin` (outputs within
+        1.6e-8 MW, multipliers within 1e-3); a row on a branch's angle difference matches the
+        same `rate_a` (within 1.4e-10 MW, worth 16.8 $/MWh either way); an equality holds;
+        a soft row at a quarter of its worth is violated 0.946 MW, its multiplier its price;
+        two blocks are taken in turn; the refusals; a model refuses other rows or blocks; a
+        warm start maps the rows by position. Mutations: 18 of 19 caught; the survivor swaps
+        the slacks' directions, which share their blocks and prices.
+      - **For item 5:** the warm start into the model with one more row reached the same
+        objective in 18 iterations, to the cold start's 13, on case30. Whether the loop warm
+        starts its rounds is for its trials to measure.
+- [x] **The DC check:** for a DC dispatch, each contingency's post-outage flows, by LODF
+      (branch outages) and PTDF with the projected `α` response (generator outages), their
+      overloads against RATE_C, and each contingency's worst branch. Tested against a DC power
+      flow of each outage, with the outputs set as the evaluator's (86) sets them.
+      - **Planned (2026-12-26):**
+        - **A branch outage `k`:** `f′ = f + LODF[:,k]·f_k`, from one LODF column, a sparse
+          solve against the kept factorization. A bridge's column is NaN: the outage islands
+          the network, and it's skipped and reported, as settled above.
+        - **A generator outage:** the evaluator's response (86), each participant at
+          `clamp(p_g + α_g·Δ)`. Without losses, Δ makes the participants make up the lost
+          output exactly, and it's solved exactly, their total being piecewise linear in Δ.
+          The flow change is one sparse solve of the lost generator's and the participants'
+          injections, with `DcSensitivity`'s solve.
+        - **A contingency with no event,** or on equipment already out of service: the base
+          flows, against RATE_C.
+        - **Where:** in `scopf::dc`, a checker built once per instance (the DC model and its
+          factorization, the evaluator's participants and `α`), with a parallel variant under
+          `rayon`, as `par_respond_all`.
+        - **What it reports, per contingency:** its worst branch with its flow and overload,
+          how many branches are over and by how much in all, and Δ for a generator outage; or
+          why it was skipped.
+        - **Tests:** on the evaluator's hand-built network, and data-gated on Network 01's
+          scenario 1, every contingency's flows against a DC power flow of its outage
+          (`solve_outage` for a branch; for a generator, the case with it out of service and
+          the outputs set by (86)); the bridge skipped; a generator outage with participants
+          at their limits; the serial and parallel checks bit for bit; mutations.
+      - **Decided (2026-12-26), with the maintainer:**
+        - **The base point** is the OPF's angles and outputs as given: the base flows are
+          `Bf·Va` plus the phase shifts, so the check's flows are what item 4's cuts evaluate
+          to there, even where the OPF's balance is soft. The alternative was the outputs only,
+          with a DC power flow.
+        - **A generator outage whose participants can't make up the lost output** is reported
+          with its shortfall (MW) and its flows aren't checked, as an islanding outage. The
+          alternative was checking it with the shortfall spread by `α` past the limits.
+      - **Done (2026-12-26):** `scopf::dc::DcCheck`, built from an `Evaluator`: `check` (and
+        `par_check`) gives each contingency's `ContingencyCheck`, its `Overloads` (the worst
+        branch's `BranchExcess`, the first in row order among equals and never the outaged
+        branch, the number over and their total, and `Δ`) or why it's `Unchecked` (`Islands`,
+        `Short`, or `SeveralBranches`, which Challenge 1 has none of); `post_outage` gives one
+        contingency's flows. A rating is the evaluator's, literally: a RATE_C of 0 allows no
+        flow. `DcSensitivity` gained a crate-internal solve of balanced injections, and the
+        evaluator a crate-internal view of a contingency's lost generators and participants.
+      - **Tests** (`scopf_dc_check_test.rs`, and a unit test of the `Δ` solve): on the
+        hand-built network closed into a ring, with (3, '2') in service, every contingency's
+        flows match a DC power flow of its outage within 1e-9 MW, with the transformer
+        shifting the phase too; the overloads are the flows past RATE_C; ties and the outaged
+        branch; the chain's islands and a generator outage nobody can make up, short by its
+        output; a participant made up to its maximum exactly; a branch already out; several
+        branches; refusals; serial and parallel bit for bit. Data-gated, on Network 01's first
+        scenario at the DC OPF's dispatch: all 377 contingencies (51 generator outages)
+        checked, within 7.2e-12 MW of the DC power flows, 209 of them overloading a branch.
+        Mutations: 16 of 18 caught; of the two left, one is equivalent (the total's `|excess|`
+        inside `excess > 0`) and one moves the boundary to an excess of exactly 0.
+      - **Measured** on Network 10's first scenario (7,977 buses, 11,445 branches, 2,402
+        contingencies, a test build, at opt-level 1): the check in 1.19 s, 0.63 s in parallel,
+        after 0.14 s to set it up; the DC OPF took 10.7 s. At its dispatch, 43 contingencies
+        overload a branch, none islands, and none is short.
+- [x] **The cuts:** a (contingency, branch) pair as a soft row of the previous items, in the
+      form above. Tested: at a dispatch where no participant reaches a limit, the row's value
+      is the check's flow.
+      - **Planned (2026-12-26):** `DcCheck::cut(c, branch, va_deg, pg_mw)`, a hard
+        `LinearConstraint` on the post-outage flow of `branch` (MW, in the angles and outputs),
+        bounded by ±RATE_C, which the loop makes soft with the new
+        `contingency_flow_penalty(K)`: Table 50 at `(1 − δ)/max(1, K)`, priced once per branch,
+        as the evaluator prices a branch on the larger of its ends.
+        - **No event:** `f_l = Bf_l·Va + pfinj_l`.
+        - **A branch outage `k`:** `f_l + LODF_lk·f_k`, terms on both branches' end angles
+          (merged where they share a bus), the phase shifts' constants in the bounds; one LODF
+          column.
+        - **A generator outage** (lost output `P_g`), at the check's response at the point:
+          the participants it found at a limit, `A`, held at it (`lim_j`), the rest, `F`,
+          sharing by `α`, so `Δ = (P_g − Σ_A (lim_j − p_j)) / Σ_F α_j`. With `w_l` the
+          `α`-weighted mean of branch `l`'s PTDF over `F`'s buses, the flow is
+          `Bf_l·Va + (w_l − PTDF_l,g)·P_g + Σ_A (w_l − PTDF_l,j)·p_j` plus the constant
+          `Σ_A (PTDF_l,j − w_l)·lim_j`: one PTDF row, and slack-independent, every injection
+          balancing. Exact at that dispatch, and wherever the same participants are at their
+          limits.
+        - **Refused,** with a new error naming the pair and why: an outage that islands the
+          network, a response the check finds short or that takes out several branches, the
+          outaged branch, or a branch out of service. `RowOutOfRange` for a row past its table.
+        - **The loop** (item 5) replaces a pair's cut when a later check finds it still over:
+          the same row, its position and blocks kept, the values read on the next solve.
+        - **Tests:** at the point it's made from, every cut's value (its terms at the angles
+          and outputs, less its constant) is the check's flow, within 1e-9 MW on the
+          hand-built ring and data-gated on Network 01's first scenario for every overloaded
+          contingency's worst branch; a branch outage's cut at any other point too; a
+          generator outage's at another dispatch with the same participants at their limits,
+          and not at one where a held participant comes off its limit; a DC OPF with a cut
+          keeps the check's flow within the rating; the refusals; the penalty's prices;
+          mutations.
+      - **Done (2026-12-26):** as planned, with `DcCheck::cuts` added: each `cut` factors the
+        network, 69 ms on Network 10 (43 cuts in 3.0 s, against the check's 1.2 s), so `cuts`
+        makes several from one factorization, the same cuts in order (43 in 58 ms; Network
+        10's 31 generator outages' worst branches in 41 ms, 148 terms each on average, from the
+        held participants). A participant with `α = 0` within its limits takes no term. A
+        contingency taking out a branch and a generator, which Challenge 1 has none of, is cut
+        too: both branches' flows with the response, then the LODF.
+      - **Tests** (`scopf_dc_check_test.rs`, 14 in all with the check's): every cut on the
+        ring, with and without the phase shift, is the check's flow at its point within 1e-9
+        MW, and a branch outage's at another point; with bus 2 in area 2, so (3, '1')'s outage
+        has two participants, the cut holds with one held at its maximum as it moves there,
+        is wrong by over 1 MW once it comes off, and holds with one held at its minimum (the
+        lost generator drawing 20 MW); a mixed outage; a DC OPF of the ring at 150 MW of load
+        with the cut on the transformer after line 1–2's outage, hard and at
+        `contingency_flow_penalty`, raises (2, '1') from 50 to 90 MW and keeps the flow within
+        1e-3 MW of RATE_C; the penalty's blocks; the refusals, and `cuts`'s first in order.
+        Data-gated: Network 01's 209 overloaded contingencies' worst branches' cuts within
+        2.3e-13 MW of the check's flows, and `cuts` equal to `cut` one by one. Mutations: 17
+        of 17 caught, after the minimum hold was added for the one that survived.
+- [x] **The screening loop:** `scopf::dc` (name settled in the item): the DC OPF with the base
+      case's soft limits, then check, cut, and solve again. It reports each round's cuts, cost
+      and largest overload. Its defaults (`N`, the tolerance, the round limit) are set from
+      trials on Networks 01 and 10, and reported to the maintainer before they're fixed.
+      - **Planned (2026-12-26):**
+        - **The API:** `scopf::dc::dc_scopf(instance, &DcScopfOptions)` and, with `rayon`,
+          `par_dc_scopf`, whose check runs in parallel (the OPF doesn't). The name follows
+          `dc_opf`. `DcScopfOptions` holds the round's `DcOpfOptions` (its `soft_limits` and
+          `constraints` set by the loop), the cuts per round `N`, the overload tolerance (MW),
+          the round limit and whether rounds warm-start.
+        - **Round 0** is the DC OPF of the instance's case with the base case's soft limits:
+          `base_case_soft_limits()` less its reactive balance, the real balance and the flow
+          limits at `δ` × Table 50, as the evaluator prices them and S6 will use; scaled by
+          `DcOpfOptions::with_soft_limits`.
+        - **Each round** checks every contingency at the round's dispatch (one
+          factorization, `DcCheck`'s), then chooses its candidates: for each contingency, its
+          worst overloaded branch, over the tolerance, whose pair isn't settled. A pair is
+          settled if it has a cut whose flow at the dispatch is the check's within the
+          tolerance: the OPF chose to pay its penalty, knowing it. So a contingency's second
+          branch can be cut once its worst is settled. The `N` largest candidates by overload
+          enter (ranking by overload is ranking by penalty, as decided): a new pair is
+          appended as a soft cut at `contingency_flow_penalty(K)`; a pair already cut, whose
+          cut no longer matches (a generator outage whose held participants changed), is
+          re-made in its place, keeping its row's position. All by one `DcCheck::cuts`.
+          (Revised after the survey's first run: see below.)
+        - **It stops** when no candidate is left (`Secure`, even if settled pairs pay), at the
+          round limit (`RoundLimit`), or when a round's OPF fails, MIPS and its fall-back both
+          (`NotConverged`, with the solver's status), keeping the last converged round. A
+          failed round 0 is an error, as `dc_opf`'s.
+        - **Unchecked contingencies** (islands, short) are never cut; the solution reports them.
+        - **Each round's model** is built for its rows (`DcOpfModel::with_options`); a warm
+          start maps the last round's solution by its keys, the cuts by position, new rows at
+          0. Warm or cold is for the trials, after item 2's 18 iterations to the cold 13.
+        - **The solution:** the last converged round's `DcOpfSolution`, its cuts as
+          `(contingency, branch, LinearConstraint)`, the last check, the stop reason, and each
+          round's record: cuts added and re-made, generation cost, penalty (base case and
+          cuts), the largest overload and the number over the tolerance, settled or not,
+          iterations, and the time to solve and to check.
+        - **Trials** on Networks 01 and 10 (scenario 1) for the defaults, reported to the
+          maintainer before they're fixed: `N` of 10, 50 and every candidate; the tolerance at
+          1e-3 and 1e-2 MW (PowerModelsSecurityConstrained's is 1 MW, 0.01 p.u.); warm and
+          cold; the round limit from where the rounds stop.
+      - **Decided (2026-12-26), with the maintainer:**
+        - **The candidates:** each contingency's worst unsettled pair, as above. Refines the
+          decided rule (each violated contingency's worst branch), under which soft cuts the OPF
+          chooses to pay would keep the loop running to its limit. The alternatives were the
+          worst pair only, settled or not, and stopping on the overloads alone.
+        - **A failed round** stops the loop with the last converged round's dispatch. The
+          alternative was an error.
+        - **The base case's real balance** is soft, as the evaluator prices it. The alternative
+          was a hard balance.
+      - **Revised (2026-12-26), with the maintainer, after the survey's first run:** 26 of
+        its first 91 scenarios stopped at `RoundLimit` (Network 03's scenarios 2, 3 and 9,
+        offline and real-time; Network 07's 1, 2, 3 and 5 to 10; Network 10's offline 4 and
+        6), missing the bar's item 1. Two causes:
+        - **Cycling:** a generator outage's cut, re-made in place at each round's dispatch,
+          traded the pair's dispatch back and forth between two sets of held participants,
+          mostly every other round, never settling.
+        - **Starving:** the re-made cuts counted against `N`, so on Network 10's sixth
+          scenario, with 613 candidates, 50 were re-made each round and nothing new was cut.
+
+        The fix, as decided: **every version kept,** a re-made cut appended beside its
+        pair's others, and only new pairs count against `N`. That ended the cycling (Network
+        03's offline second scenario `Secure` in 4 rounds, Network 07's first in 10, its fifth
+        in 8, Network 10's fourth in 5), but Network 10's sixth scenario grew 28, 31, 92 and
+        104 versions a round, and its solves took 25, 31, 48, 87 and 336 s by round 4, with
+        505 cuts to solve with next: stopped there.
+        - **Tried and rejected: at most two versions a pair, and cuts slack three rounds
+          running dropped.** It bounded the rows (round 4 with 278 cuts in 76 s), but the
+          dispatch kept losing versions it needed: by round 8, 306 versions made and 256
+          retired in a round, 575 candidates, against 627 at round 0. The purge dropped 17
+          cuts in all.
+        - **The slowdown was the factorization's.** MIPS factored the KKT matrix by LU,
+          COLAMD-ordered, as MATPOWER does. The cuts are dense rows, 138 terms each on round
+          4's 278, 98% of them on generator outputs. Measured on that scenario's matrices (3
+          iterations each): LU's factor grew from 7.56 M entries and 2.65 s a factorization
+          with no cut to 18.5 M and 47.0 s with 478 (doubling between 378 and 428), the
+          pivoted LDLᵀ's, AMD-ordered, from 1.07 M and 0.49 s to 1.64 M and 1.29 s; the
+          matched ordering's matched AMD's.
+        - **So, as decided:** every version kept, and each round's MIPS factoring by the
+          LDLᵀ, AMD-ordered (the loop's default `opf`; the DC OPF's own default keeps LU, and
+          MATPOWER's results). Network 10's sixth scenario is then `Secure` in 9 rounds, 710
+          cuts, 147 s, 1.9 GB at peak, with another run beside it; its solves 9 to 24 s.
+        - **Recorded for later:** purging cuts slack for several rounds, the usual management
+          of a cutting-plane method's rows, untried with every version kept: if a scenario's
+          OPF grows too large.
+        - **Ties:** under the LDLᵀ, Network 01's round-0 cuts order contingencies 9 to 12, and
+          39 to 43, on branch 308 differently, their overloads equal within 1e-13 MW (4.2402
+          and 3.9774 MW) under both factorizations; the test now takes round 0 from the
+          loop's own settings.
+      - **Done (2026-12-26):** as planned, in `scopf/dc/screening.rs`: `dc_scopf(evaluator,
+        &options)` and `par_dc_scopf`, `DcScopfOptions` (`opf`, `cuts_per_round`,
+        `tolerance_mw`, `max_rounds`, `warm_start`), `DcScopfSolution` (`opf`, `cuts` as
+        `DcCut`s, `check`, `rounds` as `DcScopfRound`s, `stop` as `DcScopfStop`),
+        `dc_scopf_soft_limits`, and `PowerflowError::InvalidOption` for no cuts or rounds, or a
+        tolerance that isn't a nonnegative number. One change from the plan: a failed round 0
+        returns its own unconverged solution with `NotConverged { round: 0 }`, as `dc_opf`
+        returns one with its status, not an error. Each round factors the network once for its
+        check and its cuts.
+      - **Trials** (scenario 1, the test build at opt-level 1, `par_dc_scopf`; 1e-3 MW unless
+        noted):
+
+        | Network | `N` | Start | Rounds | Cuts | Time | Cost |
+        |---|---|---|---|---|---|---|
+        | 01 | 10 | cold | 6 | 15 | 2.8 s | +18.55% |
+        | 01 | 10 | warm | 6 | 15 | 2.8 s | +18.55% |
+        | 01 | 50 | cold | 7 | 55 | 10.1 s | +18.36% |
+        | 01 | 50 | warm | 7 | 55 | 10.6 s | +18.36% |
+        | 01 | every | cold | 7 | 199 | 38.7 s | +18.36% |
+        | 01 | every | warm | 7 | 199 | 23.2 s | +18.36% |
+        | 01 | 50, 1e-2 MW | cold | 7 | 55 | 8.9 s | +18.36% |
+        | 10 | 10 | cold | 9 | 76 | 322 s | +0.59% |
+        | 10 | 10 | warm | 9 | 76 | 184 s | +0.59% |
+        | 10 | 50 | cold | 7 | 92 | 252 s | +0.59% |
+        | 10 | 50 | warm | 7 | 92 | 153 s | +0.59% |
+        | 10 | every | cold | 7 | 92 | 226 s | +0.59% |
+        | 10 | every | warm | 7 | 92 | 155 s | +0.59% |
+        | 10 | 50, 1e-2 MW | cold | 7 | 92 | 260 s | +0.59% |
+
+        Every run ended `Secure`. Network 01's pairs over the tolerance went from 269 to 7, all
+        settled, the largest 30.6–32.5 MW over; Network 10's from 103 to 74, all settled, the
+        largest 52 MW over: the OPF pays Table 50's first two blocks, 2 + 50 MW, at the
+        contingency weight `(1 − δ)/K`, cheap with `K` in the hundreds or thousands, and stops at
+        the third, 1e6 $/MW. The time is the OPF's: Network 10's check took 4–6 s in all. The
+        cost is the generators' only; with `N` = 10, Network 01's cut penalty is 505 $/hr to
+        `N` = 50's 681. A warm start took round 1 in about 50 iterations to the cold start's 24
+        on Network 01, but Network 10's later rounds in 26, to the cold start's 37. A tolerance of 1e-2 MW
+        changed nothing but the count at round 0.
+      - **Trials again, after the revision** (every version kept, the LDLᵀ; a release build,
+        `par_dc_scopf` on 4 threads; 1e-3 MW unless noted). Each run reached the dispatch,
+        rounds and cuts above (Network 01 one more cut, 56, its pair's second version):
+
+        | Network | `N` | Start | Rounds | Cuts | Time |
+        |---|---|---|---|---|---|
+        | 01 | 10 | cold / warm | 6 | 15 | 2.8 / 2.2 s |
+        | 01 | 50 | cold / warm | 7 | 56 | 1.9 / 2.2 s |
+        | 01 | every | cold / warm | 7 | 200 | 2.4 / 2.7 s |
+        | 01 | 50, 1e-2 MW | warm | 7 | 56 | 2.2 s |
+        | 10 | 10 | cold / warm | 9 | 76 | 57.4 / 47.4 s |
+        | 10 | 50 | cold / warm | 7 | 92 | 44.4 / 38.7 s |
+        | 10 | every | cold / warm | 7 | 92 | 43.3 / 38.1 s |
+        | 10 | 50, 1e-2 MW | warm | 7 | 92 | 38.1 s |
+
+        The survey's misses, at the defaults, all `Secure`: Network 03's offline second
+        scenario in 4 rounds (72 cuts, 4 versions, 2.0 s), Network 07's first in 10 (75, 4,
+        13.1 s) and fifth in 8 (118, 4, 11.4 s), Network 10's fourth in 5 (121, 15, 33.4 s)
+        and sixth in 9 (710, 310, 101.5 s). The defaults stand: still the fastest on Network
+        10; a warm start still loses a little on Network 01, round 1 in about 50 iterations
+        to 24.
+      - **Defaults, decided with the maintainer (2026-12-26):** `N` = 50, warm starts, 1e-3 MW,
+        20 rounds: the fastest on Network 10, at 153 s (38.7 s after the revision); the most
+        rounds seen was 9 (10 after it). The
+        alternatives were `N` = 10, fastest on Network 01 (2.8 s) but 184 s on Network 10, and
+        cold starts (252 s).
+- [x] **Tests:** on the evaluator's hand-built network, a contingency whose overload makes the
+      loop redispatch, ending with no overload over the tolerance and a cost at least the DC
+      OPF's; a contingency no dispatch can meet, paying its penalty, the loop still ending.
+      Data-gated, on Network 01's scenario 1: the loop ends within its limits, with fewer
+      overloads than the DC OPF's dispatch.
+      - **Done (2026-12-26),** with item 5 (`scopf_dc_screening_test.rs`, 10 tests, and a unit
+        test of a violation's price), on the ring with bus 2's load raised:
+        - **At 150 MW,** round 0 imports 100 MW, 40 over the transformer's or line 1–2's RATE_C
+          after the other's outage; both pairs are cut and round 1 raises (2, '1') from 50 to
+          90 MW, ending `Secure` with no overload and the cost 400 $/hr up, as 40 MW from 10
+          to 20 $/MWh. Round 0 is the DC OPF with the soft limits, and the last check the
+          dispatch's.
+        - **At 250 MW,** no dispatch meets them: both pairs are settled, each cut's violation
+          the check's overload, and the objective is the cost and the penalties.
+        - **The settings:** one cut a round takes the earlier of two equal overloads, or the
+          larger of unequal ones, and is enough; one round stops at `RoundLimit` with nothing
+          cut; an overload within the tolerance (110.0005 MW of load, 0.5 kW over) is left. A
+          round 0 limited to 2 iterations returns itself, unconverged; a round 1 limited to
+          round 0's returns round 0's dispatch. Warm starts end at the cold loop's objective
+          within 1e-6, round 1 in 8 iterations to 14; the parallel loop is the serial one.
+          Unchecked contingencies (the chain's islands) are reported and never cut; bad
+          settings are refused.
+        - **Data-gated, Network 01:** `Secure` within the round limit; the overloads not
+          settled fewer than round 0's; each round's cuts its predecessor's plus those added,
+          at most `N` made a round; the objective at least round 0's; round 0's cuts its
+          check's 50 largest worst overloads, in order; and round 1's re-made cut replaces its
+          pair's in place, made at round 1's dispatch, no pair cut twice.
+        - **Mutations:** 19 of 20 caught, after tests for the tolerance and the re-made cut
+          were added for three that survived. The one left skips the outaged branch, whose
+          post-outage flow is exactly 0, so it's equivalent.
+- [x] **The survey's bar,** written before it runs. Written 2026-12-26 with the maintainer,
+      after the trials on Network 01's and Network 10's first scenarios (item 5).
+
+      **The bar.** `YBUS_BENCH_DC=1 scripts/benchmark-scopf.sh` on all 240 scenarios (Networks
+      01, 03 and 07 sixty each, 05 forty, 10 twenty): a new mode, which runs a new example,
+      `dc_scopf`, in place of `scopf_evaluate`, each scenario in its own process, built with
+      `rayon` (`par_dc_scopf`: the check in parallel, the OPF serially), limited to 3600 s
+      and 10 GiB, at the loop's defaults (`N` = 50, warm starts, 1e-3 MW, 20 rounds). It's
+      judged as a DC problem, as decided: the evaluator's score waits for S6. Items 1 to 4 are
+      hard: a miss goes to the maintainer before anything else is done, and the bar changes
+      only with them. Items 5 to 9 are recorded, and each failure in them is diagnosed.
+      1. **Every scenario ends secure:** `dc_scopf` returns for all 240 within the limits,
+         round 0 converges, and the loop stops at `Secure` within its 20 rounds: no
+         `RoundLimit`, no `NotConverged`.
+      2. **The checks still hold:** the script first runs `go_opf_data_test`,
+         `scopf_dc_check_test` and `scopf_dc_screening_test` with `YBUS_REQUIRE_CASES=1`, and
+         stops if any fails.
+      3. **The check is a DC power flow of each outage:** for each scenario, the final
+         dispatch's ten contingencies with the largest worst-branch excess (overloaded or not)
+         are recomputed by a DC power flow, every branch within 1e-6 MW of the check's flows.
+         The power flow's case is the instance's with the final outputs and each bus's
+         imbalance taken off its load, so its angles are the OPF's; a branch outage takes the
+         branch out, and a generator outage sets the outputs as the evaluator's (86) does at
+         the check's `Δ`, the lost generator's at 0. A miss is a bug in the check.
+      4. **Every remaining overload is paid for knowingly:** at the final dispatch, every
+         pair over the tolerance is settled, its cut's flow within the tolerance of the
+         check's; and the cuts' penalty is their violations priced at
+         `contingency_flow_penalty`. Both follow from `Secure` and the loop's bookkeeping, so
+         a miss is a bug in the loop.
+      5. **The rounds and cuts:** per scenario and network, the rounds, the cuts made and
+         re-made, and how many cuts are generator outages'.
+      6. **The cost:** the final generation cost against round 0's (the DC OPF with the base
+         case's soft limits) and against the hard DC OPF's, per scenario and network; and the
+         base case's and the cuts' penalties.
+      7. **The overloads:** the pairs over the tolerance at round 0 and at the end, the
+         largest overload at each, and how many of the settled pairs sit at Table 50's 52 MW
+         block edge, as all of Network 10's first scenario's did.
+      8. **The unchecked contingencies,** by kind (islands, short, several branches), per
+         network: they are never cut.
+      9. **Times and peak memory,** recorded, not targeted: the OPF's and the check's time,
+         per round and in all, and the iterations per round.
+- [x] **The survey:** run, and recorded in `docs/benchmarks/` against the bar, with the
+      CHANGELOG entry.
+      - **Done (2026-12-26), the bar met**
+        ([`scopf-s5-dc-2026-12-26.md`](benchmarks/scopf-s5-dc-2026-12-26.md)), on its second
+        run, after the revision of item 5; two scenarios at a time, as decided with the
+        maintainer, so item 9's times are a shared machine's (25–30% longer a loop, measured):
+        - **Items 1 to 4:** all 240 `Secure`, in 3 to 11 rounds, within the limits, every
+          round 0 converged; the three data tests passed first; the cross-check within
+          1.2e-9 MW; no pair left unsettled, the penalty's gap 0.
+        - **The cost:** at the median 9.6% over round 0's on Network 01, 0.002% on 03, 0.30%
+          on 05, 0.42% on 07, 0.12% on 10; Network 03's overloads all removed.
+        - **The overloads:** 2 to 460 pairs a scenario left elsewhere, all settled, none past
+          52 MW; 172 of the 5,560 settled at the edge. Item 7's note, that all of Network
+          10's first scenario's were, was wrong: 1 of its 74.
+        - **Unchecked:** 176 of 245,702 contingencies, 14 islanding, 162 short (Network 07).
+        - **Times:** 30 min in all; the loops 54 min, 93% of it the OPF's; the slowest 153 s,
+          the largest peak 1.8 GB.
 
 ## Phase S6: The AC SCOPF
 

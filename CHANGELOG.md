@@ -151,6 +151,79 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
     245,702 contingencies, every solution stays feasible, and the summed objective falls to
     27% of the carried-over baseline's. Most of the rest fall back for a voltage past its
     emergency bounds, which only an OPF's response could avoid.
+- **Soft limits in the DC OPF, `soft_limits` in `DcOpfOptions`** (goal 3, phase S5): S3's
+  `SoftLimits`, of which the DC OPF takes the real power balance and the flow limits, as the
+  AC OPF takes them: a slack per block and direction, bounded by the block's size and priced
+  at its price, so the penalty is the formulation's exactly. A reactive balance is refused with
+  `PowerflowError::InvalidPenalty`. All are hard by default, so the OPF is unchanged unless one
+  is set. `DcOpfSolution` reports each bus's `p_imbalance_mw`, each branch's `overload_mw`, and
+  the `penalty`, which `objective` includes.
+- **`DcOpfOptions::with_soft_limits`,** the default options with soft limits and the objective
+  scaled by `cost_mult` = 1e-4 in both solvers, as the AC OPF scales it. Unscaled, as
+  MATPOWER's DC OPF runs and the default options keep, Table 50's last price, 1e6 $/MW-hr,
+  makes both solvers fail on their first step on case30; scaled, MIPS converges itself, also
+  on case30 with twice its load, which the hard OPF can't supply.
+- **`DcOpfModel::with_options`,** a model built for the options' soft limits' number of blocks
+  of each kind, which decide its structure, as `AcOpfModel::with_options`. `DcOpfModel::new`
+  builds for the default, and a solve with options that choose otherwise is refused with
+  `PowerflowError::OptionsMismatch`.
+- **Constraints of the caller's in the DC OPF, `constraints` in `DcOpfOptions`** (goal 3,
+  phase S5): `LinearConstraint`s, `lower ≤ Σ coefficient·variable ≤ upper` over the angles
+  and outputs (`DcVariable::Va` and `Pg`, by case row), as MATPOWER's `mpc.A`, `mpc.l` and
+  `mpc.u`, but in the case's units, degrees and MW. Each is hard, or soft with a `Penalty`
+  priced above its upper bound and below its lower, as the soft limits are. `DcOpfSolution`
+  reports each one's `constraint_value`, its bounds' multipliers (`mu_constraint_lower` and
+  `mu_constraint_upper`) and its `constraint_violation`, and `penalty` includes the soft
+  ones'. A kept `DcOpfModel` is built for their number and each one's blocks, and a warm start
+  maps them by their position. The new `PowerflowError::InvalidConstraint` refuses one with no
+  terms, a coefficient that isn't finite, bounds no value meets, or a term on a variable the
+  OPF doesn't choose (an isolated bus's angle, or a generator that's out of service or at an
+  isolated bus).
+- **The DC contingency check, `scopf::dc::DcCheck`** (goal 3, phase S5): for a base case DC
+  point, the OPF's angles and outputs, each contingency's post-outage DC flows and their
+  overloads against the contingency ratings (RATE_C): its worst branch, how many branches are
+  over and by how much in all, and `Δ` for a generator outage. A branch outage moves its flow
+  by an LODF column; a generator outage is made up by its participants as the evaluator's
+  response sets their outputs, with `Δ` found exactly. An outage that islands the network,
+  or whose participants can't make up the lost output, is reported unchecked, with why.
+  `post_outage` gives one contingency's flows, and `par_check` (feature `rayon`) checks in
+  parallel, bit for bit. On Network 01's first scenario, every contingency's flows match a
+  DC power flow of its outage within 7.2e-12 MW; on Network 10's, its 2,402 contingencies are
+  checked in 1.2 s, or 0.63 s in parallel, in a test build (opt-level 1).
+- **DC contingency cuts, `DcCheck::cut` and `DcCheck::cuts`** (goal 3, phase S5): a
+  contingency's post-outage flow on a branch as a `LinearConstraint` on the base case's angles
+  and outputs, bounded by the branch's contingency rating, for a DC OPF to keep. A branch
+  outage's is exact at any point; a generator outage's is linearised at the response the check
+  finds, its participants at a limit held there, exact wherever the same ones are at their
+  limits. `cuts` makes several from one factorization (43 on Network 10 in 58 ms, against
+  3.0 s one at a time). `scopf::evaluation::contingency_flow_penalty` prices a cut as the
+  evaluator would charge its violation, and the new `PowerflowError::InvalidCut` refuses one
+  that can't be written: for a contingency whose flows aren't checked, its own outaged branch,
+  or a branch out of service.
+- **The DC SCOPF by contingency screening, `scopf::dc::dc_scopf`** (goal 3, phase S5, and
+  `par_dc_scopf` with `rayon`): round 0 is the DC OPF with the base case's soft limits
+  (`dc_scopf_soft_limits`, the real balance and flow limits at δ × Table 50); each round checks
+  every contingency, cuts the `N` largest of each contingency's worst overload whose pair isn't
+  settled (cut, and the cut matching the check, so the OPF chose to pay it), and solves again.
+  A pair already cut whose cut no longer matches (a generator outage's, made at another
+  dispatch) gets another version beside its others, outside the `N`. Each round's DC OPF
+  factors its KKT matrix by the pivoted LDLᵀ, which the cuts' dense rows don't slow as they
+  slow LU.
+  It stops when no candidate is left (`DcScopfStop::Secure`), at its round limit, or when a
+  round's OPF doesn't converge, keeping the last converged round. `DcScopfSolution` holds the
+  dispatch, the cuts, the last check and each round's record: cuts, costs, penalties, overloads
+  and times. A new `PowerflowError::InvalidOption` refuses a setting that can't be used. The
+  defaults (50 cuts a round, warm-started rounds, a 1e-3 MW tolerance, 20 rounds) are from
+  trials on GO Networks 01 and 10, where every setting tried ended secure: Network 10 in 7
+  rounds, 92 cuts and 38.7 s in a release build, its generation cost 0.59% over round 0's.
+  - The `dc_scopf` example, and `scripts/benchmark-scopf.sh`'s `YBUS_BENCH_DC=1` mode, which
+    runs it. Surveyed on all 240 Original Dataset scenarios
+    (`docs/benchmarks/scopf-s5-dc-2026-12-26.md`): every scenario ends secure, in 3 to 11
+    rounds, its check matching a DC power flow within 1.2e-9 MW, at a median cost 0.002% to
+    9.6% over the DC OPF's by network, in 30 min with two scenarios at a time.
+  - `scripts/benchmark-scopf.sh` records each scenario's result as it ends, resumes an
+    interrupted survey with `YBUS_BENCH_RESUME=1`, and runs `YBUS_BENCH_JOBS` scenarios at
+    once.
 
 ### Changed
 
@@ -191,6 +264,9 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 - **Breaking: `AcSolution` is `#[non_exhaustive]`, with a new field, `delta_mw`** (goal 3,
   phase S4): the distributed slack's `Δ`, `None` with the reference bus's slack. Code outside
   the crate can no longer build one by struct literal, or match it without `..`.
+- **Breaking: `DcOpfOptions` is no longer `Copy`,** since its `soft_limits` hold their blocks
+  in a `Vec` (goal 3, phase S5), as `AcOpfOptions` in S3. Clone it where it was copied.
+  `DcOpfSolution` has new fields, which its `#[non_exhaustive]` allows.
 
 ## [0.5.0](https://github.com/slitchfield/ybus/compare/v0.4.2...v0.5.0) - 2026-12-24
 

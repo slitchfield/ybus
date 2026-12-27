@@ -99,6 +99,10 @@ the power flow answers 83% of the 245,702 contingencies, every solution stays fe
 the summed objective falls to 27% of the carried-over baseline's. Most of the rest fall back
 for voltages past their emergency bounds, which only an OPF's response (S6, goal 7) could
 avoid.
+Phase S5's decisions are made too (2026-12-26). A DC SCOPF of the base case dispatch, its
+contingencies entering by screening: each round, each violated contingency's worst branch,
+the largest overloads first, enters as a cut priced in Table 50's blocks, generator outages
+by a linear participation response. It's judged as a DC problem; scoring waits for S6.
 
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 

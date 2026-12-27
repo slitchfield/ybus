@@ -171,6 +171,43 @@ pub fn network_from(test: &str, raw: &str) -> GoInstance {
     GoInstance::from_paths(&paths[0], &paths[1], &paths[2], &paths[3]).unwrap()
 }
 
+/// The hand-built network closed into a ring by a line 1–4 (x = 0.2, rated 100 MVA, 120 in a
+/// contingency; branch row 2, the transformer moving to row 3), so no outage islands it, and
+/// with generator (3, '2') in service ([10, 100] MW, α = 5), so (3, '1')'s outage has a
+/// participant
+pub fn ring() -> String {
+    let line_3_4 =
+        "3,4,'1',0.0,0.2,0.0,100.0,0.0,120.0,0.0,0.0,0.0,0.0,1,1,0.0,1,1.0,0,1.0,0,1.0,0,1.0\n";
+    let line_1_4 = line_3_4.replacen("3,4,", "1,4,", 1);
+    let gen_3_2_out = "3,'2',0.0,0.0,30.0,-30.0,1.0,0,100.0,0.0,1.0,0.0,0.0,1.0,0,";
+    let gen_3_2_in = "3,'2',0.0,0.0,30.0,-30.0,1.0,0,100.0,0.0,1.0,0.0,0.0,1.0,1,";
+    assert!(RAW.contains(line_3_4) && RAW.contains(gen_3_2_out));
+    RAW.replacen(line_3_4, &format!("{line_3_4}{line_1_4}"), 1)
+        .replacen(gen_3_2_out, gen_3_2_in, 1)
+}
+
+/// The ring's transformer, branch row 3
+pub const RING_TRANSFORMER: usize = 3;
+
+/// The ring with its transformer shifting the phase by 10°
+pub fn shifted_ring() -> String {
+    let winding = "1.0,230.0,0.0,50.0,0.0,60.0,";
+    let raw = ring();
+    assert!(raw.contains(winding));
+    raw.replacen(winding, "1.0,230.0,10.0,50.0,0.0,60.0,", 1)
+}
+
+/// The ring with bus 2 in area 2 and its load at 250 MW, so (2, '1') ([50, 150] MW, α = 3)
+/// joins (3, '2') in making up (3, '1')'s outage
+pub fn two_participants() -> String {
+    let bus_2 = "2,'',230.0,2,1,1,1,";
+    let load = "2,'1',1,1,1,100.0,";
+    let raw = ring();
+    assert!(raw.contains(bus_2) && raw.contains(load));
+    raw.replacen(bus_2, "2,'',230.0,2,2,1,1,", 1)
+        .replacen(load, "2,'1',1,1,1,250.0,", 1)
+}
+
 /// The balanced point
 pub fn balanced() -> OperatingPoint {
     let mut point = OperatingPoint::new(4, 4);

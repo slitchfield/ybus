@@ -214,6 +214,35 @@ pub enum PowerflowError {
         /// What is wrong with it.
         reason: &'static str,
     },
+    /// A [`LinearConstraint`](crate::opf::dc::LinearConstraint) of the DC OPF's can't be used:
+    /// no terms, a coefficient that isn't finite, bounds no value meets, or a term on a
+    /// variable the OPF doesn't choose (an isolated bus's angle, or the output of a generator
+    /// that's out of service or at an isolated bus).
+    InvalidConstraint {
+        /// The constraint's index in [`DcOpfOptions::constraints`](crate::opf::dc::DcOpfOptions).
+        constraint: usize,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// A DC contingency cut ([`DcCheck::cut`](crate::scopf::dc::DcCheck::cut)) that can't be
+    /// written: for a contingency whose flows aren't checked, for its own outaged branch, or for
+    /// a branch out of service.
+    InvalidCut {
+        /// The contingency's index in the instance's outages.
+        contingency: usize,
+        /// The case branch row.
+        branch: usize,
+        /// Why it can't be written.
+        reason: &'static str,
+    },
+    /// A setting that can't be used, such as no rounds for
+    /// [`dc_scopf`](crate::scopf::dc::dc_scopf).
+    InvalidOption {
+        /// The setting's field.
+        option: &'static str,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
     /// The AC power flow didn't meet its tolerance within its iteration limit.
     NoConvergence {
         /// How many Newton iterations were taken.
@@ -387,6 +416,20 @@ impl fmt::Display for PowerflowError {
             PowerflowError::InvalidSlack { reason } => write!(f, "invalid PTDF slack: {reason}"),
             PowerflowError::InvalidPenalty { reason } => {
                 write!(f, "invalid soft limit penalty: {reason}")
+            }
+            PowerflowError::InvalidConstraint { constraint, reason } => {
+                write!(f, "invalid DC OPF constraint {constraint}: {reason}")
+            }
+            PowerflowError::InvalidCut {
+                contingency,
+                branch,
+                reason,
+            } => write!(
+                f,
+                "no cut for contingency {contingency} on branch row {branch}: {reason}"
+            ),
+            PowerflowError::InvalidOption { option, reason } => {
+                write!(f, "invalid setting {option}: {reason}")
             }
             PowerflowError::NoConvergence {
                 iterations,

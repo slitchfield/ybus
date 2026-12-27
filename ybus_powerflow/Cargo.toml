@@ -50,6 +50,10 @@ required-features = ["cuda", "rayon"]
 name = "opf_batch"
 required-features = ["rayon"]
 
+[[example]]
+name = "dc_scopf"
+required-features = ["rayon"]
+
 [[bench]]
 name = "dc_power_flow"
 harness = false
