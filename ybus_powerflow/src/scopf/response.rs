@@ -9,11 +9,17 @@
 //!   the contingency ([`Evaluator::participating_generators`]) share `Δ_k` by their
 //!   participation factors, each held at a limit it would pass
 //!   ([`DistributedSlack::real_power_limits`]), so their outputs are the ones the evaluator
-//!   recomputes from `Δ_k`. The other generators keep their base case outputs.
+//!   recomputes from `Δ_k`. The other generators keep their base case outputs. Where every
+//!   participant is held, the imbalance left is spread evenly over the buses
+//!   ([`DistributedSlack::imbalance_weights`]), which the evaluator prices: a little at each
+//!   bus stays in its cheapest block.
 //! - **Voltages** (93 to 95): each bus with a generator in service holds its base case voltage
 //!   until its generators reach a reactive limit, and holds it again once its voltage passes
 //!   it the wrong way for the limit ([`ReactiveLimits::TwoWay`]).
 //! - **Switched shunts** stay at their base case values.
+//! - **A bus the outage leaves with nothing** (no branch, load, shunt or generator in service)
+//!   is left out, keeping its base case voltage. Any other outage that splits the network
+//!   fails.
 //!
 //! **The fall-back.** The response is the power flow's unless it fails, or breaks a hard
 //! constraint by more than the evaluator's tolerance, or pays more penalty than the base case
@@ -54,6 +60,10 @@ pub enum ResponseSource {
     PowerFlow {
         /// Its Newton iterations, summed over its switching rounds
         iterations: usize,
+        /// The real power it leaves unbalanced with every participant at a limit, summed
+        /// over the buses (MW, [`AcSolution::imbalance_mw`](crate::ac::AcSolution::imbalance_mw)),
+        /// or 0.0
+        imbalance_mw: f64,
     },
     /// The base case carried over, since the power flow's response wasn't usable
     CarriedOver(Fallback),
@@ -207,13 +217,16 @@ fn respond_with(
     let carried_evaluation = evaluator.evaluate_contingency(c, base, &carried)?;
     let why = match power_flow(evaluator, contingency_case, c, base)? {
         Err(why) => why,
-        Ok((solution, iterations)) => {
+        Ok((solution, iterations, imbalance_mw)) => {
             let evaluation = evaluator.evaluate_contingency(c, base, &solution)?;
             match fallback(&evaluation, &carried_evaluation) {
                 None => {
                     return Ok(Response {
                         solution,
-                        source: ResponseSource::PowerFlow { iterations },
+                        source: ResponseSource::PowerFlow {
+                            iterations,
+                            imbalance_mw,
+                        },
                         evaluation,
                     })
                 }
@@ -245,7 +258,8 @@ fn fallback(power_flow: &CaseEvaluation, carried_over: &CaseEvaluation) -> Optio
     }
 }
 
-/// Contingency `c`'s power flow response and its iterations, or why there's none. The outer
+/// Contingency `c`'s power flow response, its iterations and the imbalance it leaves (MW), or
+/// why there's none. The outer
 /// error is for a contingency the instance doesn't have.
 #[allow(clippy::type_complexity)]
 fn power_flow(
@@ -253,7 +267,7 @@ fn power_flow(
     contingency_case: &Case,
     c: usize,
     base: &OperatingPoint,
-) -> Result<Result<(ContingencySolution, usize), Fallback>, PowerflowError> {
+) -> Result<Result<(ContingencySolution, usize, f64), Fallback>, PowerflowError> {
     let instance = evaluator.instance();
     let participating = evaluator.participating_generators(c)?;
     let weights: Vec<f64> = participating
@@ -267,6 +281,7 @@ fn power_flow(
     let case = response_case(instance, contingency_case, c, base)?;
     let mut slack = DistributedSlack::new(weights);
     slack.real_power_limits = true;
+    slack.imbalance_weights = Some(vec![1.0; case.bus.len()]);
     let options = AcOptions {
         reactive_limits: ReactiveLimits::TwoWay,
         ..AcOptions::default()
@@ -289,6 +304,7 @@ fn power_flow(
             Ok((
                 ContingencySolution::new(point, delta_mw),
                 solution.iterations,
+                solution.imbalance_mw,
             ))
         }
     })
@@ -298,7 +314,8 @@ fn power_flow(
 /// starting from `base`'s voltages, with its outputs and switched shunts. Each bus with a
 /// generator in service holds its voltage at `base`'s (the set point of 93 to 95) as a PV bus,
 /// the reference staying one if it has one, and the other buses are PQ, whatever the case's
-/// bus types: the evaluator holds every generator to (93 to 95).
+/// bus types: the evaluator holds every generator to (93 to 95). A bus the outage leaves with
+/// nothing is isolated.
 fn response_case(
     instance: &GoInstance,
     contingency_case: &Case,
@@ -331,7 +348,25 @@ fn response_case(
             shunt.bs_mvar = base.bs_mvar[rows[&shunt.bus_label]];
         }
     }
+    for &branch in &instance.outages[c].branches {
+        for label in [case.branch[branch].from_label, case.branch[branch].to_label] {
+            if left_with_nothing(&case, rows[&label]) {
+                case.bus[rows[&label]].bus_type = BusType::Isolated;
+            }
+        }
+    }
     Ok(case)
+}
+
+/// Whether nothing in service is at `case`'s bus row `row`: no branch, load, shunt or
+/// generator. Its voltage then matters to nothing else.
+fn left_with_nothing(case: &Case, row: usize) -> bool {
+    let bus = &case.bus[row];
+    let label = bus.bus_label;
+    [bus.pd_mw, bus.qd_mvar, bus.gs_mw, bus.bs_mvar] == [0.0; 4]
+        && !(case.branch.iter()).any(|b| b.status && (b.from_label == label || b.to_label == label))
+        && !(case.generator.iter()).any(|g| g.status && g.bus_label == label)
+        && !(case.switched_shunt.iter()).any(|s| s.status && s.bus_label == label)
 }
 
 #[cfg(test)]

@@ -446,6 +446,13 @@ pub struct DistributedSlack {
     /// takes no more of the slack. `false` by default, as pandapower's `enforce_p_lims`.
     /// Unweighted generators keep their schedules either way.
     pub real_power_limits: bool,
+    /// Where the imbalance goes that's left when `real_power_limits` holds every weighted
+    /// generator: one weight per case bus row, finite and at least 0, a connected bus's
+    /// positive. Each bus is then left out of balance by a share of it, in proportion to its
+    /// weight, which the solution reports in total as [`AcSolution::imbalance_mw`]. `None` by
+    /// default, when such a solve is `RealPowerLimitsInfeasible`. Never used while a weighted
+    /// generator can still move.
+    pub imbalance_weights: Option<Vec<f64>>,
 }
 
 impl DistributedSlack {
@@ -455,6 +462,7 @@ impl DistributedSlack {
         DistributedSlack {
             weights,
             real_power_limits: false,
+            imbalance_weights: None,
         }
     }
 }
@@ -507,8 +515,14 @@ pub struct AcSolution {
     pub full_factorizations: usize,
     /// With a [`DistributedSlack`], `Δ`: each generator's output is its scheduled output plus
     /// its weight times `Δ` (MW per unit of weight), unless it's held at a real power limit.
-    /// `None` with the reference bus's slack.
+    /// `None` with the reference bus's slack. With every weighted generator held
+    /// ([`DistributedSlack::imbalance_weights`]), it's one `Δ` that holds each at its limit,
+    /// of the many that do.
     pub delta_mw: Option<f64>,
+    /// With [`DistributedSlack::imbalance_weights`] and every weighted generator held, the
+    /// real power the solution leaves unbalanced, summed over the buses that share it (MW):
+    /// positive where generation falls short, negative where it's in surplus. 0.0 otherwise.
+    pub imbalance_mw: f64,
     /// With a [`DistributedSlack`]'s `real_power_limits`, the case generator rows held at a
     /// real power limit at the solution, in row order. Empty otherwise.
     pub real_limited_generators: Vec<usize>,
@@ -629,13 +643,20 @@ impl AcModel {
     /// `max(pmin, min(pmax, pg + w·Δ))`, GO Challenge 1's projection (equation 86). The
     /// iterations are summed over every solve.
     ///
+    /// With `slack.imbalance_weights` too, once every weighted generator is held, the buses
+    /// take what's left by those weights, in `Δ`'s place, and the solution isn't balanced. If
+    /// what's left could be met by a held generator after all, moving back from its limit, the
+    /// first to come off as `Δ` returns is let go, and the solves go on as before.
+    ///
     /// Returns the errors [`AcModel::solve`] does, and `PowerflowError::InvalidSlack` if
     /// `slack` doesn't have one weight per generator, if a weight is negative or not finite,
     /// if no generator in service has a positive weight, if a weighted generator's `pmin_mw`
     /// is above its `pmax_mw` with limits held, if the network has more than one island (each
     /// would need its own `Δ`), or if `options` asks for a method other than Newton's or for
-    /// reactive limits to be enforced, which this solve doesn't do. With limits held, returns
-    /// `RealPowerLimitsInfeasible` if every weighted generator ends up held, and
+    /// reactive limits to be enforced, which this solve doesn't do; or if the imbalance weights
+    /// don't fit (see [`DistributedSlack::imbalance_weights`]). With limits held, returns
+    /// `RealPowerLimitsInfeasible` if every weighted generator ends up held without imbalance
+    /// weights, and
     /// `SwitchingDidNotSettle` if generators are still being held or let go after twice as
     /// many solves as there are weighted generators, and two more.
     pub fn solve_distributed(
@@ -684,6 +705,23 @@ impl AcModel {
         {
             return invalid("a weighted generator's pmin_mw is above its pmax_mw");
         }
+        // The imbalance's weights by internal bus
+        let imbalance_weights = match &slack.imbalance_weights {
+            None => None,
+            Some(weights) => {
+                if weights.len() != case.bus.len() {
+                    return invalid("the imbalance weights need one per bus");
+                }
+                if weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
+                    return invalid("an imbalance weight is negative or not finite");
+                }
+                let weights: Vec<f64> = topology.bus_rows.iter().map(|&row| weights[row]).collect();
+                if weights.iter().all(|&weight| weight == 0.0) {
+                    return invalid("no connected bus has a positive imbalance weight");
+                }
+                Some(weights)
+            }
+        };
         let two_way = options.reactive_limits == ReactiveLimits::TwoWay;
         if two_way {
             if let Some(&row) = topology.gen_rows.iter().find(|&&row| {
@@ -729,6 +767,9 @@ impl AcModel {
         let mut working = Cow::Borrowed(case);
         let mut v = self.start(case, &roles);
         let (mut delta, mut iterations, mut factorizations) = (0.0, 0, 0);
+        // What the buses take per unit of imbalance weight (p.u.), once every weighted
+        //   generator is held; `delta` then stays the one that held them
+        let mut left = 0.0;
         let max_rounds = 2 * (weighted.len() + if two_way { controlled.len() } else { 0 }) + 2;
         for round in 1.. {
             let mut weights = vec![0.0; topology.bus_rows.len()];
@@ -737,11 +778,18 @@ impl AcModel {
                     weights[bus] += slack.weights[row];
                 }
             }
-            if weights.iter().all(|&weight| weight == 0.0) {
-                return Err(PowerflowError::RealPowerLimitsInfeasible {
-                    generators: weighted.len(),
-                });
+            let all_held = weights.iter().all(|&weight| weight == 0.0);
+            if all_held {
+                weights = match &imbalance_weights {
+                    Some(weights) => weights.clone(),
+                    None => {
+                        return Err(PowerflowError::RealPowerLimitsInfeasible {
+                            generators: weighted.len(),
+                        })
+                    }
+                };
             }
+            let total_weight: f64 = weights.iter().sum();
             // A held bus's magnitude is unknown, and a held PV bus's angle stays so
             let mut pq = roles.pq_buses.clone();
             pq.extend(controlled.iter().filter(|&&bus| reactive[bus].is_some()));
@@ -758,7 +806,8 @@ impl AcModel {
                 slack: Some(SlackUnknown { reference, weights }),
             };
             let sbus = self.sbus_pu(&working);
-            let solved = match self.newton(&working, v, delta, &sbus, &unknowns, *options) {
+            let start = if all_held { left } else { delta };
+            let solved = match self.newton(&working, v, start, &sbus, &unknowns, *options) {
                 Ok(solved) => solved,
                 Err(PowerflowError::NoConvergence {
                     iterations: last,
@@ -773,14 +822,56 @@ impl AcModel {
             };
             iterations += solved.iterations;
             factorizations += solved.full_factorizations;
-            delta = solved.delta;
+            if all_held {
+                left = solved.delta;
+            } else {
+                delta = solved.delta;
+            }
+            let imbalance_mw = if all_held {
+                left * total_weight * self.base_mva
+            } else {
+                0.0
+            };
             let delta_mw = delta * self.base_mva;
 
             let mut result = self.results(&working, &roles, &solved);
 
             // Each weighted generator's projection: held at the limit its output passes, if any
             let mut changed = false;
-            if slack.real_power_limits {
+            if all_held {
+                // Whether the generators could take what's left after all: moving `Δ` up for a
+                //   shortfall brings those at their lower limits off them, and down for a
+                //   surplus those at their upper ones. The nearest comes off first. One with
+                //   equal limits can't move
+                const VIOLATION: f64 = 1e-6;
+                let up = imbalance_mw > 0.0;
+                let mut first: Option<(f64, Vec<usize>)> = None;
+                for &row in &weighted {
+                    let generator = &case.generator[row];
+                    let limit = if up {
+                        generator.pmin_mw
+                    } else {
+                        generator.pmax_mw
+                    };
+                    if generator.pmin_mw == generator.pmax_mw || held[row] != Some(limit) {
+                        continue;
+                    }
+                    let at = (limit - generator.pg_mw) / slack.weights[row];
+                    match &mut first {
+                        Some((nearest, rows)) if *nearest == at => rows.push(row),
+                        Some((nearest, _)) if (*nearest < at) == up => {}
+                        _ => first = Some((at, vec![row])),
+                    }
+                }
+                if let Some((at, rows)) = first.filter(|_| imbalance_mw.abs() > VIOLATION) {
+                    for row in rows {
+                        held[row] = None;
+                    }
+                    delta = at / self.base_mva;
+                    left = 0.0;
+                    changed = true;
+                }
+            } else if slack.real_power_limits {
                 for &row in &weighted {
                     let generator = &case.generator[row];
                     let output = generator.pg_mw + slack.weights[row] * delta_mw;
@@ -850,6 +941,7 @@ impl AcModel {
                 result.iterations = iterations;
                 result.full_factorizations = factorizations;
                 result.delta_mw = Some(delta_mw);
+                result.imbalance_mw = imbalance_mw;
                 result.real_limited_generators =
                     (0..held.len()).filter(|&row| held[row].is_some()).collect();
                 if two_way {
@@ -1695,6 +1787,7 @@ impl AcModel {
             limited_generators: vec![],
             full_factorizations,
             delta_mw: None,
+            imbalance_mw: 0.0,
             real_limited_generators: vec![],
         }
     }

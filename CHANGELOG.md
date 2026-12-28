@@ -123,6 +123,10 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
     solution lists the held generators in `real_limited_generators`. New errors:
     `RealPowerLimitsInfeasible`, when every weighted generator is held, and
     `SwitchingDidNotSettle`, when the holding doesn't settle.
+  - **What's left when every weighted generator is held,** with `imbalance_weights` (`None`
+    by default; goal 3, phase S6): the buses take it, by one weight each, instead of
+    `RealPowerLimitsInfeasible`. `AcSolution::imbalance_mw` reports the total. A held
+    generator that could take it after all is let go.
 - **Two-way reactive limits, `ReactiveLimits::TwoWay`** (goal 3, phase S4): GO Challenge 1's
   PV/PQ condition (equations 93 to 95), which MATPOWER's `enforce_q_lims` doesn't meet. A bus
   past its generators' reactive limits is made PQ with them at their limits, as MATPOWER does,
@@ -151,6 +155,11 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
     245,702 contingencies, every solution stays feasible, and the summed objective falls to
     27% of the carried-over baseline's. Most of the rest fall back for a voltage past its
     emergency bounds, which only an OPF's response could avoid.
+  - **Two kinds of failure answered since that survey** (goal 3, phase S6): participants all
+    held at their limits, what's left spread evenly over the buses and reported in
+    `ResponseSource::PowerFlow`'s `imbalance_mw`; and an outage that leaves a bus with
+    nothing at it, solved without the bus. On GO Network 07's first scenario, the 52
+    contingencies that failed are now answered, and the contingency penalties fall by 30%.
 - **Soft limits in the DC OPF, `soft_limits` in `DcOpfOptions`** (goal 3, phase S5): S3's
   `SoftLimits`, of which the DC OPF takes the real power balance and the flow limits, as the
   AC OPF takes them: a slack per block and direction, bounded by the block's size and priced
@@ -261,8 +270,9 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   by struct literal needs the field, or `..` from an existing branch. MATPOWER files read as
   `ApparentPower`. A GO case's lines read as `Current` and its transformers as
   `ApparentPower`, as Challenge 1 rates them.
-- **Breaking: `AcSolution` is `#[non_exhaustive]`, with a new field, `delta_mw`** (goal 3,
-  phase S4): the distributed slack's `Δ`, `None` with the reference bus's slack. Code outside
+- **Breaking: `AcSolution` is `#[non_exhaustive]`, with new fields, `delta_mw` and
+  `imbalance_mw`** (goal 3, phases S4 and S6): the distributed slack's `Δ`, `None` with the
+  reference bus's slack, and what it leaves unbalanced. Code outside
   the crate can no longer build one by struct literal, or match it without `..`.
 - **Breaking: `DcOpfOptions` is no longer `Copy`,** since its `soft_limits` hold their blocks
   in a `Vec` (goal 3, phase S5), as `AcOpfOptions` in S3. Clone it where it was copied.

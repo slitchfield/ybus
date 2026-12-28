@@ -881,6 +881,138 @@ fn a_distributed_slack_with_every_weighted_generator_held_is_infeasible() {
     }
 }
 
+/// `limited(weights)` with what's left when every weighted generator is held taken by the buses
+fn sharing(weights: Vec<f64>, buses: Vec<f64>) -> DistributedSlack {
+    let mut slack = limited(weights);
+    slack.imbalance_weights = Some(buses);
+    slack
+}
+
+/// `case` with each bus's share of the solution's imbalance taken off its load, which the
+/// solution then balances
+fn relieved(case: &Case, buses: &[f64], solution: &AcSolution) -> Case {
+    let total: f64 = buses.iter().sum();
+    let mut case = case.clone();
+    for (bus, weight) in case.bus.iter_mut().zip(buses) {
+        bus.pd_mw -= solution.imbalance_mw * weight / total;
+    }
+    case
+}
+
+#[test]
+fn buses_take_what_every_held_generator_leaves() {
+    // Both at their upper limits, 85 of the 105 MW and the losses
+    let mut case = network();
+    case.generator[0].pmax_mw = 25.0;
+    case.generator[1].pmax_mw = 60.0;
+    let buses = vec![1.0, 0.0, 2.0, 1.0];
+    let slack = sharing(vec![1.0, 3.0], buses.clone());
+    let solution = ac_power_flow_distributed(&case, &AcOptions::default(), &slack).unwrap();
+    assert_eq!(solution.pg_mw, vec![25.0, 60.0]);
+    assert_eq!(solution.real_limited_generators, vec![0, 1]);
+    let losses: f64 = (solution.pf_mw.iter().zip(&solution.pt_mw))
+        .map(|(f, t)| f + t)
+        .sum();
+    assert!(losses > 0.1);
+    assert!((solution.imbalance_mw - (20.0 + losses)).abs() < 1e-5);
+    // Each output is still the projection at the reported Δ, and every bus is out by its share
+    assert_projected(&relieved(&case, &buses, &solution), &slack, &solution);
+
+    // The other way: a surplus, both at their lower limits
+    let mut case = network();
+    case.generator[0].pmin_mw = 50.0;
+    case.generator[0].pg_mw = 50.0;
+    case.generator[1].pmin_mw = 70.0;
+    case.generator[1].pg_mw = 80.0;
+    let solution = ac_power_flow_distributed(&case, &AcOptions::default(), &slack).unwrap();
+    assert_eq!(solution.pg_mw, vec![50.0, 70.0]);
+    assert!(solution.imbalance_mw < -10.0 && solution.imbalance_mw > -15.0);
+    assert_projected(&relieved(&case, &buses, &solution), &slack, &solution);
+}
+
+#[test]
+fn imbalance_weights_change_nothing_while_a_generator_can_move() {
+    let mut case = network();
+    case.generator[1].pmax_mw = 60.0;
+    let options = AcOptions::default();
+    let without = ac_power_flow_distributed(&case, &options, &limited(vec![1.0, 3.0])).unwrap();
+    let with = ac_power_flow_distributed(&case, &options, &sharing(vec![1.0, 3.0], vec![1.0; 4]));
+    assert_eq!(with.unwrap(), without);
+    assert_eq!(without.imbalance_mw, 0.0);
+}
+
+#[test]
+fn a_held_generator_that_could_take_what_is_left_is_let_go() {
+    // The first solve sends the reference's generator past its 30 MW, and leaves the other,
+    //   with a small weight, below its lower limit: both are held, 115 MW against 105 and the
+    //   losses, so the reference's is let go
+    let mut case = network();
+    case.generator[0].pmax_mw = 30.0;
+    case.generator[1].pmin_mw = 85.0;
+    let slack = sharing(vec![1.0, 0.01], vec![1.0; 4]);
+    let solution = ac_power_flow_distributed(&case, &AcOptions::default(), &slack).unwrap();
+    assert_projected(&case, &slack, &solution);
+    assert_eq!(solution.imbalance_mw, 0.0);
+    assert_eq!(solution.real_limited_generators, vec![1]);
+    assert!(solution.pg_mw[0] > 20.0 && solution.pg_mw[0] < 25.0);
+
+    // The mirror image: a surplus sends the reference's below its lower limit and leaves the
+    //   other above its upper one, which together fall short
+    let mut case = network();
+    case.generator[0].pg_mw = 100.0;
+    case.generator[0].pmin_mw = 30.0;
+    case.generator[1].pg_mw = 90.0;
+    case.generator[1].pmax_mw = 60.0;
+    let solution = ac_power_flow_distributed(&case, &AcOptions::default(), &slack).unwrap();
+    assert_projected(&case, &slack, &solution);
+    assert_eq!(solution.imbalance_mw, 0.0);
+    assert_eq!(solution.real_limited_generators, vec![1]);
+    assert!(solution.pg_mw[0] > 45.0 && solution.pg_mw[0] < 50.0);
+}
+
+#[test]
+fn a_generator_with_equal_limits_is_never_let_go() {
+    // 130 MW between two generators that can't move, against 105 and the losses: a surplus
+    //   neither can take up
+    let mut case = network();
+    for (generator, pg) in case.generator.iter_mut().zip([50.0, 80.0]) {
+        generator.pmin_mw = pg;
+        generator.pmax_mw = pg;
+    }
+    let buses = vec![1.0; 4];
+    let slack = sharing(vec![1.0, 1.0], buses.clone());
+    let solution = ac_power_flow_distributed(&case, &AcOptions::default(), &slack).unwrap();
+    assert_eq!(solution.pg_mw, vec![50.0, 80.0]);
+    assert!(solution.imbalance_mw < -20.0 && solution.imbalance_mw > -25.0);
+    assert_projected(&relieved(&case, &buses, &solution), &slack, &solution);
+}
+
+#[test]
+fn imbalance_weights_that_do_not_fit_are_refused() {
+    let mut case = network();
+    let refused = |case: &Case, buses: Vec<f64>| {
+        let slack = sharing(vec![1.0, 1.0], buses);
+        match ac_power_flow_distributed(case, &AcOptions::default(), &slack) {
+            Err(PowerflowError::InvalidSlack { reason }) => reason,
+            other => panic!("expected InvalidSlack, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        refused(&case, vec![1.0; 3]),
+        "the imbalance weights need one per bus"
+    );
+    for bad in [-1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            refused(&case, vec![1.0, 1.0, bad, 1.0]),
+            "an imbalance weight is negative or not finite"
+        );
+    }
+    let nowhere = "no connected bus has a positive imbalance weight";
+    assert_eq!(refused(&case, vec![0.0; 4]), nowhere);
+    case.bus[3].bus_type = BusType::Isolated;
+    assert_eq!(refused(&case, vec![0.0, 0.0, 0.0, 1.0]), nowhere);
+}
+
 /// GO Challenge 1's PV/PQ conditions (equations 94 and 95, as the evaluator measures them) at
 /// every generator in service at a bus holding its voltage in `case`: below its set point, the
 /// generator is at its upper reactive limit; above it, at its lower one.

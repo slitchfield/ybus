@@ -2113,10 +2113,38 @@ OUTPUT: best, as solution1.txt and solution2.txt
       base case's size. Goal 6's structure waits for a model with contingencies inside.
 
 **The items:**
-- [ ] **Responses S4 left failing:** every participant held at its limit, the leftover imbalance
+- [x] **Responses S4 left failing:** every participant held at its limit, the leftover imbalance
       priced; and an outage that cuts off only an empty bus, solved without that bus. Tested on
       the hand-built network, and data-gated on Network 07's LINE-570-571-1 and a bus 65
       islanding outage. No response pays more than S4's.
+      - **Done (2026-12-28):**
+        - **All participants held:** `DistributedSlack` gains `imbalance_weights`, one per bus.
+          Once every weighted generator is held, the buses take what's left by those weights:
+          the same one unknown in Newton's method, in `Δ`'s place. The responses weigh every
+          bus alike, so a little at each stays in Table 50's cheapest block. If what's left
+          could be met by a held generator, the nearest to coming off its limit is let go.
+          Without the weights it's `RealPowerLimitsInfeasible`, as before.
+          `AcSolution::imbalance_mw` and `ResponseSource::PowerFlow` report the total, and
+          `scopf_evaluate`'s `sources.csv` has it as a new last column.
+        - **An empty bus:** a bus at an end of an outaged branch, left with no branch, load,
+          shunt or generator in service, is isolated in the response's case and keeps its base
+          voltage. Any other split still fails.
+      - **Measured,** on six scenarios against S4's build: the first bundle's Offline scenario 1
+        of each network, and the second's Network 01 scenario 9. Only the failures meant
+        changed, every other response keeping its source and penalty:
+        - **Network 07:** all 52 failures answered, the contingency penalty from 8.56e5 to
+          5.95e5 (30% less). They leave 0.017 MW at the median, the changed losses, and 134 MW
+          at most.
+        - **Network 01's scenario 9:** both outages that cut off an empty bus (buses 235 and
+          271) answered. They gain almost nothing (5e-5 $/h each): the bus carried nothing.
+        - **Still failing:** 3 and 2 on Network 01, which don't converge.
+      - **Tests:** `ac_solve_test.rs` (the shortfall and the surplus shared by weight, each bus
+        out by its share; nothing changed while a generator can move; a held generator let go,
+        both ways; equal limits; the refusals) and `scopf_response_test.rs` (15 MW left on the
+        hand-built network, its penalty by hand; an empty bus, and one with a shunt or load;
+        data-gated, Network 07's LINE-570-571-1 and Network 01's transformer to bus 235).
+        Mutations: 12 of 15 caught, after the equal limits' test was added; the 3 left change
+        only Newton's starting point or which generator is let go first, not the solution.
 - [ ] **Reuse across responses:** each builds its model and lays out its Jacobian afresh; reuse
       the base case's where the outage allows. The same responses, and the time measured on
       Networks 05 and 10. One pass over the 240 scenarios is estimated at 35 minutes on the
