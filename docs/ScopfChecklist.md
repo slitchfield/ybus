@@ -8,8 +8,8 @@ in detail. The later phases are coarse, and each is planned with the maintainer 
 comes. Each unchecked item of a planned phase is sized to be one commit.
 
 **Decision points** are marked **(Decision)**. The decisions of phases S0, S1 and S2 are made
-(2026-12-24), S3's and S4's (2026-12-25), and S5's (2026-12-26); the rest are decided with
-the maintainer before the phase that needs each.
+(2026-12-24), S3's and S4's (2026-12-25), S5's (2026-12-26) and S6's (2026-12-28); the rest are
+decided with the maintainer before the phase that needs each.
 
 ## Goals
 
@@ -2021,19 +2021,130 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
 
 ## Phase S6: The AC SCOPF
 
-Coarse. The base case and the contingencies together. The full problem is too large to solve at
-once on these networks: Network 10 has 7,977 buses and up to 2,402 contingencies, so a model
-with every contingency's voltages would have about 19 million buses.
-- **(Decision) The architecture.** The options to weigh:
-  - **Screening with a subset:** the base case solved with a few contingencies' full models
-    attached, the rest evaluated by S4's responses, and the worst added, as in S5.
-  - **Decomposition:** the base case and the contingencies solved separately, coupled by cuts
-    or penalties on the base case variables.
-  - **Base case only, then responses:** S3's problem with tightened limits, then S4's responses.
-    The simplest, and a baseline for the others.
-- **(Decision) The KKT systems' size:** whether the subset problem's KKT matrices need the
-  structure goal 6 studies, or the multifrontal LDLᵀ suffices at the subset sizes reached.
-- **Scored** by S2's evaluator on every scenario.
+Planned 2026-12-28. An AC base case chosen with its contingencies in mind, and scored: solve the
+base case, answer every contingency by S4's responses, tighten the limits the responses broke,
+and solve again. The full problem is too large to solve at once: Network 10 has 7,977 buses and
+up to 2,402 contingencies, so a model with every contingency's voltages would have about 19
+million buses. Here contingencies reach the OPF only as tighter voltage bounds and added linear
+rows, so it stays about the base case's size.
+
+**How others do it** (read 2026-12-28, by a summary of each paper, not checked in detail):
+- **LLNL's gollnlp,** first in Challenge 1 ([Petra and Aravena](https://arxiv.org/abs/2110.01669)):
+  a base case with a sparse surrogate of each important contingency's penalty, a function of the
+  failing element's base case flow, calibrated by solving that contingency. Each contingency is
+  a problem of its own, solved by an interior-point method with the complementarity relaxed.
+- **GO-SNIP,** second ([Curtis et al.](https://arxiv.org/abs/2110.01737)): a base case with full
+  copies of a few contingencies, about three added at a time, chosen by screening. The rest are
+  evaluated by a fast Newton solve, and fully where that leaves a penalty. Warm starts didn't
+  work well for them.
+
+**What was measured first** (2026-12-28, i7-14700K, a throwaway probe). S4's responses' penalties
+by source, on each network's Offline scenario 1 of the first bundle:
+
+| Network | Contingency penalty | Voltage fall-backs | Failed | Costlier | Power flow's own |
+|---|---|---|---|---|---|
+| 01 | 1.01e7 | 63% | 30% | 0 | 6.5% |
+| 03 | 1.12e6 | 0 | 0 | 99.8% | 0.2% |
+| 05 | 1.45e7 | 100% | 0 | 0 | 0.0% |
+| 07 | 8.56e5 | 0 | 30% | 0 | 70% |
+| 10 | 1.85e7 | 99.3% | 0 | 0 | 0.7% |
+
+The voltage excesses are small: 2.8e-4 to 5.1e-4 p.u. at the median, up to 7.6e-2. So the probe
+lowered every bus's `vmax` by a margin, kept each generator's output within a fraction of its
+range of S5's DC dispatch, or both, then ran S4's responses:
+
+| Network | Contingencies | Objective, S4's | Best variant tried | Its objective | Fall |
+|---|---|---|---|---|---|
+| 01 | every | 1.02e7 | margin 0.003, band 2% | 1.28e6 | 87% |
+| 03 | every | 1.15e6 | margin 0.003, band 5% | 2.46e4 | 98% |
+| 05 | every 5th | 1.48e7 | margin 0.02 | 1.48e6 | 90% |
+| 07 | every 3rd | 8.49e5 | band 2% | 4.82e5 | 43% |
+| 10 | every 12th | 1.94e7 | margin 0.01 | 5.68e5 | 97% |
+
+A sampled network's penalty is scaled up by its stride. It's one scenario a network and one
+pass, no repeated rounds; the band wasn't tried on Networks 05 and 10; and Network 03's OPF failed
+(`NumericalFailure`) at a 2% band with no margin.
+
+**The algorithm:**
+```text
+STAGE 0: the DC start
+  dc    = S5's DC SCOPF
+  cuts  = its (contingency, branch) cuts, made hard:
+            limit = RATE_C + the overload the DC SCOPF chose to pay for
+  vmax' = vmax - margin, at every bus
+  best  = S4's answer: the AC OPF, untightened, and its responses
+
+STAGE 1: each round
+  1. Base case:  the AC OPF, every limit hard, within vmin' and vmax', with the cuts.
+                 If it fails, undo part of the last tightening and retry once, else stop.
+  2. Responses:  every contingency, in parallel, by S4's power flow, participants all at
+                 their limits held there and the rest left as a priced imbalance.
+                 The base case is carried over where that fails, breaks a hard bound or
+                 costs more.
+  3. Score:      by S2's evaluator. Better than best: best = this round's.
+  4. Tighten:    a bus over its voltage bound: vmax' falls by its largest excess over the
+                 contingencies (vmin' rises likewise), discarded responses included.
+                 A branch overloaded in a contingency: a cut for the pair, or its cut
+                 updated; at most N new pairs a round, the most expensive.
+  5. Stop:       nothing left to tighten, the objective no longer improving, or the round
+                 limit.
+
+OUTPUT: best, as solution1.txt and solution2.txt
+```
+- **It can't score worse than S4,** whose answer is the first `best`.
+- **It's a heuristic:** no optimality guarantee, and a round may score worse than the last.
+- **Costs are weighed against contingency penalties** only in the DC stage; the AC stage
+  enforces what that chose.
+
+**Decisions** (decided with the maintainer, 2026-12-28):
+- [x] **The architecture.** Decided: the loop above. The alternatives were full copies of a few
+      contingencies in the OPF, as GO-SNIP has them, and surrogates of their penalties, as LLNL
+      has them. Copies need soft limits, on which MIPS converged in none of S3's 240 scenarios:
+      they wait for goal 7.
+- [x] **Voltages.** Decided: a small uniform margin at the start, then each bus tightened by the
+      excess the responses find.
+- [x] **Overloads.** Decided: S5's cuts in the AC OPF, hard, loosened by the overload the DC
+      SCOPF paid for. **Untested,** so item 6 tries them against the probe's band around the DC
+      dispatch, and the choice returns to the maintainer if the band does better.
+- [x] **Failed responses.** Decided: with every participant at a limit, they're held there and
+      the leftover imbalance is priced, S4's follow-up. Network 07's failures are all of this
+      kind, 30% of its penalty and nearly all that's left with the band.
+- [x] **The KKT systems' size.** Decided: nothing new is needed, since each OPF is about the
+      base case's size. Goal 6's structure waits for a model with contingencies inside.
+
+**The items:**
+- [ ] **Responses S4 left failing:** every participant held at its limit, the leftover imbalance
+      priced; and an outage that cuts off only an empty bus, solved without that bus. Tested on
+      the hand-built network, and data-gated on Network 07's LINE-570-571-1 and a bus 65
+      islanding outage. No response pays more than S4's.
+- [ ] **Reuse across responses:** each builds its model and lays out its Jacobian afresh; reuse
+      the base case's where the outage allows. The same responses, and the time measured on
+      Networks 05 and 10. One pass over the 240 scenarios is estimated at 35 minutes on the
+      i7-14700K, from the five scenarios above, and every round takes one.
+- [ ] **Constraints of the caller's in the AC OPF:** S5's `LinearConstraint` in `AcOpfOptions`.
+      What their variables are (outputs and angles, or voltages too) is settled in the item,
+      and whether soft rows are refused. With none, MIPS stays MATPOWER's bit for bit.
+- [ ] **Voltage tightening:** the uniform margin, and each bus's excess from the responses, the
+      discarded ones included. Capped so that `vmin'` stays below `vmax'`. The instance and the
+      evaluator keep the true bounds.
+- [ ] **The loop,** `ac_scopf` (name settled in the item), and its parallel form, reporting each
+      round's objective, tightenings, cuts, sources and times. To settle in it:
+      - **DC cuts on AC flows:** a cut ignores losses and reactive flow. The likely fix is to
+        shift its limit by the gap between the AC response's flow and the cut's value.
+      - **How much of a tightening is undone** when the OPF fails.
+- [ ] **Trials for the defaults,** on every network and more than one scenario each, reported to
+      the maintainer before they're fixed: hard cuts against the band; the margin; `N`; the
+      round limit; what counts as no longer improving; and how many rounds pay for themselves.
+- [ ] **The survey's bar,** written with the maintainer before it runs. Proposed hard items:
+      every solution feasible, and none scoring worse than S4's.
+- [ ] **The survey:** the 240 scenarios scored by S2's evaluator, recorded in
+      `docs/benchmarks/` against the bar, with the CHANGELOG entry. Its times are the
+      i7-14700K's, where S1 to S5's were the i7-6600U laptop's, so S4's are rerun here before
+      any comparison of times.
+
+**Left for later:** responses that move the shunts, and contingencies inside the OPF, both
+waiting on goal 7. S7 is kept as it is; whether item 8 already covers it is decided once it has
+run.
 
 ## Phase S7: The survey
 
