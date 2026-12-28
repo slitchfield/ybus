@@ -103,6 +103,15 @@ Phase S5's decisions are made too (2026-12-26). A DC SCOPF of the base case disp
 contingencies entering by screening: each round, each violated contingency's worst branch,
 the largest overloads first, enters as a cut priced in Table 50's blocks, generator outages
 by a linear participation response. It's judged as a DC problem; scoring waits for S6.
+Phase S5 is complete (2026-12-26): `scopf::dc` checks every contingency and solves the DC SCOPF
+by screening. Its survey met its bar
+([`scopf-s5-dc-2026-12-26.md`](benchmarks/scopf-s5-dc-2026-12-26.md)): all 240 scenarios end
+secure, in 3 to 11 rounds, every overload left one the OPF chose to pay for.
+Phase S6's decisions are made too (2026-12-28). The AC SCOPF is a loop around one AC base case:
+solve it, answer every contingency by S4's responses, tighten the voltage bounds and add the
+flow cuts that the responses show are needed, and solve again, keeping the best-scoring round.
+Contingencies inside the OPF wait for goal 7, since they need soft limits. Its first item is
+done: the responses that failed with every participant at a limit are answered.
 
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 
