@@ -110,6 +110,7 @@ secure, in 3 to 11 rounds, every overload left one the OPF chose to pay for.
 Phase S6's decisions are made too (2026-12-28). The AC SCOPF is a loop around one AC base case:
 solve it, answer every contingency by S4's responses, tighten the voltage bounds and add the
 flow cuts that the responses show are needed, and solve again, keeping the best-scoring round.
+The cuts are soft, priced as the evaluator charges an overload, and in the generators' outputs.
 Contingencies inside the OPF wait for goal 7, since they need soft limits. Its first item is
 done: the responses that failed with every participant at a limit are answered.
 

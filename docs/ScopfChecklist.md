@@ -2069,13 +2069,14 @@ pass, no repeated rounds; the band wasn't tried on Networks 05 and 10; and Netwo
 ```text
 STAGE 0: the DC start
   dc    = S5's DC SCOPF
-  cuts  = its (contingency, branch) cuts, made hard:
-            limit = RATE_C + the overload the DC SCOPF chose to pay for
+  cuts  = its (contingency, branch) cuts, written in the generators' outputs, soft:
+            limit = RATE_C, a violation priced as the evaluator charges it
   vmax' = vmax - margin, at every bus
   best  = S4's answer: the AC OPF, untightened, and its responses
 
 STAGE 1: each round
-  1. Base case:  the AC OPF, every limit hard, within vmin' and vmax', with the cuts.
+  1. Base case:  the AC OPF, the base case's limits hard, within vmin' and vmax', with the
+                 soft cuts.
                  If it fails, undo part of the last tightening and retry once, else stop.
   2. Responses:  every contingency, in parallel, by S4's power flow, participants all at
                  their limits held there and the rest left as a priced imbalance.
@@ -2093,8 +2094,8 @@ OUTPUT: best, as solution1.txt and solution2.txt
 ```
 - **It can't score worse than S4,** whose answer is the first `best`.
 - **It's a heuristic:** no optimality guarantee, and a round may score worse than the last.
-- **Costs are weighed against contingency penalties** only in the DC stage; the AC stage
-  enforces what that chose.
+- **Costs are weighed against contingency penalties** in both stages for overloads, by the
+  cuts' prices, but never for voltages, whose bounds are hard.
 
 **Decisions** (decided with the maintainer, 2026-12-28):
 - [x] **The architecture.** Decided: the loop above. The alternatives were full copies of a few
@@ -2103,11 +2104,14 @@ OUTPUT: best, as solution1.txt and solution2.txt
       they wait for goal 7.
 - [x] **Voltages.** Decided: a small uniform margin at the start, then each bus tightened by the
       excess the responses find.
-- [x] **Overloads.** Decided: S5's cuts in the AC OPF, hard, loosened by the overload the DC
-      SCOPF paid for. **Untested,** so item 6 tries them against the probe's band around the DC
-      dispatch, and the choice returns to the maintainer if the band does better.
-      - **Reopened (2026-12-28):** item 3's prototype has them do better soft, and written in
-        outputs. The proposal is there, not yet decided.
+- [x] **Overloads.** Decided: S5's cuts in the AC OPF, soft, each priced by S5's
+      `contingency_flow_penalty`, and written in the generators' outputs, not angles. Item 6
+      tries them against the probe's band around the DC dispatch, and the choice returns to the
+      maintainer if the band does better.
+      - **First decided** as hard cuts, loosened by the overload the DC SCOPF paid for. Changed
+        with the maintainer after item 3's prototype (2026-12-28): hard cuts failed on Network
+        07's scenario 1, where soft ones in outputs converged in all 22 solves, and the AC OPF
+        meets a cut in angles without moving the real flow as much.
 - [x] **Failed responses.** Decided: with every participant at a limit, they're held there and
       the leftover imbalance is priced, S4's follow-up. Network 07's failures are all of this
       kind, 30% of its penalty and nearly all that's left with the band.
@@ -2303,10 +2307,10 @@ OUTPUT: best, as solution1.txt and solution2.txt
           `mu_constraint_upper` and `constraint_violation`, and `penalty` includes theirs.
         - **Not in this item:** writing the cuts. The loop's item gets them in outputs, from
           `DcCheck`.
-      - **To decide with the maintainer,** before the loop's item, which they affect:
-        - **Soft cuts in the loop,** not the hard ones decided for S6. Each is then priced in
-          the AC OPF itself, so the DC SCOPF's paid overload no longer loosens it.
-        - **Cuts in outputs** rather than angles.
+      - **Decided with the maintainer (2026-12-28),** for the loop's item:
+        - **Soft cuts,** not the hard ones first decided for S6. Each is priced in the AC OPF
+          itself, so the DC SCOPF's paid overload no longer loosens it.
+        - **Cuts in outputs** rather than angles, slower to solve as measured above.
       - **Tests:** a cap on an output against the same `pmax`, and on a reactive output against
         `qmax`; a cap on a magnitude against the same `vmax`; an equality; a soft row violated
         until it's worth its price, and its blocks in turn; the KKT residuals of a solve with
@@ -2333,14 +2337,15 @@ OUTPUT: best, as solution1.txt and solution2.txt
       discarded ones included. Capped so that `vmin'` stays below `vmax'`. The instance and the
       evaluator keep the true bounds.
 - [ ] **The loop,** `ac_scopf` (name settled in the item), and its parallel form, reporting each
-      round's objective, tightenings, cuts, sources and times. To settle in it:
+      round's objective, tightenings, cuts, sources and times. Its cuts are soft and in the
+      generators' outputs, as decided, which `DcCheck` has to write. To settle in it:
       - **DC cuts on AC flows:** a cut ignores losses and reactive flow. The likely fix is to
         shift its limit by the gap between the AC response's flow and the cut's value.
       - **How much of a tightening is undone** when the OPF fails.
       - **Its default options** factor by the LDLᵀ with AMD, as decided, and the DC SCOPF's
         fall-back moves to AMD with them, S5's data tests rerun.
 - [ ] **Trials for the defaults,** on every network and more than one scenario each, reported to
-      the maintainer before they're fixed: hard cuts against the band; the margin; `N`; the
+      the maintainer before they're fixed: the soft cuts against the band; the margin; `N`; the
       round limit; what counts as no longer improving; and how many rounds pay for themselves.
 - [ ] **The survey's bar,** written with the maintainer before it runs. Proposed hard items:
       every solution feasible, and none scoring worse than S4's.
