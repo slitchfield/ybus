@@ -324,7 +324,7 @@ fn response_columns(responses: &Responses, seconds: f64) -> String {
                 *failures.entry(kind(error)).or_insert(0) += 1;
             }
             ResponseSource::CarriedOver(Fallback::NoParticipatingGenerators) => none += 1,
-            ResponseSource::CarriedOver(Fallback::Infeasible { evaluation }) => {
+            ResponseSource::CarriedOver(Fallback::Infeasible { evaluation, .. }) => {
                 infeasible += 1;
                 let (name, _) = largest_hard(&evaluation.violations);
                 *kinds.entry(name.to_string()).or_insert(0) += 1;
@@ -374,7 +374,7 @@ fn sources(instance: &GoInstance, responses: &Responses) -> String {
             ResponseSource::CarriedOver(Fallback::NoParticipatingGenerators) => {
                 ("no_participants", String::new(), String::new(), ("", 0.0))
             }
-            ResponseSource::CarriedOver(Fallback::Infeasible { evaluation }) => (
+            ResponseSource::CarriedOver(Fallback::Infeasible { evaluation, .. }) => (
                 "infeasible",
                 String::new(),
                 String::new(),

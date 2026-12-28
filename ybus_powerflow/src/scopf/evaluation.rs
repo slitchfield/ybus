@@ -575,6 +575,24 @@ impl<'a> Evaluator<'a> {
         Ok(self.base_case(&self.point(base)))
     }
 
+    /// The buses whose voltage in `vm_pu` is outside its emergency bounds by more than
+    /// [`HARD_TOLERANCE`], with the excess (p.u.), negative below the lower bound
+    pub(crate) fn voltage_excess<'v>(
+        &'v self,
+        vm_pu: &'v [f64],
+    ) -> impl Iterator<Item = (usize, f64)> + 'v {
+        (vm_pu.iter().enumerate()).filter_map(|(i, &vm)| {
+            let (above, below) = (vm - self.emax[i], vm - self.emin[i]);
+            if above > HARD_TOLERANCE {
+                Some((i, above))
+            } else if below < -HARD_TOLERANCE {
+                Some((i, below))
+            } else {
+                None
+            }
+        })
+    }
+
     /// Contingency `c`'s evaluation (`evaluation.py`'s `eval_ctg`), counting from 0 in the
     /// instance's order, given the base case it responds to.
     ///

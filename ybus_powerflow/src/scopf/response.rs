@@ -92,6 +92,10 @@ pub enum Fallback {
         /// The power flow response's evaluation: its largest hard violation is
         /// `evaluation.violations.max_hard()`
         evaluation: Box<CaseEvaluation>,
+        /// Every bus it leaves outside its emergency voltage bounds by more than the
+        /// tolerance, in row order: what [`VoltageTargets`](super::voltage::VoltageTargets)
+        /// tightens the next base case by. Empty if it breaks another hard constraint alone.
+        voltage_excess: Vec<VoltageExcess>,
     },
     /// The power flow's response pays more penalty than the carried-over one
     Costlier {
@@ -99,6 +103,16 @@ pub enum Fallback {
         /// the carried-over response's in [`Response::evaluation`]
         evaluation: Box<CaseEvaluation>,
     },
+}
+
+/// How far a contingency's power flow leaves a bus's voltage outside its emergency bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct VoltageExcess {
+    /// The bus's row
+    pub bus: usize,
+    /// The excess (p.u.): positive above the upper bound, negative below the lower
+    pub excess_pu: f64,
 }
 
 /// One contingency's response: the solution, where it came from, and its evaluation.
@@ -243,7 +257,12 @@ fn respond_with(
         Err(why) => why,
         Ok((solution, iterations, imbalance_mw)) => {
             let evaluation = evaluator.evaluate_contingency(c, base, &solution)?;
-            match fallback(&evaluation, &carried_evaluation) {
+            let excess = || {
+                (evaluator.voltage_excess(&solution.point.vm_pu))
+                    .map(|(bus, excess_pu)| VoltageExcess { bus, excess_pu })
+                    .collect()
+            };
+            match fallback(&evaluation, &carried_evaluation, excess) {
                 None => {
                     return Ok(Response {
                         solution,
@@ -267,11 +286,17 @@ fn respond_with(
 
 /// Why the power flow's response, evaluated as `power_flow`, gives way to the carried-over
 /// one, evaluated as `carried_over`, if it does: it breaks a hard constraint, or it pays more
-/// penalty than a carried-over response that doesn't.
-fn fallback(power_flow: &CaseEvaluation, carried_over: &CaseEvaluation) -> Option<Fallback> {
+/// penalty than a carried-over response that doesn't. `voltage_excess` lists the power flow's
+/// voltages past their bounds.
+fn fallback(
+    power_flow: &CaseEvaluation,
+    carried_over: &CaseEvaluation,
+    voltage_excess: impl FnOnce() -> Vec<VoltageExcess>,
+) -> Option<Fallback> {
     if power_flow.infeasible {
         Some(Fallback::Infeasible {
             evaluation: Box::new(power_flow.clone()),
+            voltage_excess: voltage_excess(),
         })
     } else if !carried_over.infeasible && power_flow.penalty > carried_over.penalty {
         Some(Fallback::Costlier {
@@ -446,6 +471,15 @@ mod tests {
 
     #[test]
     fn the_power_flow_s_response_stands_unless_infeasible_or_costlier() {
+        let excess = || {
+            vec![VoltageExcess {
+                bus: 7,
+                excess_pu: 2e-4,
+            }]
+        };
+        let fallback = |ours: &CaseEvaluation, carried: &CaseEvaluation| {
+            super::fallback(ours, carried, excess)
+        };
         let carried = evaluation(100.0, 0.0);
         assert_eq!(fallback(&evaluation(50.0, 0.0), &carried), None);
         assert_eq!(fallback(&evaluation(100.0, 0.0), &carried), None);
@@ -459,7 +493,8 @@ mod tests {
         assert_eq!(
             fallback(&evaluation(50.0, 2e-4), &carried),
             Some(Fallback::Infeasible {
-                evaluation: Box::new(evaluation(50.0, 2e-4))
+                evaluation: Box::new(evaluation(50.0, 2e-4)),
+                voltage_excess: excess(),
             })
         );
         // Against an infeasible carried-over response, a feasible one stands at any price
@@ -468,7 +503,8 @@ mod tests {
         assert_eq!(
             fallback(&evaluation(0.5, 3e-4), &infeasible),
             Some(Fallback::Infeasible {
-                evaluation: Box::new(evaluation(0.5, 3e-4))
+                evaluation: Box::new(evaluation(0.5, 3e-4)),
+                voltage_excess: excess(),
             })
         );
     }

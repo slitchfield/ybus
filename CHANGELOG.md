@@ -197,6 +197,13 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   `InvalidConstraint`. `AcOpfSolution` reports them as `DcOpfSolution` does, and a kept
   `AcOpfModel` is built for their number and each one's blocks. With none, the default, every
   case solves exactly as before.
+- **The base case's voltages tightened by the responses, `scopf::voltage::VoltageTargets`**
+  (goal 3, phase S6): a hard margin at every bus, and a soft target at each bus that the
+  contingencies' responses leave past its emergency bounds, its base case voltage less its
+  largest excess, as `LinearConstraint`s for the next AC OPF. `Fallback::Infeasible` lists the
+  excesses, as `voltage_excess`. On GO Network 01's first scenario two rounds take the objective
+  from 7.2 million to 93 thousand $/h. The new `PowerflowError::InvalidMargin` refuses a margin
+  that's negative or not finite.
 - **The DC contingency check, `scopf::dc::DcCheck`** (goal 3, phase S5): for a base case DC
   point, the OPF's angles and outputs, each contingency's post-outage DC flows and their
   overloads against the contingency ratings (RATE_C): its worst branch, how many branches are

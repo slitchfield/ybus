@@ -227,6 +227,12 @@ pub enum PowerflowError {
         /// What is wrong with it.
         reason: &'static str,
     },
+    /// A voltage margin ([`VoltageTargets::new`](crate::scopf::voltage::VoltageTargets::new))
+    /// that's negative or not finite.
+    InvalidMargin {
+        /// The margin (p.u.).
+        margin_pu: f64,
+    },
     /// A DC contingency cut ([`DcCheck::cut`](crate::scopf::dc::DcCheck::cut)) that can't be
     /// written: for a contingency whose flows aren't checked, for its own outaged branch, or for
     /// a branch out of service.
@@ -422,6 +428,12 @@ impl fmt::Display for PowerflowError {
             }
             PowerflowError::InvalidConstraint { constraint, reason } => {
                 write!(f, "invalid OPF constraint {constraint}: {reason}")
+            }
+            PowerflowError::InvalidMargin { margin_pu } => {
+                write!(
+                    f,
+                    "invalid voltage margin {margin_pu}: it must be finite and not negative"
+                )
             }
             PowerflowError::InvalidCut {
                 contingency,

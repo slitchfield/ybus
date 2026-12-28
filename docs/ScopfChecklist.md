@@ -2071,20 +2071,22 @@ STAGE 0: the DC start
   dc    = S5's DC SCOPF
   cuts  = its (contingency, branch) cuts, written in the generators' outputs, soft:
             limit = RATE_C, a violation priced as the evaluator charges it
-  vmax' = vmax - margin, at every bus
+  vmax' = vmax - margin, at every bus (vmin' = vmin + margin likewise)
+  targets = none
   best  = S4's answer: the AC OPF, untightened, and its responses
 
 STAGE 1: each round
   1. Base case:  the AC OPF, the base case's limits hard, within vmin' and vmax', with the
-                 soft cuts.
+                 soft cuts and the soft voltage targets.
                  If it fails, undo part of the last tightening and retry once, else stop.
   2. Responses:  every contingency, in parallel, by S4's power flow, participants all at
                  their limits held there and the rest left as a priced imbalance.
                  The base case is carried over where that fails, breaks a hard bound or
                  costs more.
   3. Score:      by S2's evaluator. Better than best: best = this round's.
-  4. Tighten:    a bus over its voltage bound: vmax' falls by its largest excess over the
-                 contingencies (vmin' rises likewise), discarded responses included.
+  4. Tighten:    a bus over its voltage bound in a discarded response: its upper target falls
+                 to its base case voltage less its largest excess over the contingencies (the
+                 lower one rises likewise).
                  A branch overloaded in a contingency: a cut for the pair, or its cut
                  updated; at most N new pairs a round, the most expensive.
   5. Stop:       nothing left to tighten, the objective no longer improving, or the round
@@ -2095,15 +2097,17 @@ OUTPUT: best, as solution1.txt and solution2.txt
 - **It can't score worse than S4,** whose answer is the first `best`.
 - **It's a heuristic:** no optimality guarantee, and a round may score worse than the last.
 - **Costs are weighed against contingency penalties** in both stages for overloads, by the
-  cuts' prices, but never for voltages, whose bounds are hard.
+  cuts' prices. A voltage target's price is only a setting, not what the evaluator charges.
 
 **Decisions** (decided with the maintainer, 2026-12-28):
 - [x] **The architecture.** Decided: the loop above. The alternatives were full copies of a few
       contingencies in the OPF, as GO-SNIP has them, and surrogates of their penalties, as LLNL
       has them. Copies need soft limits, on which MIPS converged in none of S3's 240 scenarios:
       they wait for goal 7.
-- [x] **Voltages.** Decided: a small uniform margin at the start, then each bus tightened by the
-      excess the responses find.
+- [x] **Voltages.** Decided: a small uniform margin, hard, then a soft target at each bus the
+      responses find past a bound: its base case voltage less its largest excess.
+      - **First decided** as the hard bounds lowered by the excess. Changed with the maintainer
+        after item 4's prototype (2026-12-28), where that often did nothing at first.
 - [x] **Overloads.** Decided: S5's cuts in the AC OPF, soft, each priced by S5's
       `contingency_flow_penalty`, and written in the generators' outputs, not angles. Item 6
       tries them against the probe's band around the DC dispatch, and the choice returns to the
@@ -2333,9 +2337,8 @@ OUTPUT: best, as solution1.txt and solution2.txt
           solvers and both factorizations; the refusals; a kept model; and a warm start into one
           more row. A unit test holds the rows before the ties. All 21 mutations are caught, 3
           of them only after the tests were strengthened.
-- [ ] **Voltage tightening:** the uniform margin, and each bus's excess from the responses, the
-      discarded ones included. Capped so that `vmin'` stays below `vmax'`. The instance and the
-      evaluator keep the true bounds.
+- [x] **Voltage tightening:** the uniform margin, hard, and a soft target at each bus with an
+      excess in the discarded responses. The instance and the evaluator keep the true bounds.
       - **Measured first (2026-12-28),** by a throwaway prototype: the AC OPF and every response,
         round after round, with no cuts. The margin is hard and 0.005 p.u. An excess is a
         response's voltage past its emergency bound, the largest over the contingencies. Four
@@ -2380,13 +2383,12 @@ OUTPUT: best, as solution1.txt and solution2.txt
           Network 10's 6 stay, not looked into.
         - **Networks 03 and 07** have no voltage excess in the scenarios tried: nothing to do.
         - **Soft rows on voltages and soft cuts together** weren't tried: the loop's item does.
-      - **Proposed design** (not yet decided with the maintainer):
-        - **The excesses kept:** each response lists its power flow's buses past an emergency
-          bound by more than `HARD_TOLERANCE`, with the signed excess (p.u.), whether the
-          response stood or was discarded. Today a discarded one leaves only its worst bus. A
-          public field of `Response` and `Responses`, `voltage_excess`, sparse since few buses
-          have one.
-        - **`scopf/voltage.rs`,** private to the crate until the loop needs it public:
+      - **Design:**
+        - **The excesses kept:** `Fallback::Infeasible` lists the buses its power flow leaves
+          past an emergency bound by more than `HARD_TOLERANCE`, with the signed excess (p.u.),
+          as `voltage_excess`. Before, a discarded response left only its worst bus. A response
+          that stands can't have one, so `Response` needs no field of its own.
+        - **`scopf::voltage`,** public, with `VoltageTargets`:
           - *The margin:* every bus's `vmax` lowered and `vmin` raised by it, hard, at most a
             quarter of the bus's range.
           - *The targets:* per bus, an upper and a lower one, none at first. Each round, a bus's
@@ -2400,8 +2402,8 @@ OUTPUT: best, as solution1.txt and solution2.txt
           true bounds.
         - **The OPF model** is rebuilt when a bus gets its first target, since a row is added;
           a row keeps its place after, so warm starts can follow.
-      - **To decide with the maintainer:** soft targets measured from the base voltage, in place
-        of the hard bounds first decided, which would then hold only the margin.
+      - **Decided with the maintainer (2026-12-28):** soft targets measured from the base
+        voltage, in place of the hard bounds first decided, which hold only the margin.
       - **Tests:** on the evaluator's hand-built network, an excess of a response that stands
         and of one discarded, against the voltages by hand, and none within the tolerance;
         `respond_all`'s against `par_respond_all`'s; a target from the base voltage, both ways;
@@ -2411,6 +2413,17 @@ OUTPUT: best, as solution1.txt and solution2.txt
         voltage fall-backs and a lower objective. Then mutations.
       - **Bar:** the prototype's soft column at 1e5 reproduced on Networks 01, 05 and 10, and
         S4's responses unchanged bit for bit but for the new field.
+      - **Done (2026-12-28),** as designed.
+        - **The bar, met:** the prototype's best objectives at 1e5 reproduced on the first
+          scenario of Networks 01, 05 and 10 and on 05's seventh. To the first base case, all
+          8,699 responses of the last three are bit for bit the commit before's. Only Network
+          05's fourth round differs, 6.72e5 where the prototype had 7.6e5, most likely because the
+          prototype also tightened by excesses within the tolerance, now left alone.
+        - **Tests:** in `voltage.rs`, the margin and its cap, the targets, their limits, an
+          isolated bus and the rows; in `scopf_voltage_test.rs`, a discarded response's list
+          both ways and one within the tolerance on the hand-built network, and three rounds on
+          Network 01's scenario 1, from 7.23e6 to 9.3e4 $/h and from 4 voltage fall-backs to
+          none. All 20 mutations are caught, 3 of them only after tests were added.
 - [ ] **The loop,** `ac_scopf` (name settled in the item), and its parallel form, reporting each
       round's objective, tightenings, cuts, sources and times. Its cuts are soft and in the
       generators' outputs, as decided, which `DcCheck` has to write. To settle in it:
