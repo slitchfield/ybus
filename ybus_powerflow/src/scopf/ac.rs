@@ -74,6 +74,11 @@ pub struct AcScopfOptions {
     /// How near its limit a cut must be at the last base case for the OPF to be given it, as a
     /// fraction of the branch's rating (by default 0.1)
     pub near_limit: f64,
+    /// Whether each round writes a generator outage's cut again at its base case (by default
+    /// `false`). The generators at a limit in the outage's response change with the dispatch, and
+    /// the cut holds those it was made with ([`DcCheck::output_cuts`]). One made again starts
+    /// from the DC flow, as a new one does, where its response was discarded.
+    pub remake_generator_cuts: bool,
     /// The most rounds, round 0 included (by default 10)
     pub max_rounds: usize,
     /// The least fall in the best objective that counts as an improvement, as a fraction of it
@@ -101,6 +106,7 @@ impl Default for AcScopfOptions {
             cuts_per_round: 50,
             overload_mva: 0.1,
             near_limit: 0.1,
+            remake_generator_cuts: false,
             max_rounds: 10,
             min_improvement: 1e-3,
             stall_rounds: 2,
@@ -418,16 +424,29 @@ impl Cuts<'_> {
         self.new = self.kept.len() - old;
         let mut tightened = 0;
         for (i, cut) in self.kept.iter_mut().enumerate() {
-            let before = cut.limit();
+            let before = cut.room(&base.pg_mw);
+            let outage = &self.evaluator.instance().outages[cut.contingency];
+            if self.options.remake_generator_cuts && i < old && !outage.generators.is_empty() {
+                let (pair, form) = ((cut.contingency, cut.branch), CutForm::Outputs(&flows));
+                match (self.check).cut_with(self.sensitivity, pair.0, pair.1, &base.pg_mw, form) {
+                    Ok(made) if !made.terms.is_empty() => {
+                        *cut = Cut::new(pair, cut.rating, made, &base.pg_mw);
+                    }
+                    // It can't be written here: the one there was stays
+                    Ok(_) | Err(PowerflowError::InvalidCut { .. }) => {}
+                    Err(error) => return Err(error),
+                }
+            }
             if let ResponseSource::PowerFlow { .. } = responses.sources[cut.contingency] {
                 let point = &responses.solution.contingencies[cut.contingency].point;
                 let loading = self.evaluator.contingency_loading(cut.branch, point);
                 cut.calibrate(loading, &base.pg_mw);
             }
-            cut.near = cut.room(&base.pg_mw) <= self.options.near_limit * cut.rating;
+            let room = cut.room(&base.pg_mw);
+            cut.near = room <= self.options.near_limit * cut.rating;
             let pair = (cut.contingency, cut.branch);
             if i < old
-                && before - cut.limit() > self.options.overload_mva
+                && before - room > self.options.overload_mva
                 && candidates.iter().any(|(candidate, _)| *candidate == pair)
             {
                 tightened += 1;

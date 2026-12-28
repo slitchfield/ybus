@@ -405,3 +405,30 @@ fn network_03_s_answer_costs_no_more_to_run_than_the_first() {
     assert!((solution.evaluation.cost - solution.rounds[0].cost).abs() < 10.0);
     assert!(solution.rounds.iter().all(|round| round.cuts_dropped == 0));
 }
+
+#[test]
+fn remaking_the_cuts_changes_generator_outages_alone() {
+    // The ring's cuts are its branch outages': nothing to remake
+    let instance = loaded_ring("ac_scopf_remade", 150.0);
+    let evaluator = Evaluator::new(&instance).unwrap();
+    let mut options = AcScopfOptions::default();
+    options.remake_generator_cuts = true;
+    let remade = ac_scopf(&evaluator, &options).unwrap();
+    let kept = ac_scopf(&evaluator, &AcScopfOptions::default()).unwrap();
+    assert_eq!(remade.solution, kept.solution);
+    assert_eq!(remade.rounds.len(), kept.rounds.len());
+    // Network 03's first scenario cuts generator outages too
+    let Some(instance) = scenario_1("Network_03O-10") else {
+        return;
+    };
+    let evaluator = Evaluator::new(&instance).unwrap();
+    options.max_rounds = 4;
+    let remade = ac_scopf(&evaluator, &options).unwrap();
+    check_answer(&evaluator, &remade);
+    options.remake_generator_cuts = false;
+    let kept = ac_scopf(&evaluator, &options).unwrap();
+    // Round 1's are the first cuts, the same either way; round 2's are the first remade
+    let objective = |s: &AcScopfSolution, round: usize| s.rounds[round].objective;
+    assert_eq!(objective(&remade, 1), objective(&kept, 1));
+    assert_ne!(objective(&remade, 2), objective(&kept, 2));
+}

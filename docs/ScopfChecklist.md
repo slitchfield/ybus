@@ -2594,14 +2594,15 @@ OUTPUT: best, as solution1.txt and solution2.txt
             wild rounds, and the best after 7 rounds 2 to 12% lower on five of the six scenarios
             and 4% higher on the other. After 11 it's 3% higher on average, and Network 07's
             scenario 5 is twice as high until round 9. Not settled: it goes to the trials.
-      - **Proposed design** (not yet decided with the maintainer):
+      - **Design:**
         - **An `ac_scopf` example,** as `dc_scopf`'s, writing one row a scenario and one a round,
           every setting an argument, and `scripts/benchmark-scopf.sh`'s mode for it. The survey
           (item 8) uses them too. The remade cuts are an option of the loop while they're tried,
           and kept only if they win.
         - **The scenarios:** 20, four a network: two Offline and two Real-Time, half from the
           second bundle but for Network 10, which it lacks. None is one used above, so the
-          defaults aren't chosen on the scenarios that suggested them.
+          defaults aren't chosen on the scenarios that suggested them. Item 5 ran all of Network
+          03's first Offline ones, so its two Offline are from the second bundle.
         - **The score:** a run's best over the lowest any run found for that scenario, averaged
           (geometric mean) by network and then over the networks, so Network 03's swings and
           Network 05's size don't decide it.
@@ -2616,11 +2617,11 @@ OUTPUT: best, as solution1.txt and solution2.txt
         - **Stage 3:** what gained, together, on all 20, against stage 1.
         - **The report** to the maintainer: the scores by network, and a curve of score against
           time for the rounds, before any default is fixed.
-      - **To decide with the maintainer:**
-        - **The time a scenario may take,** which settles the rounds. Proposed: the defaults that
-          give the best score within 10 minutes a scenario on the i7-14700K, Network 10 included
-          (26 to 38 s a round there, beside other runs).
-        - **Dropping the band** with no more trials, on the figures above.
+      - **Decided with the maintainer (2026-12-28):**
+        - **The time a scenario may take:** 10 minutes on the i7-14700K, Network 10 included (26
+          to 38 s a round there, beside other runs). The defaults are those that score best
+          within it.
+        - **The band is dropped** for now, with no more trials, on the figures above.
 - [ ] **The survey's bar,** written with the maintainer before it runs. Proposed hard items:
       every solution feasible, and none scoring worse than S4's.
 - [ ] **The survey:** the 240 scenarios scored by S2's evaluator, recorded in

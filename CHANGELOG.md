@@ -214,6 +214,8 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   factor by the pivoted LDLᵀ with AMD, the fall-back correcting its inertia. On GO Network 01's
   first scenario the objective falls from 10.2 million to 32.7 thousand $/h, and on Network
   10's from 19.0 million to 656 thousand.
+  - The `ac_scopf` example, and `scripts/benchmark-scopf.sh`'s `YBUS_BENCH_AC=1` mode, which
+    runs it at any settings.
 - **`DcCheck::output_cuts`** (goal 3, phase S6): the DC contingency cuts written on the
   generators' outputs alone, for an AC OPF.
 - **The DC contingency check, `scopf::dc::DcCheck`** (goal 3, phase S5): for a base case DC
