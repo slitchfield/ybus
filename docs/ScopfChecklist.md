@@ -2426,12 +2426,84 @@ OUTPUT: best, as solution1.txt and solution2.txt
           none. All 20 mutations are caught, 3 of them only after tests were added.
 - [ ] **The loop,** `ac_scopf` (name settled in the item), and its parallel form, reporting each
       round's objective, tightenings, cuts, sources and times. Its cuts are soft and in the
-      generators' outputs, as decided, which `DcCheck` has to write. To settle in it:
-      - **DC cuts on AC flows:** a cut ignores losses and reactive flow. The likely fix is to
-        shift its limit by the gap between the AC response's flow and the cut's value.
-      - **How much of a tightening is undone** when the OPF fails.
-      - **Its default options** factor by the LDLᵀ with AMD, as decided, and the DC SCOPF's
-        fall-back moves to AMD with them, S5's data tests rerun.
+      generators' outputs, as decided, which `DcCheck` has to write. Its default options factor
+      by the LDLᵀ with AMD, as decided, and the DC SCOPF's fall-back moves to AMD with them,
+      S5's data tests rerun.
+      - **Measured first (2026-12-28),** by a throwaway prototype of the whole loop on the first
+        bundle's Offline networks: the margin 0.005 p.u., the targets at 1e5, and soft cuts in
+        outputs priced by `contingency_flow_penalty`. A cut's limit is shifted each round by the
+        gap between the response's AC loading and the cut's value. The cuts' pairs came from:
+        - **Neither:** voltages alone, as item 4 left it.
+        - **The DC start and the responses:** the DC SCOPF's pairs, as the algorithm has it,
+          and each round's new ones: each contingency's worst line and transformer more than
+          0.1 MVA over its rating, the 50 largest, from discarded responses too.
+        - **The responses alone:** no DC SCOPF, S4's answer giving the first pairs.
+
+        The best objective ($/h) over the rounds run (4 to 6, but 3 on Network 10, where
+        voltages alone ran 2):
+
+        | Scenario | S4's answer | Voltages alone | DC start and responses | Responses alone |
+        |---|---|---|---|---|
+        | 01, 1 | 1.02e7 | 9.28e4 | 3.26e4 | 3.27e4 |
+        | 01, 5 | 7.32e6 | 1.56e6 | 3.83e4 | 3.86e4 |
+        | 03, 1 | 1.15e6 | 1.15e6 | 2.56e4 | 2.55e4 |
+        | 03, 5 | 3.63e4 | 3.65e4 | 2.68e4 | 2.43e4 |
+        | 05, 1 | 1.49e7 | 6.71e5 | 4.46e5 | 4.46e5 |
+        | 07, 1 | 6.54e5 | 6.58e5 | 5.93e4 | 5.94e4 |
+        | 07, 5 | 1.51e6 | 1.52e6 | 6.55e4 | 7.04e4 |
+        | 10, 1 | 1.90e7 | 1.46e6 | 6.55e5 | 6.56e5 |
+
+        - **The parts work together:** most of what's left is the generation cost (3.2e4 of the
+          3.27e4 on 01's scenario 1, 4.42e5 of 4.46e5 on 05's, 5.71e5 of 6.56e5 on 10's).
+        - **The DC start isn't worth it.** Its cuts do as well as the responses' alone within
+          two or three rounds, take 25 s to find on Network 10, and slow the OPF: 99 cuts
+          against 32 there. On 05's scenario 1 they made the second round's OPF fail.
+        - **OPFs fail as cuts gather,** by MIPS and its fall-back alike (`NumericalFailure`, then
+          `MaxIterations`), mostly on Network 03: 8 rounds over its 10 scenarios, with only the
+          cuts within 10% of their limits given to the OPF. Also on 05's scenarios 5 and 7, up
+          to 33 s a failure. The cause isn't known. Fewer cuts a round (10), a 1 MVA
+          threshold, `cost_mult` at 1e-5 and 1e-6, and flatter prices each left 8 to 15.
+        - **Leaving out the round's new cuts** solved it in 6 of those 8, and on Network 05. The
+          other two ended the loop with an earlier round's best.
+        - **Idle cuts matter:** dropping cuts further than 10% from their limits rescued 05's
+          scenario 1 with the DC start, and changes the best on Networks 01 and 07 by nothing
+          that shows.
+        - **Rounds:** Network 01 settles in 2 or 3, while 05's scenario 1 still gained in its
+          fourth. A round can score worse and a later one better (07's scenario 5).
+        - **Network 10's 6 failed responses** cost under 0.01 $/h together: nothing to fix.
+      - **Proposed design** (not yet decided with the maintainer):
+        - **`scopf::ac`,** `ac_scopf(evaluator, options)` and `par_ac_scopf` with `rayon`, laid
+          out as `scopf::dc`'s screening. Both give the same answer, bit for bit.
+        - **The algorithm** as S6 has it, but for stage 0: S4's answer is round 0 and the first
+          `best`, and its responses give the first cuts. No DC SCOPF.
+        - **The cuts:** `DcCheck::output_cuts`, as `cuts` but each base flow by PTDF, `Pg` terms
+          alone. The loop keeps every pair it has cut, and gives the OPF those within 10% of
+          their limits at the last base case.
+        - **DC cuts on AC flows:** a cut's limit is the rating less its shift, the response's AC
+          loading less the cut's value at that base case. A pair whose response was discarded
+          keeps its last shift, or the DC flow's if it has none.
+        - **When an OPF fails:** once more without the round's new cuts, then stop with `best`.
+          The voltage targets stay, being soft.
+        - **Stop:** nothing to tighten or cut, the best not bettered by 0.1% in two rounds,
+          an OPF failure, or the round limit, `AcScopfStop` saying which.
+        - **The answer,** `AcScopfSolution`: the best round's `ScopfSolution`, its evaluation
+          and sources, which round it was, every round's report, and the stop.
+        - **`AcScopfOptions`:** the OPF's options, the margin, the targets' price, the cuts per
+          round, the overload that makes a pair a candidate, the 10%, the round limit and the
+          0.1%. Item 6 settles the values.
+      - **First step of the item:** an hour's look at why the OPFs fail, on Network 03's
+        scenario 2 (its second round), since it bounds what the loop can reach there.
+      - **To decide with the maintainer:**
+        - **No DC start,** in place of stage 0 as decided. `dc_scopf` stays as it is, on its own.
+        - **The failure rule:** drop the new cuts, retry once, then stop.
+      - **Tests:** an output cut's value against the angle cut's at balanced points, both kinds
+        of outage; a shifted cut's limit by hand; on the hand-built network, a round's cuts,
+        targets and stop by hand; the best kept when a later round is worse; each stop; a failed
+        OPF retried without its new cuts; `ac_scopf` against `par_ac_scopf`, bit for bit; the
+        evaluator's own score of the answer. Data-gated: Networks 01 and 03's scenario 1 against
+        S4's answer. Then mutations.
+      - **Bar:** the last column reproduced within 1% on Networks 01, 05, 07 and 10, never
+        worse than S4's answer on any scenario tried, and every solution feasible.
 - [ ] **Trials for the defaults,** on every network and more than one scenario each, reported to
       the maintainer before they're fixed: the soft cuts against the band; the margin; `N`; the
       round limit; what counts as no longer improving; and how many rounds pay for themselves.
