@@ -163,6 +163,11 @@ impl VoltageTargets {
         Some((*self.lower.get(bus)?, *self.upper.get(bus)?))
     }
 
+    /// How many buses have a target
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
     /// The targets as rows of the AC OPF
     /// ([`AcOpfOptions::constraints`](crate::opf::ac::AcOpfOptions::constraints)): a soft one
     /// per bus with a target, in the order the buses got theirs, so a row keeps its place as

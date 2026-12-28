@@ -60,6 +60,16 @@ fn cut_difference(
             assert!((cut.lower + branch.rate_c_mva + constant).abs() < 1e-9);
             let found = cut_flow(&cut, branch.rate_c_mva, at.0, at.1);
             worst = worst.max((found - flows.pf_mw()[k]).abs());
+            // On the outputs alone, the same flow
+            let output = check.output_cuts(&[(c, k)], from.0, from.1).unwrap();
+            let [output] = &output[..] else {
+                panic!("{output:?}");
+            };
+            let outputs = |&(variable, _): &_| matches!(variable, OpfVariable::Pg(_));
+            assert!(output.terms.iter().all(outputs));
+            assert!((output.upper - output.lower - 2.0 * branch.rate_c_mva).abs() < 1e-9);
+            let same = cut_flow(output, branch.rate_c_mva, at.0, at.1);
+            assert!((same - found).abs() < 1e-7, "{c}, {k}: {same} {found}");
         }
     }
     worst
@@ -508,6 +518,10 @@ fn cuts_that_can_t_be_written_are_refused() {
         }
         other => panic!("{other:?}"),
     };
+    assert!(matches!(
+        check.output_cuts(&[(NO_EVENT, 0), (LINE_1_2, 1)], &va_deg, &pg_mw),
+        Err(PowerflowError::InvalidCut { branch: 1, .. })
+    ));
     // A bridge, and (3, '1') with nobody to make it up
     assert_eq!(reason(LINE_1_2, 1), "the contingency islands the network");
     assert_eq!(

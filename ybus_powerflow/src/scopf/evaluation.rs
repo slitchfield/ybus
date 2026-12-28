@@ -109,7 +109,7 @@ pub struct Violation {
 
 impl Violation {
     /// No violation, nowhere: a kind of constraint that isn't evaluated
-    const NONE: Violation = Violation {
+    pub(super) const NONE: Violation = Violation {
         value: 0.0,
         row: None,
     };
@@ -591,6 +591,32 @@ impl<'a> Evaluator<'a> {
                 None
             }
         })
+    }
+
+    /// Case branch row `branch`'s loading at `point` as its contingency rating limits it
+    /// (MVA): the rating plus the larger of its ends' excesses over it, negative for an end
+    /// under it. The branch is taken as in service, if the case has it so.
+    pub(crate) fn contingency_loading(&self, branch: usize, point: &OperatingPoint) -> f64 {
+        let point = self.point(point);
+        let lines = self.lines.len();
+        let (flows, branch, volts) = if branch < lines {
+            let line = &self.lines[branch];
+            // a line's rating is on its current, R·v
+            let volts = (point.vm[line.from], point.vm[line.to]);
+            (line_flows(line, &point), line, volts)
+        } else {
+            let transformer = &self.transformers[branch - lines];
+            (
+                transformer_flows(transformer, &point),
+                transformer,
+                (1.0, 1.0),
+            )
+        };
+        let [pf, qf, pt, qt] = flows;
+        let rate = branch.rate_c;
+        let from = (pf * pf + qf * qf).sqrt() - rate * volts.0;
+        let to = (pt * pt + qt * qt).sqrt() - rate * volts.1;
+        (rate + from.max(to)) * self.base_mva
     }
 
     /// Contingency `c`'s evaluation (`evaluation.py`'s `eval_ctg`), counting from 0 in the

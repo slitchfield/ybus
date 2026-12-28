@@ -111,8 +111,10 @@ Phase S6's decisions are made too (2026-12-28). The AC SCOPF is a loop around on
 solve it, answer every contingency by S4's responses, tighten the voltages and add the
 flow cuts that the responses show are needed, and solve again, keeping the best-scoring round.
 The cuts are soft, priced as the evaluator charges an overload, and in the generators' outputs.
-Contingencies inside the OPF wait for goal 7, since they need soft limits. Its first item is
-done: the responses that failed with every participant at a limit are answered.
+Contingencies inside the OPF wait for goal 7, since they need soft limits. The loop is built
+(`scopf::ac`): on the scenarios tried it takes S4's objective from between 3.6e4 and 1.9e7 $/h to
+within a third of the generation cost, but for Network 05's fifth, twice its cost. The trials for
+its defaults and the survey are next.
 
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 

@@ -204,6 +204,18 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   excesses, as `voltage_excess`. On GO Network 01's first scenario two rounds take the objective
   from 7.2 million to 93 thousand $/h. The new `PowerflowError::InvalidMargin` refuses a margin
   that's negative or not finite.
+- **The AC SCOPF, `scopf::ac::ac_scopf`** (goal 3, phase S6, and `par_ac_scopf` with `rayon`): a
+  loop around one AC OPF. Each round solves the base case, answers every contingency by a power
+  flow, scores the solution by the competition's evaluator, tightens what the responses broke
+  (voltages by `VoltageTargets`, overloads by soft cuts whose limits follow the responses' AC
+  loadings) and solves again. `AcScopfSolution` holds the best round's solution, its evaluation
+  and every round's record, so it never scores worse than the untightened AC OPF's. It stops as
+  `AcScopfStop` says. A round whose OPF fails is tried once without its new cuts. Its OPFs
+  factor by the pivoted LDLᵀ with AMD, the fall-back correcting its inertia. On GO Network 01's
+  first scenario the objective falls from 10.2 million to 32.7 thousand $/h, and on Network
+  10's from 19.0 million to 656 thousand.
+- **`DcCheck::output_cuts`** (goal 3, phase S6): the DC contingency cuts written on the
+  generators' outputs alone, for an AC OPF.
 - **The DC contingency check, `scopf::dc::DcCheck`** (goal 3, phase S5): for a base case DC
   point, the OPF's angles and outputs, each contingency's post-outage DC flows and their
   overloads against the contingency ratings (RATE_C): its worst branch, how many branches are
@@ -240,7 +252,8 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   and times. A new `PowerflowError::InvalidOption` refuses a setting that can't be used. The
   defaults (50 cuts a round, warm-started rounds, a 1e-3 MW tolerance, 20 rounds) are from
   trials on GO Networks 01 and 10, where every setting tried ended secure: Network 10 in 7
-  rounds, 92 cuts and 38.7 s in a release build, its generation cost 0.59% over round 0's.
+  rounds, 92 cuts and 38.7 s in a release build, its generation cost 0.59% over round 0's. The
+  fall-back's LDLᵀ is ordered by AMD too.
   - The `dc_scopf` example, and `scripts/benchmark-scopf.sh`'s `YBUS_BENCH_DC=1` mode, which
     runs it. Surveyed on all 240 Original Dataset scenarios
     (`docs/benchmarks/scopf-s5-dc-2026-12-26.md`): every scenario ends secure, in 3 to 11

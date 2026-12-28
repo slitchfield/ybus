@@ -2067,18 +2067,16 @@ pass, no repeated rounds; the band wasn't tried on Networks 05 and 10; and Netwo
 
 **The algorithm:**
 ```text
-STAGE 0: the DC start
-  dc    = S5's DC SCOPF
-  cuts  = its (contingency, branch) cuts, written in the generators' outputs, soft:
-            limit = RATE_C, a violation priced as the evaluator charges it
+ROUND 0: S4's answer
+  best  = the AC OPF, untightened, and its responses
+  cuts  = from those responses, as in step 4
   vmax' = vmax - margin, at every bus (vmin' = vmin + margin likewise)
   targets = none
-  best  = S4's answer: the AC OPF, untightened, and its responses
 
-STAGE 1: each round
+EACH ROUND AFTER
   1. Base case:  the AC OPF, the base case's limits hard, within vmin' and vmax', with the
                  soft cuts and the soft voltage targets.
-                 If it fails, undo part of the last tightening and retry once, else stop.
+                 If it fails, retry once without the round's new cuts, else stop.
   2. Responses:  every contingency, in parallel, by S4's power flow, participants all at
                  their limits held there and the rest left as a priced imbalance.
                  The base case is carried over where that fails, breaks a hard bound or
@@ -2087,8 +2085,9 @@ STAGE 1: each round
   4. Tighten:    a bus over its voltage bound in a discarded response: its upper target falls
                  to its base case voltage less its largest excess over the contingencies (the
                  lower one rises likewise).
-                 A branch overloaded in a contingency: a cut for the pair, or its cut
-                 updated; at most N new pairs a round, the most expensive.
+                 A branch overloaded in a contingency: a soft cut for the pair, or its cut's
+                 limit reset by the response's AC loading; at most N new pairs a round, the
+                 largest overloads. A violation is priced as the evaluator charges it.
   5. Stop:       nothing left to tighten, the objective no longer improving, or the round
                  limit.
 
@@ -2096,11 +2095,12 @@ OUTPUT: best, as solution1.txt and solution2.txt
 ```
 - **It can't score worse than S4,** whose answer is the first `best`.
 - **It's a heuristic:** no optimality guarantee, and a round may score worse than the last.
-- **Costs are weighed against contingency penalties** in both stages for overloads, by the
-  cuts' prices. A voltage target's price is only a setting, not what the evaluator charges.
+- **Costs are weighed against contingency penalties** for overloads, by the cuts' prices. A voltage target's price is only a setting, not what the evaluator charges.
 
 **Decisions** (decided with the maintainer, 2026-12-28):
-- [x] **The architecture.** Decided: the loop above. The alternatives were full copies of a few
+- [x] **The architecture.** Decided: the loop above. It first began with S5's DC SCOPF, for its
+      cuts, dropped with the maintainer after item 5's prototype, where the responses' own cuts
+      did as well. The alternatives were full copies of a few
       contingencies in the OPF, as GO-SNIP has them, and surrogates of their penalties, as LLNL
       has them. Copies need soft limits, on which MIPS converged in none of S3's 240 scenarios:
       they wait for goal 7.
@@ -2424,7 +2424,7 @@ OUTPUT: best, as solution1.txt and solution2.txt
           both ways and one within the tolerance on the hand-built network, and three rounds on
           Network 01's scenario 1, from 7.23e6 to 9.3e4 $/h and from 4 voltage fall-backs to
           none. All 20 mutations are caught, 3 of them only after tests were added.
-- [ ] **The loop,** `ac_scopf` (name settled in the item), and its parallel form, reporting each
+- [x] **The loop,** `ac_scopf` (name settled in the item), and its parallel form, reporting each
       round's objective, tightenings, cuts, sources and times. Its cuts are soft and in the
       generators' outputs, as decided, which `DcCheck` has to write. Its default options factor
       by the LDLᵀ with AMD, as decided, and the DC SCOPF's fall-back moves to AMD with them,
@@ -2471,7 +2471,7 @@ OUTPUT: best, as solution1.txt and solution2.txt
         - **Rounds:** Network 01 settles in 2 or 3, while 05's scenario 1 still gained in its
           fourth. A round can score worse and a later one better (07's scenario 5).
         - **Network 10's 6 failed responses** cost under 0.01 $/h together: nothing to fix.
-      - **Proposed design** (not yet decided with the maintainer):
+      - **Design:**
         - **`scopf::ac`,** `ac_scopf(evaluator, options)` and `par_ac_scopf` with `rayon`, laid
           out as `scopf::dc`'s screening. Both give the same answer, bit for bit.
         - **The algorithm** as S6 has it, but for stage 0: S4's answer is round 0 and the first
@@ -2493,7 +2493,7 @@ OUTPUT: best, as solution1.txt and solution2.txt
           0.1%. Item 6 settles the values.
       - **First step of the item:** an hour's look at why the OPFs fail, on Network 03's
         scenario 2 (its second round), since it bounds what the loop can reach there.
-      - **To decide with the maintainer:**
+      - **Decided with the maintainer (2026-12-28):**
         - **No DC start,** in place of stage 0 as decided. `dc_scopf` stays as it is, on its own.
         - **The failure rule:** drop the new cuts, retry once, then stop.
       - **Tests:** an output cut's value against the angle cut's at balanced points, both kinds
@@ -2504,9 +2504,61 @@ OUTPUT: best, as solution1.txt and solution2.txt
         S4's answer. Then mutations.
       - **Bar:** the last column reproduced within 1% on Networks 01, 05, 07 and 10, never
         worse than S4's answer on any scenario tried, and every solution feasible.
+      - **The OPF failures, looked into (2026-12-28):** on Network 03's scenario 2 MIPS
+        nears the optimum, then its steps shrink to nothing. Over six of the network's failing
+        OPFs, no setting of its step bound, centering, starting slacks, scaling or step control
+        solved more than two, nor did LU or the matched ordering. What cured them is the
+        **inertia correction in the fall-back** (`inertia_correction`, LDLᵀ only). Over the
+        network's 10 scenarios, 5 rounds each:
+
+        | Fall-back | Failed OPFs | Loops ended by one | Sum of the bests ($/h) |
+        |---|---|---|---|
+        | As it was | 8 | 2 | 2.725e5 |
+        | Adaptive filter line search | 5 | 0 | 2.666e5 |
+        | Monotone filter line search | 6 | 3 | 2.834e5 |
+        | Inertia correction | 0 | 0 | 2.586e5 |
+
+        - **As the first solver** the corrected predictor-corrector also failed on none there,
+          but failed on Network 05's scenario 5, so MIPS stays first.
+        - **On Network 05's scenario 5** the fall-back is still slow, 17 to 25 s an OPF, but no
+          longer fails: its third round keeps the 50 cuts it dropped without the correction,
+          7.80e5 against 8.69e5 $/h.
+      - **Done (2026-12-28),** as designed, with these settled while building it:
+        - **`AcScopfOptions`' fall-back** corrects its inertia, as above.
+        - **A cut's reset limit counts as tightening** if it falls by more than the 0.1 MVA while
+          its branch is still overloaded, so the loop goes on with no new pair to cut.
+        - **A pair that can't be cut** (nobody to make up the lost output) doesn't use one of the
+          round's 50 places.
+        - **Round 0's voltage excesses** set no targets, unless the margin is 0: the margin may be
+          all they need.
+        - **`stall_rounds`,** the two rounds, is an option too, for item 6.
+        - **The DC SCOPF's fall-back** orders by AMD; S5's data tests pass unchanged.
+      - **The bar, met but for one scenario** (default options, 10 rounds at most, but 5 on
+        Network 05 and 4 on Network 10). Every solution is feasible and better than S4's:
+
+        | Scenario | Prototype | Loop | Best round | Stop |
+        |---|---|---|---|---|
+        | 01, 1 | 3.27e4 | 3.27e4 | 2 | nothing to tighten |
+        | 01, 5 | 3.86e4 | 3.86e4 | 3 | nothing to tighten |
+        | 03, 1 | 2.55e4 | 2.48e4 | 9 | nothing to tighten |
+        | 03, 5 | 2.43e4 | 2.68e4 | 1 | not improving |
+        | 05, 1 | 4.46e5 | 4.46e5 | 4 | round limit |
+        | 07, 1 | 5.94e4 | 5.93e4 | 7 | not improving |
+        | 07, 5 | 7.04e4 | 7.42e4 | 2 | not improving |
+        | 10, 1 | 6.56e5 | 6.56e5 | 3 | round limit |
+
+        - **The miss, 5% on Network 07's scenario 5,** is the two-round stop: its next four rounds
+          leave a response discarded for a voltage, 1.5e5 $/h, and with the stop off it reaches
+          6.82e4 in round 9. Network 03's scenario 5, not in the bar, reaches 2.45e4 likewise.
+          Item 6 weighs the rounds against the time.
+      - **Tests:** `scopf_ac_test.rs` (14, on the hand-built ring, and data-gated on Networks 01
+        and 03), 4 in `ac.rs`, and the output cuts against the angle cuts in
+        `scopf_dc_check_test.rs`. All 36 mutations that change anything are caught, 2 of them
+        only after tests were added.
 - [ ] **Trials for the defaults,** on every network and more than one scenario each, reported to
       the maintainer before they're fixed: the soft cuts against the band; the margin; `N`; the
-      round limit; what counts as no longer improving; and how many rounds pay for themselves.
+      round limit; what counts as no longer improving (item 5's two rounds stop Networks 03 and
+      07 early); and how many rounds pay for themselves.
 - [ ] **The survey's bar,** written with the maintainer before it runs. Proposed hard items:
       every solution feasible, and none scoring worse than S4's.
 - [ ] **The survey:** the 240 scenarios scored by S2's evaluator, recorded in
