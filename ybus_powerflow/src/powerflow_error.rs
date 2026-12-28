@@ -214,12 +214,15 @@ pub enum PowerflowError {
         /// What is wrong with it.
         reason: &'static str,
     },
-    /// A [`LinearConstraint`](crate::opf::dc::LinearConstraint) of the DC OPF's can't be used:
-    /// no terms, a coefficient that isn't finite, bounds no value meets, or a term on a
-    /// variable the OPF doesn't choose (an isolated bus's angle, or the output of a generator
-    /// that's out of service or at an isolated bus).
+    /// A [`LinearConstraint`](crate::opf::LinearConstraint) of an OPF's can't be used: no
+    /// terms, a coefficient that isn't finite, bounds no value meets, or a term on a variable
+    /// the OPF doesn't choose (an isolated bus's voltage, the output of a generator that's out
+    /// of service or at an isolated bus, or in the DC OPF, a voltage magnitude or a reactive
+    /// output).
     InvalidConstraint {
-        /// The constraint's index in [`DcOpfOptions::constraints`](crate::opf::dc::DcOpfOptions).
+        /// The constraint's index in the options' `constraints`
+        /// ([`AcOpfOptions`](crate::opf::ac::AcOpfOptions::constraints),
+        /// [`DcOpfOptions`](crate::opf::dc::DcOpfOptions::constraints)).
         constraint: usize,
         /// What is wrong with it.
         reason: &'static str,
@@ -418,7 +421,7 @@ impl fmt::Display for PowerflowError {
                 write!(f, "invalid soft limit penalty: {reason}")
             }
             PowerflowError::InvalidConstraint { constraint, reason } => {
-                write!(f, "invalid DC OPF constraint {constraint}: {reason}")
+                write!(f, "invalid OPF constraint {constraint}: {reason}")
             }
             PowerflowError::InvalidCut {
                 contingency,

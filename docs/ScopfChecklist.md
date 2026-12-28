@@ -2247,9 +2247,9 @@ OUTPUT: best, as solution1.txt and solution2.txt
           own; a base that doesn't cover the network (another reference, an isolated bus, a
           branch it lacks or has elsewhere) left unused; and pivots chosen again. In
           `scopf_response_test.rs`, an outage that moves the reference bus. All 11 mutations caught.
-- [ ] **Constraints of the caller's in the AC OPF:** S5's `LinearConstraint` in `AcOpfOptions`.
-      What their variables are (outputs and angles, or voltages too) is settled in the item,
-      and whether soft rows are refused. With none, MIPS stays MATPOWER's bit for bit.
+- [x] **Constraints of the caller's in the AC OPF:** S5's `LinearConstraint` in `AcOpfOptions`,
+      on outputs, angles and voltage magnitudes, hard or soft. With none, MIPS stays
+      MATPOWER's bit for bit.
       - **Measured first (2026-12-28),** by a throwaway prototype on the first bundle's Offline
         networks, with a 0.01 p.u. voltage margin. Each round solves the AC OPF with S5's DC
         cuts as rows, answers every contingency, and shifts each cut's bound by the gap between
@@ -2286,7 +2286,7 @@ OUTPUT: best, as solution1.txt and solution2.txt
         - **What the outputs cost:** a row has a term per generator, so the OPF with soft rows
           takes 8.8 s against 0.7 s on Network 05, and 10 to 15 s against 2.7 s on Network 10,
           with other runs beside it. A round's responses on Network 10 take 21 s.
-      - **Proposed design** (not yet decided with the maintainer):
+      - **Design:**
         - **One `LinearConstraint` for both OPFs,** moved from `opf::dc` to `opf`, its variable
           `DcVariable` renamed `OpfVariable` with `Va`, `Vm`, `Pg` and `Qg`. The DC OPF refuses
           the last two as `InvalidConstraint`. Both are S5's and unreleased, so nothing
@@ -2303,7 +2303,7 @@ OUTPUT: best, as solution1.txt and solution2.txt
           `mu_constraint_upper` and `constraint_violation`, and `penalty` includes theirs.
         - **Not in this item:** writing the cuts. The loop's item gets them in outputs, from
           `DcCheck`.
-      - **To decide with the maintainer:**
+      - **To decide with the maintainer,** before the loop's item, which they affect:
         - **Soft cuts in the loop,** not the hard ones decided for S6. Each is then priced in
           the AC OPF itself, so the DC SCOPF's paid overload no longer loosens it.
         - **Cuts in outputs** rather than angles.
@@ -2316,6 +2316,19 @@ OUTPUT: best, as solution1.txt and solution2.txt
       - **Left for later,** if the OPF's time matters in the loop: output rows are dense, and
         one extra set of DC angles, tied to the outputs by the DC balance, would make them
         sparse with the same values.
+      - **Done (2026-12-28),** as designed: `opf/constraints.rs` holds the rows' checks and
+        scaling for both OPFs.
+        - **Unchanged without rows,** bit for bit against the commit before: the AC OPF on 43
+          MATPOWER cases, and on the 29 smaller of them also by `mehrotra()` and with soft
+          limits. So is the DC OPF, on the 43 without rows and on 40 with two, one of them soft.
+        - **Tests:** `ac_opf_constraints_test.rs`, on case30. Solved to 1e-10, a cap on a real
+          output, a reactive one, a magnitude and an angle difference match the case's own limit:
+          outputs within 1.1e-5 MW or MVAr, objectives within 3.6e-11, multipliers within
+          3.5e-8. An equality over every kind of variable, its multiplier against the
+          objective's slope; soft rows either way and in blocks, beside the soft limits; both
+          solvers and both factorizations; the refusals; a kept model; and a warm start into one
+          more row. A unit test holds the rows before the ties. All 21 mutations are caught, 3
+          of them only after the tests were strengthened.
 - [ ] **Voltage tightening:** the uniform margin, and each bus's excess from the responses, the
       discarded ones included. Capped so that `vmin'` stays below `vmax'`. The instance and the
       evaluator keep the true bounds.

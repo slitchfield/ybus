@@ -9,7 +9,8 @@ use ybus_ipm::solution::Status;
 use super::{ContingencyCheck, DcCheck, PostOutage};
 use crate::dc::{DcOptions, PtdfSlack};
 use crate::opf::ac::{Penalty, SoftLimits};
-use crate::opf::dc::{DcOpfModel, DcOpfOptions, DcOpfSolution, DcVariable, LinearConstraint};
+use crate::opf::dc::{DcOpfModel, DcOpfOptions, DcOpfSolution};
+use crate::opf::{LinearConstraint, OpfVariable};
 use crate::opf::{OpfSolver, OpfStart};
 use crate::powerflow_error::PowerflowError;
 use crate::scopf::evaluation::{base_case_soft_limits, contingency_flow_penalty, Evaluator};
@@ -376,12 +377,11 @@ fn priced(penalty: &Penalty, v: f64) -> f64 {
 /// A cut's flow (MW) at the angles `va_deg` and outputs `pg_mw`: its terms' value plus the
 /// constant its bounds carry, `rating − upper`
 fn cut_flow(cut: &LinearConstraint, rating_mw: f64, va_deg: &[f64], pg_mw: &[f64]) -> f64 {
-    let value: f64 = (cut.terms.iter())
-        .map(|&(variable, a)| match variable {
-            DcVariable::Va(i) => a * va_deg[i],
-            DcVariable::Pg(k) => a * pg_mw[k],
-        })
-        .sum();
+    let value = cut.value(|variable| match variable {
+        OpfVariable::Va(i) => va_deg[i],
+        OpfVariable::Pg(k) => pg_mw[k],
+        OpfVariable::Vm(_) | OpfVariable::Qg(_) => unreachable!("a DC cut has none"),
+    });
     value + rating_mw - cut.upper
 }
 

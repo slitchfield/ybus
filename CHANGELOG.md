@@ -180,8 +180,8 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   builds for the default, and a solve with options that choose otherwise is refused with
   `PowerflowError::OptionsMismatch`.
 - **Constraints of the caller's in the DC OPF, `constraints` in `DcOpfOptions`** (goal 3,
-  phase S5): `LinearConstraint`s, `lower ≤ Σ coefficient·variable ≤ upper` over the angles
-  and outputs (`DcVariable::Va` and `Pg`, by case row), as MATPOWER's `mpc.A`, `mpc.l` and
+  phase S5): `opf::LinearConstraint`s, `lower ≤ Σ coefficient·variable ≤ upper` over the angles
+  and outputs (`OpfVariable::Va` and `Pg`, by case row), as MATPOWER's `mpc.A`, `mpc.l` and
   `mpc.u`, but in the case's units, degrees and MW. Each is hard, or soft with a `Penalty`
   priced above its upper bound and below its lower, as the soft limits are. `DcOpfSolution`
   reports each one's `constraint_value`, its bounds' multipliers (`mu_constraint_lower` and
@@ -191,6 +191,12 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   terms, a coefficient that isn't finite, bounds no value meets, or a term on a variable the
   OPF doesn't choose (an isolated bus's angle, or a generator that's out of service or at an
   isolated bus).
+- **Constraints of the caller's in the AC OPF, `constraints` in `AcOpfOptions`** (goal 3,
+  phase S6): the same `LinearConstraint`s, hard or soft, on the voltage magnitudes and reactive
+  outputs too (`OpfVariable::Vm`, in p.u., and `Qg`), which the DC OPF refuses as
+  `InvalidConstraint`. `AcOpfSolution` reports them as `DcOpfSolution` does, and a kept
+  `AcOpfModel` is built for their number and each one's blocks. With none, the default, every
+  case solves exactly as before.
 - **The DC contingency check, `scopf::dc::DcCheck`** (goal 3, phase S5): for a base case DC
   point, the OPF's angles and outputs, each contingency's post-outage DC flows and their
   overloads against the contingency ratings (RATE_C): its worst branch, how many branches are

@@ -8,6 +8,7 @@
 //! - [`ac`]: the AC optimal power flow ([`ac::ac_opf`]), as `runopf` computes it with MIPS.
 //!   Its switched shunts, which MATPOWER's format doesn't have, are variables by default
 //!   ([`SwitchedShunts`]).
+//! - [`LinearConstraint`]: linear constraints of the caller's, for either OPF.
 //! - [`ties`]: identical generators, whose outputs the OPF ties equal by default
 //!   ([`IdenticalGenerators`]), its one departure from MATPOWER's problem on MATPOWER's cases,
 //!   and the tie analysis of a failed solve.
@@ -26,6 +27,7 @@
 
 pub mod ac;
 pub mod batch;
+mod constraints;
 pub mod cost;
 pub mod dc;
 // The derivatives of AC power injections and branch flows that the AC OPF uses, as MATPOWER
@@ -50,6 +52,7 @@ pub use ybus_ipm::start::WarmStart;
 use ybus_sparse::compressed_matrix::CsrMatrix;
 
 pub use self::ac::{Penalty, PenaltyBlock, SoftLimits, SwitchedShunts};
+pub use self::constraints::{LinearConstraint, OpfVariable};
 pub use self::ties::IdenticalGenerators;
 use self::ties::Tie;
 use crate::case::{BusType, Case};
@@ -162,7 +165,7 @@ pub(crate) enum Key {
     /// A DC soft flow limit's slack: block `j` of a branch's overload above its rating (`true`)
     /// or below its negative
     DirectedFlowSlack(usize, bool, usize),
-    /// A DC OPF constraint of the caller's, by its index in `DcOpfOptions::constraints`, and
+    /// A constraint of the caller's, by its index in the options' `constraints`, and
     /// block `j` of its slack above its upper bound (`true`) or below its lower
     Constraint(usize),
     ConstraintSlack(usize, bool, usize),

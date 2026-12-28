@@ -54,7 +54,7 @@ pub use screening::{
 use super::evaluation::{Evaluator, Participant};
 use crate::dc::{DcModel, DcOptions};
 use crate::dc::{DcSensitivity, PtdfSlack};
-use crate::opf::dc::{DcVariable, LinearConstraint};
+use crate::opf::{LinearConstraint, OpfVariable};
 use crate::powerflow_error::PowerflowError;
 
 /// How far a generator outage's participants may fall short of making up its lost output
@@ -388,8 +388,8 @@ impl DcCheck {
         }
         let rating = self.ratings_mw[branch];
         let terms = (flow.angles.into_iter())
-            .map(|(bus, a)| (DcVariable::Va(bus), a))
-            .chain((flow.outputs.into_iter()).map(|(generator, a)| (DcVariable::Pg(generator), a)))
+            .map(|(bus, a)| (OpfVariable::Va(bus), a))
+            .chain((flow.outputs.into_iter()).map(|(generator, a)| (OpfVariable::Pg(generator), a)))
             .filter(|&(_, a)| a != 0.0);
         Ok(LinearConstraint::new(
             terms,

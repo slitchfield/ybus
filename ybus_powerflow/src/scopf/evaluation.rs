@@ -78,7 +78,7 @@ pub fn base_case_soft_limits() -> SoftLimits {
 
 /// The price of one contingency's flow over a branch's rating, for a cut
 /// ([`DcCheck::cut`](super::dc::DcCheck::cut)) made soft with
-/// [`LinearConstraint::soft`](crate::opf::dc::LinearConstraint::soft): Table 50's blocks
+/// [`LinearConstraint::soft`](crate::opf::LinearConstraint::soft): Table 50's blocks
 /// ([`PENALTY_BLOCKS_MVA`], then unbounded, at [`PENALTY_PRICES`]) weighted by
 /// `(1 − δ)/max(1, K)` ([`BASE_CASE_WEIGHT`]), as one of `contingencies` (`K`) contingencies'
 /// penalty enters the objective. The evaluator prices a branch once, on the larger of its

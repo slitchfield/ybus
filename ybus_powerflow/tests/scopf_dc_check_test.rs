@@ -14,9 +14,8 @@ use ybus_powerflow::case::go::GoInstance;
 use ybus_powerflow::case::Case;
 use ybus_powerflow::dc::{dc_power_flow, DcModel, DcOptions};
 use ybus_powerflow::opf::ac::SoftLimits;
-use ybus_powerflow::opf::dc::{
-    dc_opf, dc_opf_with_options, DcOpfOptions, DcVariable, LinearConstraint,
-};
+use ybus_powerflow::opf::dc::{dc_opf, dc_opf_with_options, DcOpfOptions};
+use ybus_powerflow::opf::{LinearConstraint, OpfVariable};
 use ybus_powerflow::scopf::dc::{ContingencyCheck, DcCheck, PostOutage, Unchecked};
 use ybus_powerflow::scopf::evaluation::{
     contingency_flow_penalty, Evaluator, BASE_CASE_WEIGHT, PENALTY_BLOCKS_MVA, PENALTY_PRICES,
@@ -28,8 +27,9 @@ use ybus_powerflow::PowerflowError;
 fn cut_flow(cut: &LinearConstraint, rating: f64, va_deg: &[f64], pg_mw: &[f64]) -> f64 {
     let value: f64 = (cut.terms.iter())
         .map(|&(variable, a)| match variable {
-            DcVariable::Va(i) => a * va_deg[i],
-            DcVariable::Pg(k) => a * pg_mw[k],
+            OpfVariable::Va(i) => a * va_deg[i],
+            OpfVariable::Pg(k) => a * pg_mw[k],
+            _ => unreachable!("a DC cut has only angles and real outputs"),
         })
         .sum();
     value + rating - cut.upper
