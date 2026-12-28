@@ -165,6 +165,25 @@ fn the_largest_overloads_are_cut_first_and_the_loop_stops_at_its_round_limit() {
 }
 
 #[test]
+fn small_moves_of_a_limit_don_t_keep_the_loop_going_when_an_overload_can_t_be_avoided() {
+    // At 220 MW bus 2's generator is at its 150 MW and the import still too much for either
+    //   branch alone. The cuts' limits go on moving with the responses, by less than the 1 MVA
+    let instance = loaded_ring("ac_scopf_unavoidable", 220.0);
+    let evaluator = Evaluator::new(&instance).unwrap();
+    let mut options = AcScopfOptions::default();
+    options.overload_mva = 1.0;
+    let solution = ac_scopf(&evaluator, &options).unwrap();
+    check_answer(&evaluator, &solution);
+    assert_eq!(solution.stop, AcScopfStop::NothingToTighten);
+    let rounds: Vec<_> = solution.rounds.iter().map(cuts).collect();
+    assert_eq!(rounds, [(0, 2, 0, 0), (2, 0, 1, 0), (2, 0, 0, 0)]);
+    let over = solution.evaluation.contingencies[LINE_1_2]
+        .violations
+        .max_soft();
+    assert!(100.0 * over > 5.0, "{over}");
+}
+
+#[test]
 fn the_opf_gets_only_the_cuts_near_their_limits() {
     let instance = loaded_ring("ac_scopf_near", 150.0);
     let evaluator = Evaluator::new(&instance).unwrap();
@@ -212,12 +231,14 @@ fn an_opf_that_fails_with_the_new_cuts_is_solved_without_them() {
     let evaluator = Evaluator::new(&instance).unwrap();
     let solution = ac_scopf(&evaluator, &at_most(13)).unwrap();
     check_answer(&evaluator, &solution);
-    // Without them round 1 is only the margin's, a little worse, and so is round 2: the loop
-    //   gives up, and round 0 is the best
+    // Without them round 1 is only the margin's, a little worse, and so are the next four: after
+    //   the five the loop gives up, and round 0 is the best
     assert_eq!(solution.stop, AcScopfStop::NotImproving);
     assert_eq!(solution.best_round, 0);
     let rounds: Vec<_> = solution.rounds.iter().map(cuts).collect();
-    assert_eq!(rounds, [(0, 2, 0, 0), (0, 2, 0, 2), (0, 2, 0, 2)]);
+    assert_eq!(rounds.len(), 6);
+    assert_eq!(rounds[0], (0, 2, 0, 0));
+    assert!(rounds[1..].iter().all(|r| *r == (0, 2, 0, 2)), "{rounds:?}");
     assert!(solution.rounds[1].objective > solution.rounds[0].objective);
     let mut options = at_most(13);
     options.stall_rounds = 1;
@@ -334,6 +355,21 @@ fn the_default_opf_factors_by_the_ldlt_with_amd_and_corrects_its_fall_back_s_ine
 }
 
 #[test]
+fn the_defaults_are_those_the_trials_settled() {
+    // Item 6 of S6 in docs/ScopfChecklist.md
+    let o = AcScopfOptions::default();
+    assert_eq!(
+        (o.stall_rounds, o.max_rounds, o.min_improvement),
+        (5, 16, 1e-3)
+    );
+    assert_eq!((o.voltage_margin_pu, o.voltage_price), (0.005, 1e5));
+    assert_eq!(
+        (o.cuts_per_round, o.overload_mva, o.near_limit),
+        (50, 0.1, 0.1)
+    );
+}
+
+#[test]
 fn bad_settings_are_refused() {
     let instance = loaded_ring("ac_scopf_settings", 100.0);
     let evaluator = Evaluator::new(&instance).unwrap();
@@ -404,31 +440,4 @@ fn network_03_s_answer_costs_no_more_to_run_than_the_first() {
     assert!(solution.evaluation.objective < 2.575e4);
     assert!((solution.evaluation.cost - solution.rounds[0].cost).abs() < 10.0);
     assert!(solution.rounds.iter().all(|round| round.cuts_dropped == 0));
-}
-
-#[test]
-fn remaking_the_cuts_changes_generator_outages_alone() {
-    // The ring's cuts are its branch outages': nothing to remake
-    let instance = loaded_ring("ac_scopf_remade", 150.0);
-    let evaluator = Evaluator::new(&instance).unwrap();
-    let mut options = AcScopfOptions::default();
-    options.remake_generator_cuts = true;
-    let remade = ac_scopf(&evaluator, &options).unwrap();
-    let kept = ac_scopf(&evaluator, &AcScopfOptions::default()).unwrap();
-    assert_eq!(remade.solution, kept.solution);
-    assert_eq!(remade.rounds.len(), kept.rounds.len());
-    // Network 03's first scenario cuts generator outages too
-    let Some(instance) = scenario_1("Network_03O-10") else {
-        return;
-    };
-    let evaluator = Evaluator::new(&instance).unwrap();
-    options.max_rounds = 4;
-    let remade = ac_scopf(&evaluator, &options).unwrap();
-    check_answer(&evaluator, &remade);
-    options.remake_generator_cuts = false;
-    let kept = ac_scopf(&evaluator, &options).unwrap();
-    // Round 1's are the first cuts, the same either way; round 2's are the first remade
-    let objective = |s: &AcScopfSolution, round: usize| s.rounds[round].objective;
-    assert_eq!(objective(&remade, 1), objective(&kept, 1));
-    assert_ne!(objective(&remade, 2), objective(&kept, 2));
 }

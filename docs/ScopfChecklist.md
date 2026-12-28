@@ -2555,7 +2555,7 @@ OUTPUT: best, as solution1.txt and solution2.txt
         and 03), 4 in `ac.rs`, and the output cuts against the angle cuts in
         `scopf_dc_check_test.rs`. All 36 mutations that change anything are caught, 2 of them
         only after tests were added.
-- [ ] **Trials for the defaults,** on every network and more than one scenario each, reported to
+- [x] **Trials for the defaults,** on every network and more than one scenario each, reported to
       the maintainer before they're fixed: the soft cuts against the band; the margin; `N`; the
       round limit; what counts as no longer improving (item 5's two rounds stop Networks 03 and
       07 early); and how many rounds pay for themselves.
@@ -2622,6 +2622,95 @@ OUTPUT: best, as solution1.txt and solution2.txt
           to 38 s a round there, beside other runs). The defaults are those that score best
           within it.
         - **The band is dropped** for now, with no more trials, on the figures above.
+      - **Stage 1, the rounds (2026-12-28).** Each rule's answer over the same run's best in 16
+        rounds, the 20 scenarios by network, and 16 fresh ones of Networks 03 and 07 (below):
+
+        | Stop after | 01 | 03 | 05 | 07 | 10 | Mean | Worst | Fresh | Time, all 20 |
+        |---|---|---|---|---|---|---|---|---|---|
+        | 2, 10 at most (item 5's) | 0 | 1.8% | 36% | 2.1% | 27% | 12.5% | 107% | 2.9% | 1,192 s |
+        | 3, 16 at most | 0 | 1.6% | 36% | 2.0% | 6.1% | 8.4% | 86% | 2.6% | 1,351 s |
+        | 4, 16 at most | 0 | 1.1% | 0 | 2.0% | 0 | 0.6% | 8.2% | 1.2% | 1,849 s |
+        | **5, 16 at most** | 0 | 1.1% | 0 | 0 | 0 | 0.2% | 4.3% | 0.2% | 1,900 s |
+        | 6, 16 at most | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1,923 s |
+        | 5, 10 at most | 0 | 1.6% | 0 | 1.8% | 6.1% | 1.9% | 27% | 2.1% | 1,741 s |
+
+        - **Networks 05 and 10** go several rounds with no gain, then drop as a last discarded
+          response is mended. Two rounds stop on such a plateau.
+        - **An improvement of 1%** in place of 0.1% gives 0.6% at five rounds.
+        - **Against time,** every scenario cut off at a limit: 79% over at 30 s, 47% at 60, 13% at
+          120, 8.6% at 180, 3.6% at 240 and 0 at 300. Networks 01 and 03 take seconds in all, and
+          07 is within 4% by 15 s.
+        - **The slowest scenario** took 443 s, Network 05's (05O-010, 4), in 11 rounds of up to
+          76 s. The loop has no time limit, so one that ran all 16 such rounds would pass the 10
+          minutes: the survey is to show whether any does. Peak memory is 4.1 GiB.
+        - **Two runs ended on a failed OPF:** Network 07's (07O-020, 13) in round 7, after four
+          rounds adrift from round 2's best, 8% over the lowest found, and Network 05's (05R-10,
+          4) in round 8, its best round 7's.
+      - **Stage 2, one setting at a time (2026-12-28),** on 16 of the 20, all but the four slowest,
+        since the runs were cheaper than planned. Over the lowest any trial found, 16 rounds with
+        no stop. Network 05 is at 0 in every one:
+
+        | Setting | 01 | 03 | 07 | 10 | Mean |
+        |---|---|---|---|---|---|
+        | As it is | 0.1% | 3.2% | 2.8% | 0 | 1.2% |
+        | The noise: `N` 49, 51, overload 0.101 | 0.1% | 2.7–3.9% | 2.8–3.4% | 0 | 1.2–1.4% |
+        | Near limit 30% | 0.1% | 1.1% | 1.6% | 0 | 0.6% |
+        | Margin 0.01 | 0.2% | 1.6% | 1.7% | 0.1% | 0.7% |
+        | `N` 100 | 0.1% | 2.9% | 1.4% | 0 | 0.9% |
+        | `N` 20 | 0.1% | 2.7% | 1.8% | 0 | 0.9% |
+        | Near limit 5% | 0.1% | 3.8% | 2.5% | 0 | 1.3% |
+        | Price 1e6 | 0.1% | 3.2% | 3.6% | 0 | 1.4% |
+        | Remade generator cuts | 0.6% | 2.1% | 4.5% | 0 | 1.4% |
+        | Overload 1 MVA | 1.2% | 2.5% | 3.4% | 0 | 1.4% |
+        | Margin 0.002 | 0.1% | 2.7% | 7.8% | 0 | 2.1% |
+        | Price 1e4 | 0.1% | 3.2% | 2.8% | 137% | 20% |
+
+        `N` 20 and 100 gain alike, so chance moves the mean by more than the noise runs show.
+      - **The gains on fresh scenarios (2026-12-28),** added since those above were picked on the
+        scenarios that score them: 16 more of Networks 03 and 07, eight each, where the settings
+        differ. None gains more than chance, so none is changed:
+
+        | Setting | 03 | 07 | Both | Better, worse (by 0.2%) |
+        |---|---|---|---|---|
+        | As it is | 2.7% | 0.3% | 1.5% | |
+        | Near limit 30% | 2.3% | 0.7% | 1.5% | 5, 6 |
+        | Near limit 100% | 2.0% | 0.7% | 1.4% | 7, 5 |
+        | Margin 0.01 | 1.1% | 0.6% | 0.8% | 7, 5 |
+        | `N` 100 | 4.2% | 1.0% | 2.6% | 2, 10 |
+        | Near limit 30%, margin 0.01 | 1.2% | 0.7% | 0.9% | 7, 6 |
+        | Near limit 30%, `N` 100 | 3.0% | 1.4% | 2.2% | 6, 9 |
+        | All three | 1.1% | 1.3% | 1.2% | 7, 7 |
+
+        The margin of 0.01 comes nearest, 0.65% ± 0.52% (one standard error) better, but 0.4%
+        ± 0.8% worse once the loop stops after five rounds.
+      - **Stage 3 wasn't run:** with no setting changed there's nothing to try together.
+      - **Decided with the maintainer (2026-12-28):** the loop stops after **5 rounds without a
+        0.1% improvement, 16 at most,** the other settings stay as they were, and the remade
+        generator cuts come out of the code.
+      - **Done (2026-12-28).** The defaults, run as they are:
+        - **The trials' 16 scenarios** give the replay's rounds exactly.
+        - **Item 5's scenarios** meet its bar, Network 07's scenario 5 included, which had missed
+          it. All 26 solutions are feasible and better than S4's:
+
+          | Scenario | Item 5 | Now | Best round | Rounds |
+          |---|---|---|---|---|
+          | 01, 1 | 3.27e4 | 3.27e4 | 2 | 5 |
+          | 01, 5 | 3.86e4 | 3.86e4 | 3 | 4 |
+          | 03, 1 | 2.48e4 | 2.48e4 | 9 | 10 |
+          | 03, 5 | 2.68e4 | 2.28e4 | 11 | 16 |
+          | 05, 1 | 4.46e5 | 4.42e5 | 5 | 6 |
+          | 05, 5 | | 4.12e5 | 10 | 11 |
+          | 07, 1 | 5.93e4 | 5.93e4 | 10 | 11 |
+          | 07, 5 | 7.42e4 | 6.68e4 | 10 | 16 |
+          | 10, 1 | 6.56e5 | 5.72e5 | 8 | 9 |
+          | 10, 5 | | 1.51e6 | 5 | 11 |
+
+        - **The time,** for the three slowest, alone on the machine: Network 05's scenario 5 in
+          240 s, and Network 10's 1 in 236 s and 5 in 424 s, its memory 5.4 GiB. Beside four other
+          runs they took 712 to 918 s, so the survey's times need the large networks run alone.
+        - **Tests:** the defaults, the five stalled rounds, and limits that move by less than
+          `overload_mva` where an overload can't be avoided, a gap item 5's mutations had left. All
+          8 mutations of the stopping rule and what counts as tightening are caught.
 - [ ] **The survey's bar,** written with the maintainer before it runs. Proposed hard items:
       every solution feasible, and none scoring worse than S4's.
 - [ ] **The survey:** the 240 scenarios scored by S2's evaluator, recorded in

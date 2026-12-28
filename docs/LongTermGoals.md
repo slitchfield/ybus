@@ -112,9 +112,10 @@ solve it, answer every contingency by S4's responses, tighten the voltages and a
 flow cuts that the responses show are needed, and solve again, keeping the best-scoring round.
 The cuts are soft, priced as the evaluator charges an overload, and in the generators' outputs.
 Contingencies inside the OPF wait for goal 7, since they need soft limits. The loop is built
-(`scopf::ac`): on the scenarios tried it takes S4's objective from between 3.6e4 and 1.9e7 $/h to
-within a third of the generation cost, but for Network 05's fifth, twice its cost. The trials for
-its defaults and the survey are next.
+(`scopf::ac`): on each network's first and fifth Offline scenarios it takes S4's objective from
+between 3.6e4 and 6.1e7 $/h to within 12% of the generation cost, but for Network 10's fifth, 2.7
+times its cost. Trials set when it stops, after 5 rounds without an improvement and 16 at most,
+and changed no other setting. The survey is next.
 
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 

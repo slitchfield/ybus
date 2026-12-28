@@ -64,7 +64,6 @@ fn set(options: &mut AcScopfOptions, setting: &str) -> Result<(), String> {
         "cuts_per_round" => options.cuts_per_round = parsed(setting, value)?,
         "overload_mva" => options.overload_mva = parsed(setting, value)?,
         "near_limit" => options.near_limit = parsed(setting, value)?,
-        "remake_generator_cuts" => options.remake_generator_cuts = parsed(setting, value)?,
         "max_rounds" => options.max_rounds = parsed(setting, value)?,
         "min_improvement" => options.min_improvement = parsed(setting, value)?,
         "stall_rounds" => options.stall_rounds = parsed(setting, value)?,

@@ -213,7 +213,9 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   `AcScopfStop` says. A round whose OPF fails is tried once without its new cuts. Its OPFs
   factor by the pivoted LDLᵀ with AMD, the fall-back correcting its inertia. On GO Network 01's
   first scenario the objective falls from 10.2 million to 32.7 thousand $/h, and on Network
-  10's from 19.0 million to 656 thousand.
+  10's from 19.0 million to 572 thousand.
+  - It stops after 5 rounds without a 0.1% improvement, 16 at most, as trials on Challenge 1's
+    five networks settled (`docs/ScopfChecklist.md`).
   - The `ac_scopf` example, and `scripts/benchmark-scopf.sh`'s `YBUS_BENCH_AC=1` mode, which
     runs it at any settings.
 - **`DcCheck::output_cuts`** (goal 3, phase S6): the DC contingency cuts written on the
