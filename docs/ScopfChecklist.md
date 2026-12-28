@@ -2111,6 +2111,25 @@ OUTPUT: best, as solution1.txt and solution2.txt
       kind, 30% of its penalty and nearly all that's left with the band.
 - [x] **The KKT systems' size.** Decided: nothing new is needed, since each OPF is about the
       base case's size. Goal 6's structure waits for a model with contingencies inside.
+- [x] **The KKT factorization.** Decided: the SCOPF's OPFs, AC and DC, factor by the LDLᵀ
+      ordered by AMD, by default. `ac_opf` and `dc_opf` on their own keep LU with COLAMD,
+      MATPOWER's results bit for bit.
+      - **DC:** `DcScopfOptions`' MIPS already does (S5). Its fall-back, the predictor-corrector,
+        orders by the matched ordering, and moves to AMD.
+      - **AC:** the loop's MIPS moves from LU. Its fall-back already uses the LDLᵀ and AMD.
+      - **Measured first** (i7-14700K, one solve each, six at a time): the AC OPF by both, on
+        14 scenarios of the first bundle's Offline networks, with and without a 0.01 p.u.
+        voltage margin. All 28 pairs end alike, with the same iterations and fall-backs, the
+        objectives within 5.5e-12 relative. One pair, Network 05's scenario 7 with the
+        margin, fails both ways. No cuts were in these solves. Where MIPS itself converged:
+
+        | Network | LU | LDLᵀ | Faster |
+        |---|---|---|---|
+        | 01 | 0.14–0.19 s | 0.06–0.08 s | 2.1–2.4× |
+        | 03 | 0.20–0.24 s | 0.11–0.13 s | 1.7–2.2× |
+        | 05 | 3.3–4.4 s | 0.75–1.03 s | 3.9–4.7× |
+        | 07 | 2.9–3.3 s | 0.54–0.61 s | 5.1–5.5× |
+        | 10 | 16.4–21.0 s | 2.1–2.6 s | 7.2–8.7× |
 
 **The items:**
 - [x] **Responses S4 left failing:** every participant held at its limit, the leftover imbalance
@@ -2160,6 +2179,8 @@ OUTPUT: best, as solution1.txt and solution2.txt
       - **DC cuts on AC flows:** a cut ignores losses and reactive flow. The likely fix is to
         shift its limit by the gap between the AC response's flow and the cut's value.
       - **How much of a tightening is undone** when the OPF fails.
+      - **Its default options** factor by the LDLᵀ with AMD, as decided, and the DC SCOPF's
+        fall-back moves to AMD with them, S5's data tests rerun.
 - [ ] **Trials for the defaults,** on every network and more than one scenario each, reported to
       the maintainer before they're fixed: hard cuts against the band; the margin; `N`; the
       round limit; what counts as no longer improving; and how many rounds pay for themselves.
