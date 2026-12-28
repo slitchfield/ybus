@@ -2106,6 +2106,8 @@ OUTPUT: best, as solution1.txt and solution2.txt
 - [x] **Overloads.** Decided: S5's cuts in the AC OPF, hard, loosened by the overload the DC
       SCOPF paid for. **Untested,** so item 6 tries them against the probe's band around the DC
       dispatch, and the choice returns to the maintainer if the band does better.
+      - **Reopened (2026-12-28):** item 3's prototype has them do better soft, and written in
+        outputs. The proposal is there, not yet decided.
 - [x] **Failed responses.** Decided: with every participant at a limit, they're held there and
       the leftover imbalance is priced, S4's follow-up. Network 07's failures are all of this
       kind, 30% of its penalty and nearly all that's left with the band.
@@ -2248,6 +2250,72 @@ OUTPUT: best, as solution1.txt and solution2.txt
 - [ ] **Constraints of the caller's in the AC OPF:** S5's `LinearConstraint` in `AcOpfOptions`.
       What their variables are (outputs and angles, or voltages too) is settled in the item,
       and whether soft rows are refused. With none, MIPS stays MATPOWER's bit for bit.
+      - **Measured first (2026-12-28),** by a throwaway prototype on the first bundle's Offline
+        networks, with a 0.01 p.u. voltage margin. Each round solves the AC OPF with S5's DC
+        cuts as rows, answers every contingency, and shifts each cut's bound by the gap between
+        the row's value and the response's loading. The same cuts, written three ways:
+        - **Angles,** as S5 writes them: `Va` and `Pg` terms.
+        - **Linearised:** each base flow's AC derivatives at the last round, `Va` and `Vm`.
+        - **Outputs:** each base flow by PTDF, `Pg` terms alone.
+
+        The contingency penalty ($/h) with no cuts, then after the last of 3 rounds (2 on
+        Networks 05 and 10). Soft rows are priced by S5's `contingency_flow_penalty`:
+
+        | Scenario | No cuts | Angles, hard | Outputs, hard | Linearised, soft | Outputs, soft |
+        |---|---|---|---|---|---|
+        | 01, 1 | 5.60e6 | 9.6e5 | 5.2e5 | 1.0e7 | 5.2e5 |
+        | 01, 5 | 2.13e6 | 1.3e6 | 1.3e6 | 8.6e6 | 5.0e5 |
+        | 03, 1 | 1.15e6 | 2.0e3 | 20 | 0.0003 | 13 |
+        | 03, 5 | 1.40e4 | 1.1e4 | 2.9e3 | 9.7e3 | 2.1e3 |
+        | 05, 1 | 3.67e5 | – | 3.0e5 | 3.2e5 | 3.0e5 |
+        | 07, 1 | 6.00e5 | failed | failed | 750 | 230 |
+        | 07, 5 | 1.46e6 | – | 8.8e4 | 1.2e4 | 9.3e4 |
+        | 10, 1 | 1.96e6 | – | – | – | 2.3e6 |
+
+        - **Angles mislead the AC OPF.** It moves the angles without moving the real flow as
+          much: on Network 03 a row's prediction of the next loading is off by 13 to 69% of the
+          rating at the median in rounds 2 and 3, against 0.2 to 2.9% for the outputs.
+        - **Hard rows can fail:** on Network 07's scenario 1, in round 1 written in angles or
+          outputs and in round 3 linearised, MIPS and its fall-back alike (`NumericalFailure`).
+        - **Soft rows converge.** All 22 solves with soft output rows, by MIPS itself. S3's
+          240 failures priced every balance and flow limit; here only the cuts have slacks.
+        - **Network 10's penalty rises** though its cuts work (the worst overload of a cut pair
+          falls from 139% to 9% of the rating): 5 more responses fall back to the base case
+          carried over. Why wasn't looked at; there it's nearly always a voltage bound, which
+          the voltage tightening is for.
+        - **What the outputs cost:** a row has a term per generator, so the OPF with soft rows
+          takes 8.8 s against 0.7 s on Network 05, and 10 to 15 s against 2.7 s on Network 10,
+          with other runs beside it. A round's responses on Network 10 take 21 s.
+      - **Proposed design** (not yet decided with the maintainer):
+        - **One `LinearConstraint` for both OPFs,** moved from `opf::dc` to `opf`, its variable
+          `DcVariable` renamed `OpfVariable` with `Va`, `Vm`, `Pg` and `Qg`. The DC OPF refuses
+          the last two as `InvalidConstraint`. Both are S5's and unreleased, so nothing
+          published breaks, and a DC cut goes into either OPF as it is.
+        - **`constraints` in `AcOpfOptions`,** none by default, as `DcOpfOptions` has it: checked
+          and scaled by the same code, the rows after the piecewise costs' segments and before
+          the ties, the slacks after the soft limits'.
+        - **Soft rows allowed,** by the row's own `Penalty`. They're linear, so they add columns
+          with a price and no derivatives: the Hessian and nonlinear Jacobians gain none.
+        - **The model** is built for the rows' number and blocks, and refuses others with
+          `OptionsMismatch`; terms, bounds and prices are read on each solve. A warm start
+          matches rows by position.
+        - **The solution** reports `constraint_value`, `mu_constraint_lower`,
+          `mu_constraint_upper` and `constraint_violation`, and `penalty` includes theirs.
+        - **Not in this item:** writing the cuts. The loop's item gets them in outputs, from
+          `DcCheck`.
+      - **To decide with the maintainer:**
+        - **Soft cuts in the loop,** not the hard ones decided for S6. Each is then priced in
+          the AC OPF itself, so the DC SCOPF's paid overload no longer loosens it.
+        - **Cuts in outputs** rather than angles.
+      - **Tests:** a cap on an output against the same `pmax`, and on a reactive output against
+        `qmax`; a cap on a magnitude against the same `vmax`; an equality; a soft row violated
+        until it's worth its price, and its blocks in turn; the KKT residuals of a solve with
+        soft rows; both solvers, and LU against the LDLᵀ; the refusals; a model refusing other
+        rows; a warm start into one more row; and no rows, bit for bit today's results on the
+        MATPOWER cases.
+      - **Left for later,** if the OPF's time matters in the loop: output rows are dense, and
+        one extra set of DC angles, tied to the outputs by the DC balance, would make them
+        sparse with the same values.
 - [ ] **Voltage tightening:** the uniform margin, and each bus's excess from the responses, the
       discarded ones included. Capped so that `vmin'` stays below `vmax'`. The instance and the
       evaluator keep the true bounds.
