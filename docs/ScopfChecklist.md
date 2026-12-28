@@ -2711,12 +2711,46 @@ OUTPUT: best, as solution1.txt and solution2.txt
         - **Tests:** the defaults, the five stalled rounds, and limits that move by less than
           `overload_mva` where an overload can't be avoided, a gap item 5's mutations had left. All
           8 mutations of the stopping rule and what counts as tightening are caught.
-- [ ] **The survey's bar,** written with the maintainer before it runs. Proposed hard items:
-      every solution feasible, and none scoring worse than S4's.
+- [x] **The survey's bar,** written before it runs. Written 2026-12-28 with the maintainer, after
+      item 6's trials on 46 scenarios.
+
+      **The bar.** `YBUS_BENCH_AC=1 scripts/benchmark-scopf.sh` on all 240 scenarios (Networks
+      01, 03 and 07 sixty each, 05 forty, 10 twenty): the `ac_scopf` example, each scenario in
+      its own process, built with `rayon` (`par_ac_scopf`: the responses in parallel, the OPF
+      serially), at the loop's defaults, limited to 3600 s and 12 GiB, on the i7-14700K.
+      Networks 05 and 10 run one scenario at a time with the machine to themselves, and the
+      others four at a time. Items 1 to 5 are hard: a miss goes to the maintainer before
+      anything else is done, and the bar changes only with them. Items 6 to 10 are recorded,
+      and each failure in them is diagnosed.
+      1. **Every scenario is scored:** `ac_scopf` returns for all 240 within the limits, every
+         contingency answered, and the evaluator's own score of the answer is the loop's.
+      2. **The checks still hold:** the script first runs its data tests with
+         `YBUS_REQUIRE_CASES=1`, `scopf_ac_test` among them, and stops if any fails.
+      3. **Every solution is feasible** by S2's evaluator.
+      4. **None scores worse than S4's,** by S4's committed record
+         (`scopf-s4-responses-2026-12-25.csv`), nor than its own round 0. The second holds by
+         the loop's choice of the best round, so a miss is a bug. On the trials' scenarios round
+         0 is S4's answer within 1e-4, but on Network 07 27 to 47% lower, where item 1 answers
+         the contingencies S4 left failing.
+      5. **Every scenario takes at most 10 minutes,** the loop's time without the reading (item
+         6's decision). One of Networks 01, 03 or 07 that's over is run again alone, and that
+         time counts.
+      6. **The score,** per scenario and network: the objective against S4's, `c_slack`'s and the
+         solution's own generation cost, which no optimum is shown to reach but which shows what
+         the penalties add. **One over 25% above its generation cost is diagnosed.** In the
+         trials one was, Network 10's scenario 5 at 173%, the rest at most 17%.
+      7. **The stops:** how many loops end by each `AcScopfStop`, and the rounds and the best
+         round. Each `NotConverged` is diagnosed, round 0's above all. In the trials two of 46
+         ended so.
+      8. **The rounds' OPFs:** the fall-backs, the retries without the new cuts, and the
+         iterations.
+      9. **The responses at the best round,** by source, as S4's item 6, against S4's counts.
+      10. **Times and peak memory:** the OPFs' and the responses', per round and in all. Round 0's
+          time is S4's on this machine, so S4's survey isn't run again.
 - [ ] **The survey:** the 240 scenarios scored by S2's evaluator, recorded in
       `docs/benchmarks/` against the bar, with the CHANGELOG entry. Its times are the
-      i7-14700K's, where S1 to S5's were the i7-6600U laptop's, so S4's are rerun here before
-      any comparison of times.
+      i7-14700K's, where S1 to S5's were the i7-6600U laptop's, so S4's are taken from round 0
+      (the bar's item 10).
 
 **Left for later:** responses that move the shunts, and contingencies inside the OPF, both
 waiting on goal 7. S7 is kept as it is; whether item 8 already covers it is decided once it has
