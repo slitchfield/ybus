@@ -2559,6 +2559,68 @@ OUTPUT: best, as solution1.txt and solution2.txt
       the maintainer before they're fixed: the soft cuts against the band; the margin; `N`; the
       round limit; what counts as no longer improving (item 5's two rounds stop Networks 03 and
       07 early); and how many rounds pay for themselves.
+      - **Measured first (2026-12-28),** on the first bundle's Offline networks, 9 to 16 rounds a
+        run with the two-round stop off:
+        - **The band loses.** Every generator held within 2% or 10% of its range of the DC
+          SCOPF's dispatch, with the cuts and targets as they are: 13 times the loop's objective
+          or worse on Networks 01 (3 scenarios) and 07 (1), where one OPF failed too, and on
+          Network 03 (4) an OPF fails in round 0 or 1 every time. As decided, the cuts stay.
+        - **The margin and `N` hardly matter** where tried: 0.002 to 0.02 p.u. moves Network 01's
+          bests by under 1%, as 10 cuts a round does. Network 03's differ by up to 14%, with
+          no pattern. Networks 05 and 10, whose penalties are voltages, are
+          still to be tried.
+        - **Network 03 doesn't settle.** On six scenarios the objective swings between 2.3e4 and
+          1.7e6 $/h from one round to the next, while the generation cost moves about 1%. The best
+          comes in round 8 to 14, so more rounds are more draws, not convergence.
+        - **On Network 07's scenario 5** one response discarded for a voltage costs 8e4 $/h for
+          four rounds, its target not enough.
+        - **The stopping rules, replayed** on nine recorded runs (six of Network 03, two of 07 and
+          one of 05), against each run's best in its first 11 rounds:
+
+          | Stop after | Rounds | Over the best, mean | Worst | Time, all nine |
+          |---|---|---|---|---|
+          | 2 rounds without 0.1% (now) | 5.2 | 9.3% | 18% | 232 s |
+          | 3 | 6.8 | 7.9% | 18% | 276 s |
+          | 4 | 7.8 | 7.3% | 18% | 316 s |
+          | 5 | 9.0 | 5.8% | 18% | 359 s |
+          | never, 11 rounds at most | 10.4 | 0 | 0 | 384 s |
+
+          An improvement of 1% rather than 0.1% changes almost nothing.
+        - **Two changes to the loop, prototyped** for Network 03's swings:
+          - *A limit on each generator's step* from the best round's dispatch, halved after a
+            worse round: OPFs fail, and the bests are mostly poorer. Dropped.
+          - *A generator outage's cut remade each round,* since the generators at a limit in its
+            response change with the dispatch (S5's loop keeps a version for each): half the
+            wild rounds, and the best after 7 rounds 2 to 12% lower on five of the six scenarios
+            and 4% higher on the other. After 11 it's 3% higher on average, and Network 07's
+            scenario 5 is twice as high until round 9. Not settled: it goes to the trials.
+      - **Proposed design** (not yet decided with the maintainer):
+        - **An `ac_scopf` example,** as `dc_scopf`'s, writing one row a scenario and one a round,
+          every setting an argument, and `scripts/benchmark-scopf.sh`'s mode for it. The survey
+          (item 8) uses them too. The remade cuts are an option of the loop while they're tried,
+          and kept only if they win.
+        - **The scenarios:** 20, four a network: two Offline and two Real-Time, half from the
+          second bundle but for Network 10, which it lacks. None is one used above, so the
+          defaults aren't chosen on the scenarios that suggested them.
+        - **The score:** a run's best over the lowest any run found for that scenario, averaged
+          (geometric mean) by network and then over the networks, so Network 03's swings and
+          Network 05's size don't decide it.
+        - **The noise first:** the same runs with settings changed by nothing that matters (`N` 49
+          and 51, the overload 0.101 MVA), to see how far chance moves each network's score. A
+          default changes only if it gains more than that, and no network loses over 1%.
+        - **Stage 1, the rounds:** all 20 at today's settings, 16 rounds, no stop. Every round
+          limit, stall count and improvement is then replayed from the records, at no more runs.
+        - **Stage 2, one setting at a time,** on 10 of the 20: the margin (0.002, 0.01), the
+          targets' price (1e4, 1e6), `N` (20, 100), the overload (1 MVA), the 10% (5%, 30%) and
+          the remade cuts.
+        - **Stage 3:** what gained, together, on all 20, against stage 1.
+        - **The report** to the maintainer: the scores by network, and a curve of score against
+          time for the rounds, before any default is fixed.
+      - **To decide with the maintainer:**
+        - **The time a scenario may take,** which settles the rounds. Proposed: the defaults that
+          give the best score within 10 minutes a scenario on the i7-14700K, Network 10 included
+          (26 to 38 s a round there, beside other runs).
+        - **Dropping the band** with no more trials, on the figures above.
 - [ ] **The survey's bar,** written with the maintainer before it runs. Proposed hard items:
       every solution feasible, and none scoring worse than S4's.
 - [ ] **The survey:** the 240 scenarios scored by S2's evaluator, recorded in
