@@ -2168,6 +2168,70 @@ OUTPUT: best, as solution1.txt and solution2.txt
       the base case's where the outage allows. The same responses, and the time measured on
       Networks 05 and 10. One pass over the 240 scenarios is estimated at 35 minutes on the
       i7-14700K, from the five scenarios above, and every round takes one.
+      - **Measured first (2026-12-28),** by a throwaway prototype on the first bundle's Offline
+        scenario 1 of each network. A response takes 1.2 switching rounds on average on
+        Network 03, 2.4 to 3.4 on 01, 07 and 10, and 4.1 on 05, and each lays out, orders and
+        factors its Jacobian again: 64 to 80% of a response's time. Refactoring with the pivots
+        kept takes a fifth or less of a factorization's time. Per response, one thread, a
+        sample of the contingencies (all of them on 01 and 03):
+
+        | Network | Today | One layout per response | + the base's analysis | + its factors |
+        |---|---|---|---|---|
+        | 01 | 2.66 ms | 1.35 ms | 1.09 ms | 0.85 ms |
+        | 03 | 2.97 ms | 2.00 ms | 1.44 ms | 1.09 ms |
+        | 05 | 33.2 ms | 13.4 ms | 11.6 ms | 8.6 ms |
+        | 07 | 16.6 ms | 9.2 ms | 8.1 ms | 5.9 ms |
+        | 10 | 115 ms | 54 ms | 47 ms | 36 ms |
+
+        Every contingency, 28 threads, today against the last column:
+
+        | Network | Contingencies | Today | Prototype | Faster |
+        |---|---|---|---|---|
+        | 05 | 3,150 | 9.7 s | 4.7 s | 2.1× |
+        | 07 | 990 | 1.9 s | 1.2 s | 1.6× |
+        | 10 | 2,402 | 45.3 s | 21.8 s | 2.1× |
+
+        On all of these (7,010 contingencies with 01's and 03's), every response keeps its
+        source and iterations, and its penalty to 4e-6 $/h.
+      - **Why less in parallel:** neither version gains past 8 to 14 threads on Network 10,
+        and keeping freed memory changes nothing, so it's most likely memory bandwidth, not
+        allocation. Workspaces kept per thread aren't worth adding.
+      - **Proposed design** (not yet decided with the maintainer):
+        - **One Jacobian for every round and every contingency:** `SupersetJacobian`, which
+          `solve_with_limits` already uses, gains the distributed slack. `Δ` takes the
+          reference bus's angle column, which no round solves for, and the reference's real
+          power balance that row. Its column stores every bus's real power row, so any weights
+          fit, the imbalance's included, and it's ordered last, so it adds no other fill.
+        - **Shared from the base case:** the layout over the base network, its ordering and its
+          LU factors at the base case's voltages, made once per base case, private to the crate.
+          Each response starts from its own copy of those factors, never the last response's,
+          so the results stay the same at any thread count and in any order.
+        - **An outaged branch** keeps its Ybus positions, restamped as exact zeros rather than
+          subtracted.
+        - **Kept as they are:** each contingency's own `AcModel` (8% of the prototype's time on
+          Network 10), so the islanding checks and errors don't change; Newton's method, its
+          tolerance and the switching rules. No held Jacobians or low-rank updates, which would
+          change the iterates.
+        - **Its own layout instead** where the outage changes the reference bus or isolates a
+          bus, or where the base case's factorization fails.
+        - **`solve_distributed` on its own** uses the same Jacobian, laid out per call, so the
+          slack has one Newton path and `JacobianAssembly` loses its slack rows. The plain
+          power flow isn't touched: MATPOWER's bit for bit.
+      - **To decide with the maintainer:** the answers change in rounding, not bit for bit,
+        since the pivots and elimination order differ, for the responses and for
+        `solve_distributed`.
+      - **Bar:** on scenario 1 of each network, Offline and Real-Time, of both bundles, every
+        contingency: the same sources and iterations, and each penalty within 1e-5 $/h or
+        1e-8 relative, whichever is larger. Any other difference is explained one by one.
+        At least 1.8× faster over a parallel pass on Networks 05 and 10.
+      - **Tests:** the slack's row and column against finite differences, as today, and the
+        superset restricted to a round's unknowns against that round's own Jacobian; a zeroed
+        branch against the model without it; `respond` equal to `respond_all` and to
+        `par_respond_all`, bit for bit; an outage that moves the reference and one that isolates
+        a bus, by their own layouts; a refactorization that has to pivot again; S4's and item
+        1's tests unchanged.
+      - **Left for later:** the factors' patterns shared between threads and 32-bit indices,
+        which would cut the memory traffic. Both change `ybus_sparse`'s `Lu`.
 - [ ] **Constraints of the caller's in the AC OPF:** S5's `LinearConstraint` in `AcOpfOptions`.
       What their variables are (outputs and angles, or voltages too) is settled in the item,
       and whether soft rows are refused. With none, MIPS stays MATPOWER's bit for bit.
