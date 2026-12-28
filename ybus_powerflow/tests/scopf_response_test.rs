@@ -251,6 +251,32 @@ fn an_outage_that_cuts_off_an_empty_bus_is_answered_without_it() {
 }
 
 #[test]
+fn an_outage_that_moves_the_reference_bus_is_answered() {
+    // Generator (1, '1'), the reference bus's only one, with 20 MW that (2, '1') takes up
+    let mut instance = with_a_second_generator_at_bus_3("reference");
+    instance.outages[GEN_3_1_OUT] = OpfOutage::new(vec![], vec![0]);
+    let mut base = solved_base(&instance);
+    let mut case = instance.case.clone();
+    for (k, pg) in [(1, 40.0), (2, 30.0), (3, 10.0)] {
+        case.generator[k].pg_mw = pg;
+    }
+    let solution = ac_power_flow(&case).unwrap();
+    (base.vm_pu, base.va_deg) = (solution.vm_pu, solution.va_deg);
+    (base.pg_mw, base.qg_mvar) = (solution.pg_mw, solution.qg_mvar);
+    assert!((base.pg_mw[0] - 20.0).abs() < 1e-6);
+    let evaluator = Evaluator::new(&instance).unwrap();
+    let response = respond(&evaluator, GEN_3_1_OUT, &base).unwrap();
+    assert!(
+        matches!(response.source, ResponseSource::PowerFlow { .. }),
+        "{:?}",
+        response.source
+    );
+    assert!((response.solution.point.pg_mw[1] - 60.0).abs() < 1e-6);
+    let violations = &response.evaluation.violations;
+    assert!(violations.p_balance.value < 1e-8 && violations.q_balance.value < 1e-8);
+}
+
+#[test]
 fn responding_to_every_contingency_responds_to_each() {
     let instance = with_a_second_generator_at_bus_3("every");
     let base = solved_base(&instance);

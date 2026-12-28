@@ -2164,7 +2164,7 @@ OUTPUT: best, as solution1.txt and solution2.txt
         data-gated, Network 07's LINE-570-571-1 and Network 01's transformer to bus 235).
         Mutations: 12 of 15 caught, after the equal limits' test was added; the 3 left change
         only Newton's starting point or which generator is let go first, not the solution.
-- [ ] **Reuse across responses:** each builds its model and lays out its Jacobian afresh; reuse
+- [x] **Reuse across responses:** each builds its model and lays out its Jacobian afresh; reuse
       the base case's where the outage allows. The same responses, and the time measured on
       Networks 05 and 10. One pass over the 240 scenarios is estimated at 35 minutes on the
       i7-14700K, from the five scenarios above, and every round takes one.
@@ -2196,7 +2196,7 @@ OUTPUT: best, as solution1.txt and solution2.txt
       - **Why less in parallel:** neither version gains past 8 to 14 threads on Network 10,
         and keeping freed memory changes nothing, so it's most likely memory bandwidth, not
         allocation. Workspaces kept per thread aren't worth adding.
-      - **Proposed design** (not yet decided with the maintainer):
+      - **Design** (decided with the maintainer, 2026-12-28):
         - **One Jacobian for every round and every contingency:** `SupersetJacobian`, which
           `solve_with_limits` already uses, gains the distributed slack. `Δ` takes the
           reference bus's angle column, which no round solves for, and the reference's real
@@ -2217,9 +2217,10 @@ OUTPUT: best, as solution1.txt and solution2.txt
         - **`solve_distributed` on its own** uses the same Jacobian, laid out per call, so the
           slack has one Newton path and `JacobianAssembly` loses its slack rows. The plain
           power flow isn't touched: MATPOWER's bit for bit.
-      - **To decide with the maintainer:** the answers change in rounding, not bit for bit,
-        since the pivots and elimination order differ, for the responses and for
-        `solve_distributed`.
+      - **Rounding.** Decided: the responses' and `solve_distributed`'s answers may change in
+        rounding, since the pivots and elimination order differ. By the prototype, voltages
+        move by 2.3e-13 p.u. at most and powers by 1.5e-9 MW or MVAr, about 1,000 times below
+        Newton's tolerance.
       - **Bar:** on scenario 1 of each network, Offline and Real-Time, of both bundles, every
         contingency: the same sources and iterations, and each penalty within 1e-5 $/h or
         1e-8 relative, whichever is larger. Any other difference is explained one by one.
@@ -2232,6 +2233,18 @@ OUTPUT: best, as solution1.txt and solution2.txt
         1's tests unchanged.
       - **Left for later:** the factors' patterns shared between threads and 32-bit indices,
         which would cut the memory traffic. Both change `ybus_sparse`'s `Lu`.
+      - **Done (2026-12-28),** as designed: `BaseJacobian` in `ac.rs`, private to the crate, and
+        `SupersetJacobian` with the slack. No public item is added or changed.
+        - **The bar, met:** on scenario 1 of all 18 network folders, 23,432 contingencies, every
+          response keeps its source and iterations; penalties move by 3.3e-6 $/h at most, and
+          voltages by 3.2e-13 p.u.
+        - **Times,** a parallel pass with 28 threads, nothing else running: Network 05 from
+          9.8 s to 4.7 s (2.1×), and Network 10 from 46.2 s to 20.8 s (2.2×).
+        - **Tests:** in `ac.rs`, the slack's row and column by finite differences; a branch
+          out of service, zero in the base's Ybus and Jacobian, bit for bit the outaged network's
+          own; a base that doesn't cover the network (another reference, an isolated bus, a
+          branch it lacks or has elsewhere) left unused; and pivots chosen again. In
+          `scopf_response_test.rs`, an outage that moves the reference bus. All 11 mutations caught.
 - [ ] **Constraints of the caller's in the AC OPF:** S5's `LinearConstraint` in `AcOpfOptions`.
       What their variables are (outputs and angles, or voltages too) is settled in the item,
       and whether soft rows are refused. With none, MIPS stays MATPOWER's bit for bit.

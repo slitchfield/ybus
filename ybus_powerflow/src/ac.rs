@@ -15,6 +15,7 @@
 
 use std::borrow::Cow;
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 use ybus_sparse::compressed_matrix::{
     AssemblyMap, Csc, CscMatrix, CsrMatrix, Lu, LuOptions, Ordering, RefactorOutcome, SymbolicLu,
@@ -540,9 +541,9 @@ struct Unknowns {
 }
 
 /// A distributed slack's place in Newton's method, as pandapower's `newtonpf` adds it: one
-/// more unknown, `Δ` (p.u.), the last column, and one more equation, the reference bus's real
-/// power balance, the last row. Each bus's real injection is its scheduled one plus its
-/// weight times `Δ`.
+/// more unknown, `Δ` (p.u.), and one more equation, the reference bus's real power balance, the
+/// mismatch's last. Each bus's real injection is its scheduled one plus its weight times `Δ`.
+/// [`SupersetJacobian`] says where its Jacobian has them.
 struct SlackUnknown {
     /// The reference bus (internal), whose angle stays fixed
     reference: usize,
@@ -665,6 +666,19 @@ impl AcModel {
         options: &AcOptions,
         slack: &DistributedSlack,
     ) -> Result<AcSolution, PowerflowError> {
+        self.solve_distributed_from(case, options, slack, None)
+    }
+
+    /// [`AcModel::solve_distributed`], starting from `base`'s Jacobian where it covers this
+    /// model ([`BaseJacobian::start`]) rather than laying out its own. The solution is the same
+    /// but for rounding.
+    pub(crate) fn solve_distributed_from(
+        &self,
+        case: &Case,
+        options: &AcOptions,
+        slack: &DistributedSlack,
+        base: Option<&BaseJacobian>,
+    ) -> Result<AcSolution, PowerflowError> {
         let invalid = |reason| Err(PowerflowError::InvalidSlack { reason });
         self.topology.check_case(case)?;
         if options.method != AcMethod::Newton {
@@ -734,11 +748,7 @@ impl AcModel {
         if self.island_count() > 1 {
             return invalid("the network has more than one island");
         }
-        // The first reference fixes the angles, and the others become PV buses, first among
-        //   them, as pandapower's newtonpf moves them
-        let mut roles = topology.roles();
-        let others: Vec<usize> = roles.ref_buses.drain(1..).collect();
-        roles.pv_buses.splice(0..0, others);
+        let roles = self.one_reference();
         let reference = roles.ref_buses[0];
 
         // The buses holding their voltages, each one's in-service generators, and its set
@@ -766,6 +776,14 @@ impl AcModel {
         let mut seen = vec![(held.clone(), reactive.clone())];
         let mut working = Cow::Borrowed(case);
         let mut v = self.start(case, &roles);
+        // One Jacobian for every round, the base case's if it covers this network
+        let (ybus, mut superset) = match base.and_then(|base| base.start(self, case, reference)) {
+            Some((ybus, superset)) => (Cow::Owned(ybus), superset),
+            None => (
+                Cow::Borrowed(&self.ybus),
+                SupersetJacobian::new(&self.ybus, Some(reference)),
+            ),
+        };
         let (mut delta, mut iterations, mut factorizations) = (0.0, 0, 0);
         // What the buses take per unit of imbalance weight (p.u.), once every weighted
         //   generator is held; `delta` then stays the one that held them
@@ -807,7 +825,16 @@ impl AcModel {
             };
             let sbus = self.sbus_pu(&working);
             let start = if all_held { left } else { delta };
-            let solved = match self.newton(&working, v, start, &sbus, &unknowns, *options) {
+            let solved = match self.newton_superset(
+                &working,
+                v,
+                start,
+                &sbus,
+                &unknowns,
+                *options,
+                &ybus,
+                &mut superset,
+            ) {
                 Ok(solved) => solved,
                 Err(PowerflowError::NoConvergence {
                     iterations: last,
@@ -996,6 +1023,15 @@ impl AcModel {
         unreachable!("the rounds end by returning")
     }
 
+    /// The bus roles with the slack distributed: the first reference fixes the angles, and the
+    /// others become PV buses, first among them, as pandapower's `newtonpf` moves them.
+    fn one_reference(&self) -> Roles {
+        let mut roles = self.topology.roles();
+        let others: Vec<usize> = roles.ref_buses.drain(1..).collect();
+        roles.pv_buses.splice(0..0, others);
+        roles
+    }
+
     /// How many islands the connected buses form through the in-service branches.
     fn island_count(&self) -> usize {
         let topology = &self.topology;
@@ -1074,7 +1110,7 @@ impl AcModel {
         loop {
             round += 1;
             let reuse = if round > 1 && options.method == AcMethod::Newton {
-                Some(superset.get_or_insert_with(|| SupersetJacobian::new(&self.ybus)))
+                Some(superset.get_or_insert_with(|| SupersetJacobian::new(&self.ybus, None)))
             } else {
                 None
             };
@@ -1250,9 +1286,10 @@ impl AcModel {
         match options.method {
             AcMethod::Newton => match superset {
                 Some(superset) => {
-                    self.newton_superset(case, v, &sbus, &unknowns, options, superset)
+                    let ybus = &self.ybus;
+                    self.newton_superset(case, v, 0.0, &sbus, &unknowns, options, ybus, superset)
                 }
-                None => self.newton(case, v, 0.0, &sbus, &unknowns, options),
+                None => self.newton(case, v, &sbus, &unknowns, options),
             },
             AcMethod::FastDecoupledXb => {
                 self.fast_decoupled(case, v, &sbus, &unknowns, options, true)
@@ -1263,21 +1300,20 @@ impl AcModel {
         }
     }
 
-    /// `newtonpf`, from the starting voltages `v`, and with a distributed slack, from `delta`.
+    /// `newtonpf`, from the starting voltages `v`.
     fn newton(
         &self,
         case: &Case,
         mut v: Vec<Complex<f64>>,
-        mut delta: f64,
         sbus: &[Complex<f64>],
         unknowns: &Unknowns,
         options: AcOptions,
     ) -> Result<Solved, PowerflowError> {
         let topology = &self.topology;
-        let (npvpq, npq) = (unknowns.pv_pq.len(), unknowns.pq.len());
+        let npvpq = unknowns.pv_pq.len();
         let mut vm: Vec<f64> = v.iter().map(|value| value.norm()).collect();
         let mut va: Vec<f64> = v.iter().map(|value| value.arg()).collect();
-        let (mut f, mut norm_f) = self.mismatch(&v, delta, sbus, unknowns);
+        let (mut f, mut norm_f) = self.mismatch(&v, 0.0, sbus, unknowns);
         let mut iterations = 0;
         let mut full_factorizations = 0;
         let mut lu: Option<Lu<f64>> = None;
@@ -1330,8 +1366,96 @@ impl AcModel {
             for (k, &bus) in unknowns.pq.iter().enumerate() {
                 vm[bus] += dx[npvpq + k];
             }
-            if unknowns.slack.is_some() {
-                delta += dx[npvpq + npq];
+            for ((value, &magnitude), &angle) in v.iter_mut().zip(&vm).zip(&va) {
+                *value = Complex::from_polar(magnitude, angle);
+            }
+            for ((value, magnitude), angle) in v.iter().zip(&mut vm).zip(&mut va) {
+                *magnitude = value.norm();
+                *angle = value.arg();
+            }
+            (f, norm_f) = self.mismatch(&v, 0.0, sbus, unknowns);
+            converged = norm_f < options.tolerance;
+        }
+        if !converged {
+            return Err(PowerflowError::NoConvergence {
+                iterations,
+                mismatch_pu: norm_f,
+            });
+        }
+        Ok(Solved {
+            v,
+            delta: 0.0,
+            iterations,
+            mismatch_pu: norm_f,
+            full_factorizations,
+        })
+    }
+
+    /// `newtonpf` against a superset Jacobian, from the starting voltages `v` and, with a
+    /// distributed slack, from `delta`: the same iteration as [`AcModel::newton`], with the
+    /// unknowns `unknowns` doesn't hold pinned, and the factorization refactored from the
+    /// previous iteration or round. `ybus` is the matrix `superset` was laid out for, with this
+    /// model's values.
+    #[allow(clippy::too_many_arguments)]
+    fn newton_superset(
+        &self,
+        case: &Case,
+        mut v: Vec<Complex<f64>>,
+        mut delta: f64,
+        sbus: &[Complex<f64>],
+        unknowns: &Unknowns,
+        options: AcOptions,
+        ybus: &CsrMatrix<Complex<f64>>,
+        superset: &mut SupersetJacobian,
+    ) -> Result<Solved, PowerflowError> {
+        let topology = &self.topology;
+        let npvpq = unknowns.pv_pq.len();
+        let nodes = 2 * v.len();
+        let active = unknowns.active_nodes(v.len());
+        let mut vm: Vec<f64> = v.iter().map(|value| value.norm()).collect();
+        let mut va: Vec<f64> = v.iter().map(|value| value.arg()).collect();
+        let (mut f, mut norm_f) = self.mismatch(&v, delta, sbus, unknowns);
+        let mut iterations = 0;
+        let mut full_factorizations = 0;
+        let mut converged = norm_f < options.tolerance;
+        while !converged && iterations < options.max_iterations {
+            iterations += 1;
+            superset.refill(ybus, &v, &active, unknowns.slack.as_ref());
+            let singular = |node: usize| PowerflowError::SingularNetwork {
+                bus_label: case.bus[topology.bus_rows[node / 2]].bus_label,
+            };
+            match superset.factor() {
+                Ok(RefactorOutcome::Reused) => {}
+                Ok(RefactorOutcome::Repivoted) => full_factorizations += 1,
+                Err(SparseError::SingularMatrix { pivot }) => return Err(singular(pivot)),
+                Err(err) => unreachable!("LU of a square Jacobian with a fixed pattern: {err}"),
+            }
+            // The mismatches at their nodes; pinned nodes keep a zero right-hand side
+            let mut rhs = vec![0.0; nodes];
+            for (k, &bus) in unknowns.pv_pq.iter().enumerate() {
+                rhs[2 * bus] = -f[k];
+            }
+            for (k, &bus) in unknowns.pq.iter().enumerate() {
+                rhs[2 * bus + 1] = -f[npvpq + k];
+            }
+            if let Some(slack) = &unknowns.slack {
+                rhs[2 * slack.reference] = -f[npvpq + unknowns.pq.len()];
+            }
+            let dx = superset
+                .lu
+                .as_ref()
+                .expect("factored above")
+                .solve(&rhs)
+                .expect("one entry per node");
+
+            for &bus in &unknowns.pv_pq {
+                va[bus] += dx[2 * bus];
+            }
+            for &bus in &unknowns.pq {
+                vm[bus] += dx[2 * bus + 1];
+            }
+            if let Some(slack) = &unknowns.slack {
+                delta += dx[2 * slack.reference];
             }
             for ((value, &magnitude), &angle) in v.iter_mut().zip(&vm).zip(&va) {
                 *value = Complex::from_polar(magnitude, angle);
@@ -1352,108 +1476,6 @@ impl AcModel {
         Ok(Solved {
             v,
             delta,
-            iterations,
-            mismatch_pu: norm_f,
-            full_factorizations,
-        })
-    }
-
-    /// `newtonpf` against a limit loop's superset Jacobian, from the starting voltages `v`: the
-    /// same iteration as [`AcModel::newton`], with the unknowns `unknowns` doesn't hold pinned,
-    /// and the factorization refactored from the previous iteration or round.
-    fn newton_superset(
-        &self,
-        case: &Case,
-        mut v: Vec<Complex<f64>>,
-        sbus: &[Complex<f64>],
-        unknowns: &Unknowns,
-        options: AcOptions,
-        superset: &mut SupersetJacobian,
-    ) -> Result<Solved, PowerflowError> {
-        let topology = &self.topology;
-        let npvpq = unknowns.pv_pq.len();
-        let nodes = 2 * v.len();
-        let mut active = vec![false; nodes];
-        for &bus in &unknowns.pv_pq {
-            active[2 * bus] = true;
-        }
-        for &bus in &unknowns.pq {
-            active[2 * bus + 1] = true;
-        }
-        let mut vm: Vec<f64> = v.iter().map(|value| value.norm()).collect();
-        let mut va: Vec<f64> = v.iter().map(|value| value.arg()).collect();
-        let (mut f, mut norm_f) = self.mismatch(&v, 0.0, sbus, unknowns);
-        let mut iterations = 0;
-        let mut full_factorizations = 0;
-        let mut converged = norm_f < options.tolerance;
-        while !converged && iterations < options.max_iterations {
-            iterations += 1;
-            superset.refill(&self.ybus, &v, &active);
-            let singular = |node: usize| PowerflowError::SingularNetwork {
-                bus_label: case.bus[topology.bus_rows[node / 2]].bus_label,
-            };
-            let factor = match superset.lu.as_mut() {
-                Some(lu) => match lu.refactor(&superset.jacobian) {
-                    Ok(RefactorOutcome::Reused) => Ok(()),
-                    Ok(RefactorOutcome::Repivoted) => {
-                        full_factorizations += 1;
-                        Ok(())
-                    }
-                    Err(err) => Err(err),
-                },
-                None => superset
-                    .symbolic
-                    .factor(&superset.jacobian, LuOptions::default())
-                    .map(|factored| {
-                        full_factorizations += 1;
-                        superset.lu = Some(factored);
-                    }),
-            };
-            match factor {
-                Ok(()) => {}
-                Err(SparseError::SingularMatrix { pivot }) => return Err(singular(pivot)),
-                Err(err) => unreachable!("LU of a square Jacobian with a fixed pattern: {err}"),
-            }
-            // The mismatches at their nodes; pinned nodes keep a zero right-hand side
-            let mut rhs = vec![0.0; nodes];
-            for (k, &bus) in unknowns.pv_pq.iter().enumerate() {
-                rhs[2 * bus] = -f[k];
-            }
-            for (k, &bus) in unknowns.pq.iter().enumerate() {
-                rhs[2 * bus + 1] = -f[npvpq + k];
-            }
-            let dx = superset
-                .lu
-                .as_ref()
-                .expect("factored above")
-                .solve(&rhs)
-                .expect("one entry per node");
-
-            for &bus in &unknowns.pv_pq {
-                va[bus] += dx[2 * bus];
-            }
-            for &bus in &unknowns.pq {
-                vm[bus] += dx[2 * bus + 1];
-            }
-            for ((value, &magnitude), &angle) in v.iter_mut().zip(&vm).zip(&va) {
-                *value = Complex::from_polar(magnitude, angle);
-            }
-            for ((value, magnitude), angle) in v.iter().zip(&mut vm).zip(&mut va) {
-                *magnitude = value.norm();
-                *angle = value.arg();
-            }
-            (f, norm_f) = self.mismatch(&v, 0.0, sbus, unknowns);
-            converged = norm_f < options.tolerance;
-        }
-        if !converged {
-            return Err(PowerflowError::NoConvergence {
-                iterations,
-                mismatch_pu: norm_f,
-            });
-        }
-        Ok(Solved {
-            v,
-            delta: 0.0,
             iterations,
             mismatch_pu: norm_f,
             full_factorizations,
@@ -1805,17 +1827,27 @@ impl From<&Roles> for Unknowns {
 
 impl Unknowns {
     /// The bus (internal index) whose angle (the first `pv_pq.len()` columns) or magnitude (the
-    /// next `pq.len()`) Jacobian column `column` stands for, or for a distributed slack's `Δ`
-    /// (the last), the reference bus.
+    /// rest) Jacobian column `column` stands for, without a distributed slack.
     fn column_bus(&self, column: usize) -> usize {
         match self.pv_pq.get(column) {
             Some(&bus) => bus,
-            None => match (self.pq.get(column - self.pv_pq.len()), &self.slack) {
-                (Some(&bus), _) => bus,
-                (None, Some(slack)) => slack.reference,
-                (None, None) => unreachable!("a column past the unknowns"),
-            },
+            None => self.pq[column - self.pv_pq.len()],
         }
+    }
+
+    /// Which nodes of a [`SupersetJacobian`] over `buses` buses these are.
+    fn active_nodes(&self, buses: usize) -> Vec<bool> {
+        let mut active = vec![false; 2 * buses];
+        for &bus in &self.pv_pq {
+            active[2 * bus] = true;
+        }
+        for &bus in &self.pq {
+            active[2 * bus + 1] = true;
+        }
+        if let Some(slack) = &self.slack {
+            active[2 * slack.reference] = true;
+        }
+        active
     }
 }
 
@@ -1851,14 +1883,11 @@ struct Source {
 /// position in each block, depending on whether `i` and `j` are PV or PQ buses, so the pattern
 /// is the one `select` and stacking would give, stored zeros included.
 ///
-/// With a distributed slack, the reference bus's real power row is appended, from Ybus's
-/// entries as the others are, and so is `Δ`'s column: minus each bus's weight in its real power
-/// row, constant.
+/// It doesn't cover a distributed slack, which solves against a [`SupersetJacobian`].
 struct JacobianAssembly {
     jacobian: CscMatrix<f64>,
     map: AssemblyMap<Csc>,
     sources: Vec<Source>,
-    /// The values from `sources`, then the constants of a distributed slack's column
     values: Vec<f64>,
 }
 
@@ -1876,12 +1905,7 @@ impl JacobianAssembly {
         for (k, &bus) in unknowns.pq.iter().enumerate() {
             in_pq[bus] = Some(k);
         }
-        // A distributed slack's row and column, both last
-        let last = npvpq + unknowns.pq.len();
-        let slack_row = |i: usize| match &unknowns.slack {
-            Some(slack) if slack.reference == i => Some(last),
-            _ => None,
-        };
+        let n = npvpq + unknowns.pq.len();
         let mut positions = vec![];
         let mut sources = vec![];
         for i in 0..nb {
@@ -1898,8 +1922,6 @@ impl JacobianAssembly {
                         in_pq[j].map(|c| npvpq + c),
                         Part::ImVm,
                     ),
-                    (slack_row(i), in_pvpq[j], Part::ReVa),
-                    (slack_row(i), in_pq[j].map(|c| npvpq + c), Part::ReVm),
                 ];
                 for (row, col, part) in blocks {
                     if let (Some(row), Some(col)) = (row, col) {
@@ -1909,26 +1931,7 @@ impl JacobianAssembly {
                 }
             }
         }
-        let mut values = vec![0.0; sources.len()];
-        let n = match &unknowns.slack {
-            None => last,
-            Some(slack) => {
-                let rows = (0..nb).filter_map(|bus| {
-                    let row = if bus == slack.reference {
-                        Some(last)
-                    } else {
-                        in_pvpq[bus]
-                    };
-                    row.filter(|_| slack.weights[bus] != 0.0)
-                        .map(|row| (row, -slack.weights[bus]))
-                });
-                for (row, value) in rows {
-                    positions.push((row, last, 0.0));
-                    values.push(value);
-                }
-                last + 1
-            }
-        };
+        let values = vec![0.0; sources.len()];
         let (jacobian, map) = CscMatrix::from_triplets_mapped(n, n, positions)
             .expect("Jacobian positions are in range");
         JacobianAssembly {
@@ -1962,10 +1965,10 @@ impl JacobianAssembly {
     fn refill(&mut self, ybus: &CsrMatrix<Complex<f64>>, v: &[Complex<f64>]) {
         let shapes_match_message = "v has one entry per bus, matching Ybus";
         let current = ybus.mul_vec(v).expect(shapes_match_message);
+        let unit = unit_voltages(v);
         let y = ybus.values();
-        // A distributed slack's constants follow the sources' values, and stay as they are
         for (value, source) in self.values.iter_mut().zip(&self.sources) {
-            *value = source_value(source, y, v, &current);
+            *value = source_value(source, y, v, &unit, &current);
         }
         self.jacobian
             .refill(&self.map, &self.values)
@@ -1973,12 +1976,19 @@ impl JacobianAssembly {
     }
 }
 
-/// One Jacobian entry's value, from its source: Ybus's values `y`, the voltages `v` and the
-/// currents `I = Ybus V`, by the formulas of [`JacobianAssembly::refill`].
+/// `V/|V|` for each bus's voltage.
+fn unit_voltages(v: &[Complex<f64>]) -> Vec<Complex<f64>> {
+    v.iter().map(|value| value / value.norm()).collect()
+}
+
+/// One Jacobian entry's value, from its source: Ybus's values `y`, the voltages `v`, `unit`
+/// their [`unit_voltages`], and the currents `I = Ybus V`, by the formulas of
+/// [`JacobianAssembly::refill`].
 fn source_value(
     source: &Source,
     y: &[Complex<f64>],
     v: &[Complex<f64>],
+    unit: &[Complex<f64>],
     current: &[Complex<f64>],
 ) -> f64 {
     let zero = Complex::new(0.0, 0.0);
@@ -1994,10 +2004,9 @@ fn source_value(
             (v[i] * Complex::i()) * inner.conj()
         }
         Part::ReVm | Part::ImVm => {
-            let unit_j = v[j] / v[j].norm();
-            let scaled = v[i] * (entry * unit_j).conj();
+            let scaled = v[i] * (entry * unit[j]).conj();
             if i == j {
-                scaled + current[i].conj() * unit_j
+                scaled + current[i].conj() * unit[j]
             } else {
                 scaled
             }
@@ -2009,33 +2018,51 @@ fn source_value(
     }
 }
 
-/// One Jacobian for every round of a reactive-limit loop after the first, whose bus roles
-/// change from round to round. It has an angle unknown (node `2i`) and a magnitude unknown
-/// (node `2i + 1`) for every connected bus `i`, joined wherever Ybus has an entry, so every
-/// round's Jacobian is a principal submatrix of it. An unknown a round doesn't solve for (a PV
-/// bus's magnitude, a reference bus's angle and magnitude) is pinned: its row and column are
-/// zero but for a 1 on the diagonal, and its right-hand side is zero, so its update is exactly
-/// zero and the other unknowns solve the round's own system. The pattern never changes, so
-/// the assembly, the ordering and the LU analysis are made once, and each round refactors.
+/// One Jacobian for every round of a limit loop, whose bus roles change from round to round:
+/// `solve_with_limits`'s rounds after the first, and all of `solve_distributed`'s. It has an
+/// angle unknown (node `2i`) and a magnitude unknown (node `2i + 1`) for every connected bus
+/// `i`, joined wherever Ybus has an entry, so every round's Jacobian is a principal submatrix of
+/// it. An unknown a round doesn't solve for (a PV bus's magnitude, a reference bus's angle and
+/// magnitude) is pinned: its row and column are zero but for a 1 on the diagonal, and its
+/// right-hand side is zero, so its update is exactly zero and the other unknowns solve the
+/// round's own system. The pattern never changes, so the assembly, the ordering and the LU
+/// analysis are made once, and each round refactors.
+///
+/// **A distributed slack** takes node `2r` of the reference bus `r`, whose angle is never
+/// unknown: its row is that bus's real power balance, and its column `Δ`'s, minus each bus's
+/// weight in its real power row. The column stores every bus's row, so any weights fit.
 ///
 /// The column ordering is AMD on Ybus's pattern, each bus expanded to its angle and then its
 /// magnitude: the ordering AMD would find on the superset, where each bus's two nodes form a
-/// supervariable, for the cost of ordering Ybus.
+/// supervariable, for the cost of ordering Ybus. With a slack, the reference bus comes last,
+/// `Δ` last of all, so its full column causes no fill in the others.
+///
+/// A clone shares the layout and has its own values and factors.
+#[derive(Clone)]
 struct SupersetJacobian {
+    layout: Arc<SupersetLayout>,
     jacobian: CscMatrix<f64>,
-    map: AssemblyMap<Csc>,
-    sources: Vec<Source>,
-    /// Each source's row and column node, for pinning
-    nodes: Vec<(usize, usize)>,
+    /// The values from the layout's sources, then the slack's column, one per bus
     values: Vec<f64>,
-    symbolic: SymbolicLu,
     /// The factorization, kept across iterations and rounds
     lu: Option<Lu<f64>>,
 }
 
+/// What a [`SupersetJacobian`] keeps whatever its values are.
+struct SupersetLayout {
+    map: AssemblyMap<Csc>,
+    sources: Vec<Source>,
+    /// Each source's row and column node, for pinning
+    nodes: Vec<(usize, usize)>,
+    symbolic: SymbolicLu,
+}
+
 impl SupersetJacobian {
-    fn new(ybus: &CsrMatrix<Complex<f64>>) -> SupersetJacobian {
+    /// The layout for `ybus`'s pattern, with a distributed slack if `reference` gives the bus
+    /// that fixes the angles.
+    fn new(ybus: &CsrMatrix<Complex<f64>>, reference: Option<usize>) -> SupersetJacobian {
         let nb = ybus.shape().0;
+        let slack_node = reference.map(|bus| 2 * bus);
         let mut positions = vec![];
         let mut sources = vec![];
         let mut nodes = vec![];
@@ -2050,55 +2077,175 @@ impl SupersetJacobian {
                     (2 * i + 1, 2 * j, Part::ImVa),
                     (2 * i + 1, 2 * j + 1, Part::ImVm),
                 ] {
+                    if Some(col) == slack_node {
+                        continue;
+                    }
                     positions.push((row, col, 0.0));
                     sources.push(Source { slot, i, j, part });
                     nodes.push((row, col));
                 }
             }
         }
+        if let Some(col) = slack_node {
+            positions.extend((0..nb).map(|bus| (2 * bus, col, 0.0)));
+        }
+        let values = vec![0.0; positions.len()];
         let (jacobian, map) = CscMatrix::from_triplets_mapped(2 * nb, 2 * nb, positions)
             .expect("superset positions are in range");
-        let order: Vec<usize> = ybus
+        let mut order: Vec<usize> = ybus
             .ordering(Ordering::Amd)
             .expect("Ybus is square")
             .iter()
+            .filter(|&&bus| Some(bus) != reference)
             .flat_map(|&bus| [2 * bus, 2 * bus + 1])
             .collect();
+        order.extend(reference.iter().flat_map(|&bus| [2 * bus + 1, 2 * bus]));
         let symbolic = jacobian
             .analyze_lu_with_permutation(order)
             .expect("each bus's two nodes, once each");
-        let values = vec![0.0; sources.len()];
         SupersetJacobian {
+            layout: Arc::new(SupersetLayout {
+                map,
+                sources,
+                nodes,
+                symbolic,
+            }),
             jacobian,
-            map,
-            sources,
-            nodes,
             values,
-            symbolic,
             lu: None,
         }
     }
 
-    /// Refills the values at the voltages `v`, with the nodes not `active` pinned.
-    fn refill(&mut self, ybus: &CsrMatrix<Complex<f64>>, v: &[Complex<f64>], active: &[bool]) {
+    /// Refills the values at the voltages `v`, with the nodes not `active` pinned. `slack` is
+    /// given if the layout has one, with the same reference bus.
+    fn refill(
+        &mut self,
+        ybus: &CsrMatrix<Complex<f64>>,
+        v: &[Complex<f64>],
+        active: &[bool],
+        slack: Option<&SlackUnknown>,
+    ) {
         let current = ybus
             .mul_vec(v)
             .expect("v has one entry per bus, matching Ybus");
+        let unit = unit_voltages(v);
         let y = ybus.values();
-        for ((value, source), &(row, col)) in
-            self.values.iter_mut().zip(&self.sources).zip(&self.nodes)
+        let layout = &*self.layout;
+        let (from_sources, column) = self.values.split_at_mut(layout.sources.len());
+        for ((value, source), &(row, col)) in from_sources
+            .iter_mut()
+            .zip(&layout.sources)
+            .zip(&layout.nodes)
         {
             *value = if active[row] && active[col] {
-                source_value(source, y, v, &current)
+                source_value(source, y, v, &unit, &current)
             } else if row == col {
                 1.0
             } else {
                 0.0
             };
         }
+        let weights = slack.map_or(&[][..], |slack| &slack.weights);
+        assert_eq!(column.len(), weights.len(), "a slack if the layout has one");
+        // A pinned real power row would need its weight zeroed, but only the angles of PV and PQ
+        //   buses and the slack's node have one, and with a slack all of them are active
+        for (value, weight) in column.iter_mut().zip(weights) {
+            *value = -weight;
+        }
         self.jacobian
-            .refill(&self.map, &self.values)
+            .refill(&layout.map, &self.values)
             .expect("the map was built for this Jacobian from these sources");
+    }
+
+    /// Factors the values last refilled, with the last factorization's pivots while they stay
+    /// acceptable; `Repivoted` if it pivoted afresh, as the first time.
+    fn factor(&mut self) -> Result<RefactorOutcome, SparseError> {
+        match self.lu.as_mut() {
+            Some(lu) => lu.refactor(&self.jacobian),
+            None => {
+                let symbolic = &self.layout.symbolic;
+                self.lu = Some(symbolic.factor(&self.jacobian, LuOptions::default())?);
+                Ok(RefactorOutcome::Repivoted)
+            }
+        }
+    }
+}
+
+/// A base case's Jacobian, for the distributed-slack solves of the same network with elements
+/// out of service (`scopf::response`): the layout over the base network, and its factors at the
+/// base case's voltages, whose pivots each solve starts with. Every solve copies the base's
+/// factors, never another solve's, so its result doesn't depend on which came before it.
+pub(crate) struct BaseJacobian {
+    model: AcModel,
+    reference: usize,
+    superset: SupersetJacobian,
+}
+
+impl BaseJacobian {
+    /// Lays out and factors the Jacobian of `case`, with every generator in service weighted. If
+    /// it can't be factored, solves start with the layout alone.
+    ///
+    /// Returns [`AcModel::new`]'s errors.
+    pub(crate) fn new(case: &Case) -> Result<BaseJacobian, PowerflowError> {
+        let model = AcModel::new(case)?;
+        let roles = model.one_reference();
+        let reference = roles.ref_buses[0];
+        let mut superset = SupersetJacobian::new(&model.ybus, Some(reference));
+        let mut weights = vec![0.0; model.topology.bus_rows.len()];
+        for &bus in &model.topology.gen_buses {
+            weights[bus] = 1.0;
+        }
+        let mut unknowns = Unknowns::from(&roles);
+        unknowns.slack = Some(SlackUnknown { reference, weights });
+        let v = model.start(case, &roles);
+        let active = unknowns.active_nodes(v.len());
+        superset.refill(&model.ybus, &v, &active, unknowns.slack.as_ref());
+        if superset.factor().is_err() {
+            superset.lu = None;
+        }
+        Ok(BaseJacobian {
+            model,
+            reference,
+            superset,
+        })
+    }
+
+    /// A copy of the Jacobian to solve `model`, built from `case`, whose angles `reference`
+    /// fixes, and the base's Ybus with `case`'s values: a branch `case` has out of service keeps
+    /// its positions, as exact zeros.
+    ///
+    /// `None` if the base doesn't cover `model`: other connected buses, another reference, or a
+    /// branch in service that the base doesn't have.
+    fn start(
+        &self,
+        model: &AcModel,
+        case: &Case,
+        reference: usize,
+    ) -> Option<(CsrMatrix<Complex<f64>>, SupersetJacobian)> {
+        let (base, ours) = (&self.model.topology, &model.topology);
+        if self.reference != reference || base.bus_rows != ours.bus_rows {
+            return None;
+        }
+        // Each of the model's branches among the base's, both in case order
+        let mut kept = vec![false; base.branch_rows.len()];
+        let mut k = 0;
+        for (row, ends) in ours.branch_rows.iter().zip(&ours.ends) {
+            k += base.branch_rows[k..]
+                .iter()
+                .position(|other| other == row)?;
+            if base.ends[k] != *ends {
+                return None;
+            }
+            kept[k] = true;
+        }
+        let mut stamps = stamps(case, &base.bus_rows, &base.branch_rows, true);
+        for k in (0..kept.len()).filter(|&k| !kept[k]) {
+            stamps.ybus[4 * k..4 * k + 4].fill(Complex::new(0.0, 0.0));
+        }
+        let mut ybus = self.model.ybus.clone();
+        ybus.refill(&self.model.ybus_map, &stamps.ybus)
+            .expect("the map was built for this matrix from the same stamp list");
+        Some((ybus, self.superset.clone()))
     }
 }
 
@@ -2280,10 +2427,20 @@ mod tests {
         let mismatch = |x: &[f64]| model.mismatch(&voltages(x), x[n - 1], &sbus, &unknowns).0;
         let x: Vec<f64> = vec![-0.05, -0.1, 1.02, 0.07];
         assert_eq!(x.len(), n);
-        let mut assembly = JacobianAssembly::new(&model.ybus, &unknowns);
-        assembly.refill(&model.ybus, &voltages(&x));
+        let mut superset = SupersetJacobian::new(&model.ybus, Some(roles.ref_buses[0]));
+        superset.refill(
+            &model.ybus,
+            &voltages(&x),
+            &unknowns.active_nodes(3),
+            unknowns.slack.as_ref(),
+        );
+        // The unknowns' nodes, in the mismatch's order: the angles, the magnitude, and Δ in the
+        //   reference's angle's place
+        let mut nodes: Vec<usize> = unknowns.pv_pq.iter().map(|&bus| 2 * bus).collect();
+        nodes.extend(unknowns.pq.iter().map(|&bus| 2 * bus + 1));
+        nodes.push(2 * roles.ref_buses[0]);
         let mut dense = vec![vec![0.0; n]; n];
-        for (row, col, value) in assembly.jacobian.iter() {
+        for (row, col, value) in superset.jacobian.select(&nodes, &nodes).unwrap().iter() {
             dense[row][col] = value;
         }
         let h = 1e-6;
@@ -2307,6 +2464,151 @@ mod tests {
         assert_eq!(dense[1][n - 1], 0.0);
     }
 
+    /// Every generator's weight 1, and the options a contingency's response solves with
+    fn shared_slack(case: &Case) -> (DistributedSlack, AcOptions) {
+        let options = AcOptions {
+            reactive_limits: ReactiveLimits::TwoWay,
+            ..AcOptions::default()
+        };
+        (
+            DistributedSlack::new(vec![1.0; case.generator.len()]),
+            options,
+        )
+    }
+
+    fn assert_close(ours: &AcSolution, theirs: &AcSolution) {
+        for (a, b) in [
+            (&ours.vm_pu, &theirs.vm_pu),
+            (&ours.va_deg, &theirs.va_deg),
+            (&ours.pg_mw, &theirs.pg_mw),
+            (&ours.qg_mvar, &theirs.qg_mvar),
+            (&ours.pf_mw, &theirs.pf_mw),
+        ] {
+            for (a, b) in a.iter().zip(b) {
+                assert!((a - b).abs() < 1e-9, "{a} against {b}");
+            }
+        }
+        assert_eq!(ours.iterations, theirs.iterations);
+    }
+
+    #[test]
+    fn a_branch_out_of_service_is_zero_in_the_base_s_jacobian() {
+        let case = triangle();
+        let base = BaseJacobian::new(&case).unwrap();
+        let v: Vec<Complex<f64>> = (0..3)
+            .map(|k| Complex::from_polar(1.0 + 0.01 * k as f64, -0.05 * k as f64))
+            .collect();
+        for branch in 0..3 {
+            let mut outage = case.clone();
+            outage.branch[branch].status = false;
+            let model = AcModel::new(&outage).unwrap();
+            let (ybus, mut shared) = base.start(&model, &outage, 0).unwrap();
+            // The base's positions, with the outaged network's values bit for bit
+            assert_eq!(ybus.values().len(), 9);
+            assert_eq!(model.ybus.values().len(), 7);
+            let mut dense = [[Complex::new(0.0, 0.0); 3]; 3];
+            for (i, j, value) in model.ybus.iter() {
+                dense[i][j] = value;
+            }
+            for (i, j, value) in ybus.iter() {
+                assert_eq!(value, dense[i][j], "branch {branch}, ({i}, {j})");
+            }
+            // And so the Jacobian its own layout gives
+            let mut unknowns = Unknowns::from(&model.topology.roles());
+            unknowns.slack = Some(SlackUnknown {
+                reference: 0,
+                weights: vec![0.6, 0.4, 0.0],
+            });
+            let mut own = SupersetJacobian::new(&model.ybus, Some(0));
+            let active = unknowns.active_nodes(3);
+            own.refill(&model.ybus, &v, &active, unknowns.slack.as_ref());
+            shared.refill(&ybus, &v, &active, unknowns.slack.as_ref());
+            let dense = |jacobian: &CscMatrix<f64>| {
+                let mut dense = [[0.0; 6]; 6];
+                for (i, j, value) in jacobian.iter() {
+                    dense[i][j] = value;
+                }
+                dense
+            };
+            assert_eq!(dense(&shared.jacobian), dense(&own.jacobian));
+
+            let (slack, options) = shared_slack(&outage);
+            let from_base = model
+                .solve_distributed_from(&outage, &options, &slack, Some(&base))
+                .unwrap();
+            let alone = model.solve_distributed(&outage, &options, &slack).unwrap();
+            assert_close(&from_base, &alone);
+            // The base's pivots serve, where its own layout has to factor first
+            assert_eq!(from_base.full_factorizations, 0);
+            assert_eq!(alone.full_factorizations, 1);
+        }
+    }
+
+    #[test]
+    fn a_base_that_does_not_cover_the_network_is_not_used() {
+        let case = triangle();
+        let base = BaseJacobian::new(&case).unwrap();
+        let covers = |base: &BaseJacobian, case: &Case| {
+            let model = AcModel::new(case).unwrap();
+            let reference = model.one_reference().ref_buses[0];
+            let covers = base.start(&model, case, reference).is_some();
+            // Either way it's solved
+            let (slack, options) = shared_slack(case);
+            assert_close(
+                &model
+                    .solve_distributed_from(case, &options, &slack, Some(base))
+                    .unwrap(),
+                &model.solve_distributed(case, &options, &slack).unwrap(),
+            );
+            covers
+        };
+        assert!(covers(&base, &case));
+        // The reference moves to bus 2 with bus 1's generator out
+        let mut moved = case.clone();
+        moved.generator[0].status = false;
+        assert!(!covers(&base, &moved));
+        // Bus 3 isolated
+        let mut isolated = case.clone();
+        isolated.bus[2].bus_type = BusType::Isolated;
+        assert!(!covers(&base, &isolated));
+        // A branch in service that the base has out
+        let mut fewer = case.clone();
+        fewer.branch[1].status = false;
+        assert!(!covers(&BaseJacobian::new(&fewer).unwrap(), &case));
+        // A branch between other buses
+        let mut rewired = case.clone();
+        rewired.branch[1].to_label = 1;
+        assert!(!covers(&base, &rewired));
+    }
+
+    #[test]
+    fn pivots_the_base_chose_are_chosen_again_where_they_no_longer_serve() {
+        // The base's series impedances are nearly all resistance, and the case's nearly all
+        //   reactance, so the angles' and magnitudes' entries swap in size
+        let case = triangle();
+        let mut resistive = case.clone();
+        for branch in &mut resistive.branch {
+            (branch.r, branch.x) = (branch.x, 1e-6);
+        }
+        let mut reactive = case.clone();
+        for branch in &mut reactive.branch {
+            branch.r = 0.0;
+        }
+        let base = BaseJacobian::new(&resistive).unwrap();
+        let model = AcModel::new(&reactive).unwrap();
+        let (slack, options) = shared_slack(&reactive);
+        let from_base = model
+            .solve_distributed_from(&reactive, &options, &slack, Some(&base))
+            .unwrap();
+        assert!(from_base.full_factorizations > 0);
+        assert_close(
+            &from_base,
+            &model
+                .solve_distributed(&reactive, &options, &slack)
+                .unwrap(),
+        );
+    }
+
     #[test]
     fn the_superset_restricted_to_a_rounds_unknowns_is_its_jacobian() {
         // Four buses: reference, two PV and a PQ, with each set of roles a limit loop can
@@ -2325,7 +2627,7 @@ mod tests {
         let v: Vec<Complex<f64>> = (0..4)
             .map(|k| Complex::from_polar(1.0 - 0.01 * k as f64, -0.04 * k as f64))
             .collect();
-        let mut superset = SupersetJacobian::new(&model.ybus);
+        let mut superset = SupersetJacobian::new(&model.ybus, None);
         for (pv, pq) in [
             (vec![1, 2], vec![3]),
             (vec![2], vec![1, 3]),
@@ -2339,17 +2641,10 @@ mod tests {
             };
             let mut own = JacobianAssembly::new(&model.ybus, &unknowns);
             own.refill(&model.ybus, &v);
-            let mut active = vec![false; 8];
-            let mut order = vec![];
-            for &bus in &unknowns.pv_pq {
-                active[2 * bus] = true;
-                order.push(2 * bus);
-            }
-            for &bus in &unknowns.pq {
-                active[2 * bus + 1] = true;
-                order.push(2 * bus + 1);
-            }
-            superset.refill(&model.ybus, &v, &active);
+            let active = unknowns.active_nodes(4);
+            let mut order: Vec<usize> = unknowns.pv_pq.iter().map(|&bus| 2 * bus).collect();
+            order.extend(unknowns.pq.iter().map(|&bus| 2 * bus + 1));
+            superset.refill(&model.ybus, &v, &active, None);
             let restricted = superset.jacobian.select(&order, &order).unwrap();
             assert_eq!(restricted.pointers(), own.jacobian.pointers());
             assert_eq!(restricted.indices(), own.jacobian.indices());

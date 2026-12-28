@@ -148,6 +148,9 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   response is the carried-over one, and `ResponseSource` says why. On GO Network 01's first
   scenario, from the AC OPF's base case, 305 of the 377 contingencies are answered by the
   power flow, and the objective falls from 34.1 million to 10.2 million, still feasible.
+  - **The base case's Jacobian is reused** (goal 3, phase S6): laid out, ordered and factored
+    once, with each response starting from a copy of its factors. Answering all 2,402 of GO
+    Network 10's contingencies on 28 threads takes 20.8 s, against 46.2 s without the reuse.
   - `Evaluator::instance` and `Evaluator::participating_generators` (`G_Pk`).
   - `scopf_evaluate --respond` scores the responses too, and `scripts/benchmark-scopf.sh`
     passes it with `YBUS_BENCH_RESPOND=1`. Surveyed on all 240 Original Dataset scenarios

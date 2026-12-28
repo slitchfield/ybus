@@ -26,6 +26,12 @@
 //! carried over ([`ScopfSolution::carry_over`]'s response) would. Then it's the carried-over
 //! one, and [`ResponseSource`] says why.
 //!
+//! **What the responses share.** Each power flow solves against the base case's Jacobian, laid
+//! out, ordered and factored once, with an outaged branch's entries zero, and starts from a copy
+//! of the base case's factors, so a response doesn't depend on which others were solved, or on
+//! how many threads. An outage that changes the reference bus or isolates a bus has a Jacobian
+//! of its own.
+//!
 //! [`respond`] answers one contingency, and [`respond_all`] (or `par_respond_all` with the
 //! `rayon` feature) every contingency of an instance:
 //!
@@ -47,7 +53,7 @@
 
 use super::evaluation::{CaseEvaluation, Evaluator};
 use super::{ContingencySolution, OperatingPoint, ScopfSolution};
-use crate::ac::{AcModel, AcOptions, DistributedSlack, ReactiveLimits};
+use crate::ac::{AcModel, AcOptions, BaseJacobian, DistributedSlack, ReactiveLimits};
 use crate::case::go::GoInstance;
 use crate::case::{BusType, Case};
 use crate::powerflow_error::PowerflowError;
@@ -141,7 +147,7 @@ pub fn respond(
             len: instance.outages.len(),
         });
     }
-    respond_with(evaluator, &instance.contingency_case(), c, base)
+    respond_with(evaluator, &Network::new(instance, base), c, base)
 }
 
 /// Every contingency's response to `base`, one after another.
@@ -177,9 +183,9 @@ fn respond_all_with(
 ) -> Result<Responses, PowerflowError> {
     let instance = evaluator.instance();
     check(instance, &base)?;
-    let case = instance.contingency_case();
+    let network = Network::new(instance, &base);
     let contingencies: Vec<usize> = (0..instance.outages.len()).collect();
-    let one = |&c: &usize| respond_with(evaluator, &case, c, &base);
+    let one = |&c: &usize| respond_with(evaluator, &network, c, &base);
     let results: Vec<Result<Response, PowerflowError>> = if parallel {
         crate::opf::batch::par_map(&contingencies, one)
     } else {
@@ -206,16 +212,34 @@ fn check(instance: &GoInstance, base: &OperatingPoint) -> Result<(), PowerflowEr
     base.check(0, instance.case.bus.len(), instance.case.generator.len())
 }
 
-/// Contingency `c`'s response, given the instance's `contingency_case()`
+/// What every response to a base case shares.
+struct Network {
+    /// The instance's `contingency_case()` at the base case, as [`at_base`] sets it
+    case: Case,
+    /// Its Jacobian, or `None` if it has none to share (no reference bus, or islands), when
+    /// each response lays out its own
+    jacobian: Option<BaseJacobian>,
+}
+
+impl Network {
+    fn new(instance: &GoInstance, base: &OperatingPoint) -> Network {
+        let mut case = instance.contingency_case();
+        at_base(&mut case, base);
+        let jacobian = BaseJacobian::new(&case).ok();
+        Network { case, jacobian }
+    }
+}
+
+/// Contingency `c`'s response, given what the responses to `base` share
 fn respond_with(
     evaluator: &Evaluator,
-    contingency_case: &Case,
+    network: &Network,
     c: usize,
     base: &OperatingPoint,
 ) -> Result<Response, PowerflowError> {
     let carried = ScopfSolution::carried_over(evaluator.instance(), c, base);
     let carried_evaluation = evaluator.evaluate_contingency(c, base, &carried)?;
-    let why = match power_flow(evaluator, contingency_case, c, base)? {
+    let why = match power_flow(evaluator, network, c, base)? {
         Err(why) => why,
         Ok((solution, iterations, imbalance_mw)) => {
             let evaluation = evaluator.evaluate_contingency(c, base, &solution)?;
@@ -264,7 +288,7 @@ fn fallback(power_flow: &CaseEvaluation, carried_over: &CaseEvaluation) -> Optio
 #[allow(clippy::type_complexity)]
 fn power_flow(
     evaluator: &Evaluator,
-    contingency_case: &Case,
+    network: &Network,
     c: usize,
     base: &OperatingPoint,
 ) -> Result<Result<(ContingencySolution, usize, f64), Fallback>, PowerflowError> {
@@ -278,7 +302,7 @@ fn power_flow(
     if !weights.iter().any(|&w| w > 0.0) {
         return Ok(Err(Fallback::NoParticipatingGenerators));
     }
-    let case = response_case(instance, contingency_case, c, base)?;
+    let case = response_case(instance, &network.case, c)?;
     let mut slack = DistributedSlack::new(weights);
     slack.real_power_limits = true;
     slack.imbalance_weights = Some(vec![1.0; case.bus.len()]);
@@ -286,8 +310,9 @@ fn power_flow(
         reactive_limits: ReactiveLimits::TwoWay,
         ..AcOptions::default()
     };
-    let solved =
-        AcModel::new(&case).and_then(|model| model.solve_distributed(&case, &options, &slack));
+    let solved = AcModel::new(&case).and_then(|model| {
+        model.solve_distributed_from(&case, &options, &slack, network.jacobian.as_ref())
+    });
     Ok(match solved {
         Err(error) => Err(Fallback::Failed(error)),
         Ok(solution) => {
@@ -310,44 +335,17 @@ fn power_flow(
     })
 }
 
-/// Contingency `c`'s network for its power flow: `contingency_case` with the outage applied,
-/// starting from `base`'s voltages, with its outputs and switched shunts. Each bus with a
-/// generator in service holds its voltage at `base`'s (the set point of 93 to 95) as a PV bus,
-/// the reference staying one if it has one, and the other buses are PQ, whatever the case's
-/// bus types: the evaluator holds every generator to (93 to 95). A bus the outage leaves with
-/// nothing is isolated.
+/// Contingency `c`'s network for its power flow: `base_case`, the network at the base case
+/// ([`at_base`]), with the outage applied. A bus the outage leaves without a generator in service
+/// is PQ, and one it leaves with nothing is isolated.
 fn response_case(
     instance: &GoInstance,
-    contingency_case: &Case,
+    base_case: &Case,
     c: usize,
-    base: &OperatingPoint,
 ) -> Result<Case, PowerflowError> {
-    let mut case = instance.outages[c].apply(contingency_case)?;
+    let mut case = instance.outages[c].apply(base_case)?;
+    set_bus_types(&mut case);
     let rows = case.bus_indices();
-    let mut has_generator = vec![false; case.bus.len()];
-    for (k, generator) in case.generator.iter_mut().enumerate() {
-        let bus = rows[&generator.bus_label];
-        generator.pg_mw = base.pg_mw[k];
-        generator.qg_mvar = base.qg_mvar[k];
-        generator.vg_pu = base.vm_pu[bus];
-        has_generator[bus] |= generator.status;
-    }
-    for (i, bus) in case.bus.iter_mut().enumerate() {
-        bus.vm_pu = base.vm_pu[i];
-        bus.va_deg = base.va_deg[i];
-        bus.bus_type = match bus.bus_type {
-            BusType::Isolated => BusType::Isolated,
-            BusType::Ref if has_generator[i] => BusType::Ref,
-            _ if has_generator[i] => BusType::PV,
-            _ => BusType::PQ,
-        };
-    }
-    for shunt in &mut case.switched_shunt {
-        if shunt.status {
-            // A GO case has at most one switched shunt per bus
-            shunt.bs_mvar = base.bs_mvar[rows[&shunt.bus_label]];
-        }
-    }
     for &branch in &instance.outages[c].branches {
         for label in [case.branch[branch].from_label, case.branch[branch].to_label] {
             if left_with_nothing(&case, rows[&label]) {
@@ -356,6 +354,47 @@ fn response_case(
         }
     }
     Ok(case)
+}
+
+/// Sets `case` to `base`'s voltages, outputs and switched shunts, with each generator's set point
+/// its bus's voltage at `base` (the set point of 93 to 95).
+fn at_base(case: &mut Case, base: &OperatingPoint) {
+    let rows = case.bus_indices();
+    for (k, generator) in case.generator.iter_mut().enumerate() {
+        generator.pg_mw = base.pg_mw[k];
+        generator.qg_mvar = base.qg_mvar[k];
+        generator.vg_pu = base.vm_pu[rows[&generator.bus_label]];
+    }
+    for (i, bus) in case.bus.iter_mut().enumerate() {
+        bus.vm_pu = base.vm_pu[i];
+        bus.va_deg = base.va_deg[i];
+    }
+    for shunt in &mut case.switched_shunt {
+        if shunt.status {
+            // A GO case has at most one switched shunt per bus
+            shunt.bs_mvar = base.bs_mvar[rows[&shunt.bus_label]];
+        }
+    }
+    set_bus_types(case);
+}
+
+/// Makes each bus with a generator in service a PV bus, which holds its voltage, the reference
+/// staying one if it has one, and the other buses PQ, whatever `case`'s bus types: the evaluator
+/// holds every generator to (93 to 95). Isolated buses stay so.
+fn set_bus_types(case: &mut Case) {
+    let rows = case.bus_indices();
+    let mut has_generator = vec![false; case.bus.len()];
+    for generator in &case.generator {
+        has_generator[rows[&generator.bus_label]] |= generator.status;
+    }
+    for (bus, has_generator) in case.bus.iter_mut().zip(has_generator) {
+        bus.bus_type = match bus.bus_type {
+            BusType::Isolated => BusType::Isolated,
+            BusType::Ref if has_generator => BusType::Ref,
+            _ if has_generator => BusType::PV,
+            _ => BusType::PQ,
+        };
+    }
 }
 
 /// Whether nothing in service is at `case`'s bus row `row`: no branch, load, shunt or
