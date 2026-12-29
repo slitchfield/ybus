@@ -2747,6 +2747,23 @@ OUTPUT: best, as solution1.txt and solution2.txt
       9. **The responses at the best round,** by source, as S4's item 6, against S4's counts.
       10. **Times and peak memory:** the OPFs' and the responses', per round and in all. Round 0's
           time is S4's on this machine, so S4's survey isn't run again.
+
+      **The first run missed item 5 (2026-12-28)** and met the other hard items: Network 10's
+      scenario 2 took 634 s Offline and 642 s Real-Time, in 15 rounds. A round there grows from
+      21 s to 49 s, its OPF from 2 s to 28 s, as the cuts reach 283. **Decided with the
+      maintainer: 14 rounds at most, not 16,** the bar as it was, and the scenarios that went
+      past 14 rounds run again. Replayed from the first run's rounds, no other rule changed:
+
+      | Rounds at most | Slowest | Scenarios worse | By at most |
+      |---|---|---|---|
+      | 16 | 642 s | | |
+      | 15 | 642 s | 5 | 0.9% |
+      | **14** | 592 s | 8 | 1.1% |
+      | 13 | 543 s | 23 | 10% |
+      | 12 | 493 s | 27 | 10% |
+
+      Two things to weigh: 592 s is only 8 s inside the limit, and the default was chosen on the
+      survey's own scenarios.
 - [ ] **The survey:** the 240 scenarios scored by S2's evaluator, recorded in
       `docs/benchmarks/` against the bar, with the CHANGELOG entry. Its times are the
       i7-14700K's, where S1 to S5's were the i7-6600U laptop's, so S4's are taken from round 0

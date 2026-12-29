@@ -356,11 +356,11 @@ fn the_default_opf_factors_by_the_ldlt_with_amd_and_corrects_its_fall_back_s_ine
 
 #[test]
 fn the_defaults_are_those_the_trials_settled() {
-    // Item 6 of S6 in docs/ScopfChecklist.md
+    // Items 6 and 8 of S6 in docs/ScopfChecklist.md
     let o = AcScopfOptions::default();
     assert_eq!(
         (o.stall_rounds, o.max_rounds, o.min_improvement),
-        (5, 16, 1e-3)
+        (5, 14, 1e-3)
     );
     assert_eq!((o.voltage_margin_pu, o.voltage_price), (0.005, 1e5));
     assert_eq!(

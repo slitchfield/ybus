@@ -75,7 +75,7 @@ pub struct AcScopfOptions {
     /// How near its limit a cut must be at the last base case for the OPF to be given it, as a
     /// fraction of the branch's rating (by default 0.1)
     pub near_limit: f64,
-    /// The most rounds, round 0 included (by default 16)
+    /// The most rounds, round 0 included (by default 14)
     pub max_rounds: usize,
     /// The least fall in the best objective that counts as an improvement, as a fraction of it
     /// (by default 1e-3)
@@ -104,7 +104,7 @@ impl Default for AcScopfOptions {
             cuts_per_round: 50,
             overload_mva: 0.1,
             near_limit: 0.1,
-            max_rounds: 16,
+            max_rounds: 14,
             min_improvement: 1e-3,
             stall_rounds: 5,
         }
