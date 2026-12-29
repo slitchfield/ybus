@@ -11,6 +11,51 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/slitchfield/ybus/compare/v0.5.0...v0.6.0) - 2026-12-29
+
+### Other
+
+- Hold voltage bounds in the responses, and retry round 0 with the margin (S6)
+- Lower the AC SCOPF's round limit to 14 (S6 item 8)
+- Settle the AC SCOPF's defaults by trials (S6 item 6)
+- Add the AC SCOPF's example and trial settings (S6 item 6)
+- Add the AC SCOPF's loop, ac_scopf (S6 item 5)
+- Tighten the base case's voltages by the responses (S6 item 4)
+- Take the caller's linear constraints in the AC OPF (S6 item 3)
+- Reuse the base case's Jacobian across the responses (S6 item 2)
+- Answer the contingencies S4 left failing (S6 item 1)
+- Keep every cut version, factor by LDLᵀ, and make the DC survey resumable
+- Add the DC SCOPF's screening loop (S5 items 5 and 6)
+- Add the DC contingency cuts (S5 item 4)
+- Add the DC contingency check (S5 item 3)
+- Add the caller's constraints to the DC OPF (S5 item 2)
+- Add soft limits to the DC OPF (S5 item 1)
+- Merge pull request #138 from slitchfield/dev/scopf-s4
+- Record S4's survey: power flow responses on all 240 GO scenarios
+- Write S4's survey bar, and add the responses to the SCOPF survey
+- Answer each contingency by a power flow: scopf::response
+- Switch voltage control both ways at reactive limits: ReactiveLimits::TwoWay
+- Hold a distributed slack's generators within their real power limits
+- Distribute the AC power flow's slack over weighted generators
+- Trim the three slowest parallel-equals-serial tests
+- Write S3's survey bar, and add the soft baseline to its script
+- Defer the soft limits' robustness to goal 7, and check the data
+- Add soft limits to the AC OPF, priced in Challenge 1's blocks
+- Limit current-rated branches by current in the AC OPF
+- Give each branch a rating kind: apparent power or current
+- Write the evaluator survey's bar, and its script
+- Cross-check the evaluator against evaluation.py
+- Carry a base case over to the contingencies, for the baseline
+- Build the c_slack solution and score with it
+- Port the competition's evaluator
+- Read and write the SCOPF's solution files
+- Add the SCOPF's solution types
+- Fall back from MIPS to the predictor-corrector method in the OPFs
+- Rework the GO survey's diagnosis for continuous switched shunts
+- Make switched shunts AC OPF variables, with a Fixed opt-out
+- Keep switched shunts in a list of their own on Case
+- Mark Case and the OPF solutions non_exhaustive, and add Case::new
+
 ### Added
 
 #### `ybus_powerflow`
