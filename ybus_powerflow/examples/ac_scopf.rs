@@ -21,7 +21,7 @@ use ybus_powerflow::scopf::evaluation::Evaluator;
 
 const HEADER: &str = "scenario,contingencies,stop,rounds,best_round,round0_objective,objective,\
     cost,base_penalty,contingency_penalty,infeasible,max_hard_violation,c_slack,score,\
-    rescored_gap,power_flow,no_participants,failed,voltage,costlier,fell_back,cuts_dropped,\
+    rescored_gap,power_flow,no_participants,failed,voltage,costlier,held,fell_back,cuts_dropped,\
     iterations_max,solve_seconds,response_seconds,loop_seconds,read_seconds";
 
 fn main() {
@@ -106,7 +106,7 @@ fn run(scenario: &Path, out: &Path, options: &AcScopfOptions) -> Result<(), Stri
     let respond: f64 = rounds.iter().map(|r| r.response_time.as_secs_f64()).sum();
     println!(
         "{},{},{stop},{},{},{:?},{:?},{:?},{:?},{contingency_penalty:?},{},{:?},{c_slack:?},\
-         {:?},{:?},{},{},{},{},{},{},{},{},{solve:.3},{respond:.3},{loop_seconds:.3},\
+         {:?},{:?},{},{},{},{},{},{},{},{},{},{solve:.3},{respond:.3},{loop_seconds:.3},\
          {read_seconds:.3}",
         scenario.display(),
         instance.outages.len(),
@@ -125,6 +125,7 @@ fn run(scenario: &Path, out: &Path, options: &AcScopfOptions) -> Result<(), Stri
         sources.failed,
         sources.infeasible,
         sources.costlier,
+        sources.voltage_held,
         rounds.iter().filter(|r| r.fell_back).count(),
         rounds.iter().map(|r| r.cuts_dropped).sum::<usize>(),
         rounds.iter().map(|r| r.iterations).max().unwrap_or(0),
@@ -136,14 +137,14 @@ fn run(scenario: &Path, out: &Path, options: &AcScopfOptions) -> Result<(), Stri
 fn rounds_csv(solution: &AcScopfSolution) -> String {
     let mut text = String::from(
         "round,objective,cost,infeasible,power_flow,no_participants,failed,voltage,costlier,\
-         cuts,targets,cuts_dropped,cuts_added,cuts_tightened,targets_moved,fell_back,iterations,\
+         held,margin,cuts,targets,cuts_dropped,cuts_added,cuts_tightened,targets_moved,fell_back,iterations,\
          solve_seconds,response_seconds\n",
     );
     for (r, round) in solution.rounds.iter().enumerate() {
         let sources = round.sources;
         writeln!(
             text,
-            "{r},{:?},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.3}",
+            "{r},{:?},{:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.3}",
             round.objective,
             round.cost,
             round.infeasible,
@@ -152,6 +153,8 @@ fn rounds_csv(solution: &AcScopfSolution) -> String {
             sources.failed,
             sources.infeasible,
             sources.costlier,
+            sources.voltage_held,
+            round.margin,
             round.cuts,
             round.targets,
             round.cuts_dropped,

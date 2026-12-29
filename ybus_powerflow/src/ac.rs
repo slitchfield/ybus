@@ -454,6 +454,13 @@ pub struct DistributedSlack {
     /// default, when such a solve is `RealPowerLimitsInfeasible`. Never used while a weighted
     /// generator can still move.
     pub imbalance_weights: Option<Vec<f64>>,
+    /// Voltage magnitude bounds to hold, `(lower, upper)` per case bus row (p.u.), lower no more
+    /// than upper. A connected bus that doesn't hold its voltage, a PQ bus or one held at its
+    /// reactive limits, and that would pass a bound is held at it, and its reactive power is then
+    /// left out of balance by what that takes ([`AcSolution::voltage_held`]). It's let go once
+    /// the bound no longer needs it. A bus that holds its voltage keeps its set point, whatever
+    /// its bounds. `None` by default: no bounds.
+    pub voltage_bounds: Option<Vec<(f64, f64)>>,
 }
 
 impl DistributedSlack {
@@ -464,6 +471,7 @@ impl DistributedSlack {
             weights,
             real_power_limits: false,
             imbalance_weights: None,
+            voltage_bounds: None,
         }
     }
 }
@@ -527,6 +535,11 @@ pub struct AcSolution {
     /// With a [`DistributedSlack`]'s `real_power_limits`, the case generator rows held at a
     /// real power limit at the solution, in row order. Empty otherwise.
     pub real_limited_generators: Vec<usize>,
+    /// With [`DistributedSlack::voltage_bounds`], the case bus rows held at a voltage bound, in
+    /// row order, each with the reactive power it's left out of balance by (MVAr): positive at a
+    /// lower bound, where the bus falls short, and negative at an upper one, in surplus. Empty
+    /// otherwise.
+    pub voltage_held: Vec<(usize, f64)>,
 }
 
 /// The unknowns of a power flow, in MATPOWER's order, and a distributed slack's `Δ` if there
@@ -736,6 +749,22 @@ impl AcModel {
                 Some(weights)
             }
         };
+        // The voltage bounds by internal bus
+        let voltage_bounds: Option<Vec<(f64, f64)>> = match &slack.voltage_bounds {
+            None => None,
+            Some(bounds) => {
+                if bounds.len() != case.bus.len() {
+                    return invalid("the voltage bounds need one pair per bus");
+                }
+                // A NaN fails the comparison too
+                if !bounds.iter().all(|(lower, upper)| lower <= upper) {
+                    return invalid(
+                        "a voltage bound isn't a number, or a lower one is above its upper",
+                    );
+                }
+                Some(topology.bus_rows.iter().map(|&row| bounds[row]).collect())
+            }
+        };
         let two_way = options.reactive_limits == ReactiveLimits::TwoWay;
         if two_way {
             if let Some(&row) = topology.gen_rows.iter().find(|&&row| {
@@ -773,7 +802,9 @@ impl AcModel {
         let mut held: Vec<Option<f64>> = vec![None; case.generator.len()];
         // Each bus held at its reactive limits: `Some(true)` at the upper ones
         let mut reactive: Vec<Option<bool>> = vec![None; nb];
-        let mut seen = vec![(held.clone(), reactive.clone())];
+        // Each bus held at a voltage bound: `Some(true)` at the upper one
+        let mut bounded: Vec<Option<bool>> = vec![None; nb];
+        let mut seen = vec![(held.clone(), reactive.clone(), bounded.clone())];
         let mut working = Cow::Borrowed(case);
         let mut v = self.start(case, &roles);
         // One Jacobian for every round, the base case's if it covers this network
@@ -788,7 +819,11 @@ impl AcModel {
         // What the buses take per unit of imbalance weight (p.u.), once every weighted
         //   generator is held; `delta` then stays the one that held them
         let mut left = 0.0;
-        let max_rounds = 2 * (weighted.len() + if two_way { controlled.len() } else { 0 }) + 2;
+        let max_rounds = 2
+            * (weighted.len()
+                + if two_way { controlled.len() } else { 0 }
+                + if voltage_bounds.is_some() { nb } else { 0 })
+            + 2;
         for round in 1.. {
             let mut weights = vec![0.0; topology.bus_rows.len()];
             for (&row, &bus) in topology.gen_rows.iter().zip(&topology.gen_buses) {
@@ -818,6 +853,8 @@ impl AcModel {
                 .chain(pq.iter().filter(|&&bus| bus != reference))
                 .copied()
                 .collect();
+            // One held at a voltage bound has its angle unknown alone, and no reactive balance
+            pq.retain(|&bus| bounded[bus].is_none());
             let unknowns = Unknowns {
                 pq,
                 pv_pq,
@@ -958,7 +995,51 @@ impl AcModel {
                     }
                 }
             }
-            if !changed && switched.is_empty() {
+            // Each bus's voltage bounds: held at one it passes, and let go once the imbalance that
+            //   takes has the wrong sign for the bound, or the bus holds its voltage again
+            let mut at_bound = vec![];
+            let mut voltage_held = vec![];
+            if let Some(bounds) = &voltage_bounds {
+                const VIOLATION: f64 = 1e-6;
+                let mut holds_voltage = vec![false; nb];
+                for &bus in &controlled {
+                    holds_voltage[bus] = reactive[bus].is_none();
+                }
+                for bus in 0..nb {
+                    let (lower, upper) = bounds[bus];
+                    let vm = solved.v[bus].norm();
+                    let next = if holds_voltage[bus] {
+                        None
+                    } else if let Some(at_upper) = bounded[bus] {
+                        let current = (self.ybus.outer(bus))
+                            .map(|(cols, values)| {
+                                (cols.iter().zip(values))
+                                    .fold(Complex::new(0.0, 0.0), |sum, (&j, &y)| {
+                                        sum + y * solved.v[j]
+                                    })
+                            })
+                            .expect("bus indices are in range");
+                        let short = (solved.v[bus] * current.conj() - sbus[bus]).im;
+                        let row = topology.bus_rows[bus];
+                        voltage_held.push((row, short * self.base_mva));
+                        let needed = if at_upper { -short } else { short };
+                        (needed > -VIOLATION).then_some(at_upper)
+                    } else if vm > upper + VIOLATION {
+                        Some(true)
+                    } else if vm < lower - VIOLATION {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    if next != bounded[bus] {
+                        bounded[bus] = next;
+                        at_bound.push(bus);
+                    }
+                }
+            }
+            if !changed && switched.is_empty() && at_bound.is_empty() {
+                voltage_held.sort_unstable_by_key(|&(row, _)| row);
+                result.voltage_held = voltage_held;
                 for &row in &topology.gen_rows {
                     result.pg_mw[row] = match held[row] {
                         Some(limit) => limit,
@@ -982,7 +1063,7 @@ impl AcModel {
                 }
                 return Ok(result);
             }
-            let state = (held.clone(), reactive.clone());
+            let state = (held.clone(), reactive.clone(), bounded.clone());
             if round == max_rounds || seen.contains(&state) {
                 return Err(PowerflowError::SwitchingDidNotSettle { rounds: round });
             }
@@ -1017,6 +1098,17 @@ impl AcModel {
                         let magnitude = v[bus].norm();
                         v[bus] *= set_point[bus] / magnitude;
                     }
+                }
+            }
+            for &bus in &at_bound {
+                if let (Some(at_upper), Some(bounds)) = (bounded[bus], &voltage_bounds) {
+                    let bound = if at_upper {
+                        bounds[bus].1
+                    } else {
+                        bounds[bus].0
+                    };
+                    let magnitude = v[bus].norm();
+                    v[bus] *= bound / magnitude;
                 }
             }
         }
@@ -1811,6 +1903,7 @@ impl AcModel {
             delta_mw: None,
             imbalance_mw: 0.0,
             real_limited_generators: vec![],
+            voltage_held: vec![],
         }
     }
 }

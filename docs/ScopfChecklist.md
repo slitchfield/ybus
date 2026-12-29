@@ -2777,20 +2777,38 @@ OUTPUT: best, as solution1.txt and solution2.txt
       - **9 loops ended on a failed OPF,** 4 in round 0. Those 4 are feasible, and 3 solve with
         the loop's voltage margin.
 
-**Follow-ups from the survey,** not started:
-- **Round 0 again with the voltage margin** when its OPF fails.
-- **Responses that keep a voltage bound** when they'd miss it by little, in place of the base
-  case carried over: the largest penalties left.
+- [x] **Round 0 again with the voltage margin,** when its OPF fails without it (a follow-up from
+      the survey, taken up with the maintainer 2026-12-29). The margin's points all lie within the
+      limits, so its solution is one of the untightened problem's. If it fails too, the first
+      failure's answer stands, as now, and a round's record says whether its OPF had the margin.
+- [x] **Responses that hold a voltage bound** (likewise). Where a contingency's power flow leaves
+      buses outside their emergency bounds, it's solved again with each such bus held at its
+      bound, the reactive power that takes left as an imbalance at the bus, which the evaluator
+      prices, where a voltage past its bound is infeasible at any size.
+      - **In the power flow:** a voltage bound per bus for the distributed slack, switched as the
+        reactive limits are: a bus that doesn't hold its voltage is held at a bound it passes,
+        and let go once the bound no longer needs the imbalance.
+      - **In the response:** the held solution stands if it's feasible and costs no more than the
+        base case carried over. The source keeps the first power flow's excesses, so the loop's
+        voltage targets tighten as before.
+      - **The bar for both, written before they run:** the survey again, all 240 scenarios as
+        before. 144 can change, those with a round holding a voltage discard or a failed round
+        0. The other 96 are to give the survey's rounds exactly.
+        1. The survey's hard items 1 to 5 hold.
+        2. The survey's scenarios over 25% on Networks 05 and 10 with no failed power flow end
+           within 25% of their cost, or are diagnosed.
+        3. Of the four loops that failed in round 0, the three the margin solves go on past it.
+        4. A scenario over 1% worse than in the survey is diagnosed.
 
 **Left for later:** responses that move the shunts, and contingencies inside the OPF, both
-waiting on goal 7. S7 is kept as it is; whether item 8 already covers it is to be decided with the
-maintainer.
+waiting on goal 7.
 
 ## Phase S7: The survey
 
-Coarse. Every scenario of the Original Datasets (S0) solved and scored by S2's evaluator, under
-a bar written before it runs: feasibility, and the score against `c_slack` and our own earlier
-runs. Recorded in `docs/benchmarks/` with times, as the reader's survey was.
+- [x] **Covered by S6's survey** (decided with the maintainer, 2026-12-29): every scenario solved
+      and scored by S2's evaluator, under a bar written before it ran, against `c_slack` and S4's
+      record, with times
+      ([`scopf-s6-ac-2026-12-28.md`](benchmarks/scopf-s6-ac-2026-12-28.md)).
 
 ## Later
 

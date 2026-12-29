@@ -1013,6 +1013,131 @@ fn imbalance_weights_that_do_not_fit_are_refused() {
     assert_eq!(refused(&case, vec![0.0, 0.0, 0.0, 1.0]), nowhere);
 }
 
+/// A slack over both generators with every bus's voltage held in `bounds`
+fn within(bounds: Vec<(f64, f64)>) -> DistributedSlack {
+    let mut slack = DistributedSlack::new(vec![1.0, 1.0]);
+    slack.voltage_bounds = Some(bounds);
+    slack
+}
+
+/// `case` with the reactive power each held bus is left short of taken off its load, which the
+/// solution then balances
+fn supplied(case: &Case, solution: &AcSolution) -> Case {
+    let mut case = case.clone();
+    for &(row, mvar) in &solution.voltage_held {
+        case.bus[row].qd_mvar -= mvar;
+    }
+    case
+}
+
+const ANY: (f64, f64) = (0.0, f64::INFINITY);
+
+#[test]
+fn a_voltage_bound_holds_a_load_bus_at_the_price_of_its_reactive_balance() {
+    let case = network();
+    let options = AcOptions::default();
+    let free = ac_power_flow_distributed(&case, &options, &within(vec![ANY; 4])).unwrap();
+    assert!(free.voltage_held.is_empty());
+    let vm = free.vm_pu[2];
+    // Bus 3 held 0.01 p.u. under where it settles, in surplus, and as far over, short
+    for (bounds, bound, sign) in [
+        ((0.0, vm - 0.01), vm - 0.01, -1.0),
+        ((vm + 0.01, 2.0), vm + 0.01, 1.0),
+    ] {
+        let slack = within(vec![ANY, ANY, bounds, ANY]);
+        let solution = ac_power_flow_distributed(&case, &options, &slack).unwrap();
+        assert!((solution.vm_pu[2] - bound).abs() < 1e-12);
+        let [(2, mvar)] = solution.voltage_held[..] else {
+            panic!("{:?}", solution.voltage_held);
+        };
+        assert!(mvar * sign > 1.0, "{mvar}");
+        // With that much more load or less, the bus settles at the bound by itself
+        let eased = supplied(&case, &solution);
+        assert_physical(&eased, &solution);
+        let same = ac_power_flow_distributed(&eased, &options, &within(vec![ANY; 4])).unwrap();
+        assert!((same.vm_pu[2] - bound).abs() < 1e-8);
+        assert!((same.pg_mw[0] - solution.pg_mw[0]).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn voltage_bounds_nothing_passes_change_nothing() {
+    let case = network();
+    let options = AcOptions::default();
+    let plain = DistributedSlack::new(vec![1.0, 1.0]);
+    let free = ac_power_flow_distributed(&case, &options, &plain).unwrap();
+    // Buses 1 and 2 hold their set points, whatever their bounds
+    let bounds = vec![(0.5, 0.9), (1.1, 1.2), (0.9, 1.1), (0.9, 1.1)];
+    let solution = ac_power_flow_distributed(&case, &options, &within(bounds)).unwrap();
+    assert_eq!(solution, free);
+}
+
+#[test]
+fn a_bus_held_at_a_voltage_bound_is_let_go_when_another_mends_it() {
+    // Buses 3 and 4 both pass their upper bounds, but bus 3's hold brings bus 4 well under its
+    //   own, where holding it would take power the wrong way
+    let case = network();
+    let options = AcOptions::default();
+    let free = ac_power_flow_distributed(&case, &options, &within(vec![ANY; 4])).unwrap();
+    let bounds = vec![
+        ANY,
+        ANY,
+        (0.0, free.vm_pu[2] - 0.05),
+        (0.0, free.vm_pu[3] - 0.001),
+    ];
+    let solution = ac_power_flow_distributed(&case, &options, &within(bounds)).unwrap();
+    let held: Vec<usize> = solution.voltage_held.iter().map(|&(row, _)| row).collect();
+    assert_eq!(held, [2]);
+    assert!(solution.vm_pu[3] < free.vm_pu[3] - 0.01);
+    assert_physical(&supplied(&case, &solution), &solution);
+}
+
+#[test]
+fn a_bus_at_its_reactive_limit_is_held_at_a_voltage_bound() {
+    let mut case = network();
+    let free = ac_power_flow(&case).unwrap();
+    case.generator[1].qmax_mvar = free.qg_mvar[1] - 20.0;
+    case.generator[1].qmin_mvar = -300.0;
+    let options = with_limits(ReactiveLimits::TwoWay);
+    let limited = ac_power_flow_distributed(&case, &options, &within(vec![ANY; 4])).unwrap();
+    assert_eq!(limited.limited_generators, [1]);
+    let bound = limited.vm_pu[1] + 1e-3;
+    assert!(bound < case.generator[1].vg_pu);
+    let bounds = vec![ANY, (bound, 2.0), ANY, ANY];
+    let solution = ac_power_flow_distributed(&case, &options, &within(bounds)).unwrap();
+    assert!((solution.vm_pu[1] - bound).abs() < 1e-12);
+    // Its generator stays at the limit, and the rest is the imbalance
+    assert_eq!(solution.limited_generators, [1]);
+    assert_eq!(solution.qg_mvar[1], case.generator[1].qmax_mvar);
+    assert_eq!(solution.voltage_held.len(), 1);
+    assert!(solution.voltage_held[0].1 > 0.0);
+    assert_physical(&supplied(&case, &solution), &solution);
+    assert_complementary(&case, &solution);
+}
+
+#[test]
+fn voltage_bounds_that_do_not_fit_are_refused() {
+    let case = network();
+    let refused = |bounds: Vec<(f64, f64)>| match ac_power_flow_distributed(
+        &case,
+        &AcOptions::default(),
+        &within(bounds),
+    ) {
+        Err(PowerflowError::InvalidSlack { reason }) => reason,
+        other => panic!("expected InvalidSlack, got {other:?}"),
+    };
+    assert_eq!(
+        refused(vec![ANY; 3]),
+        "the voltage bounds need one pair per bus"
+    );
+    for bad in [(1.1, 0.9), (f64::NAN, 1.1), (0.9, f64::NAN)] {
+        assert_eq!(
+            refused(vec![ANY, ANY, bad, ANY]),
+            "a voltage bound isn't a number, or a lower one is above its upper"
+        );
+    }
+}
+
 /// GO Challenge 1's PV/PQ conditions (equations 94 and 95, as the evaluator measures them) at
 /// every generator in service at a bus holding its voltage in `case`: below its set point, the
 /// generator is at its upper reactive limit; above it, at its lower one.

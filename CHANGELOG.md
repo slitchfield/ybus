@@ -214,6 +214,8 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   factor by the pivoted LDLᵀ with AMD, the fall-back correcting its inertia. On GO Network 01's
   first scenario the objective falls from 10.2 million to 32.7 thousand $/h, and on Network
   10's from 19.0 million to 572 thousand.
+  - If round 0's OPF fails, it's tried again with the voltage margin. `AcScopfRound::margin`
+    says whether a round's OPF had it.
   - It stops after 5 rounds without a 0.1% improvement, 14 at most, as trials on Challenge 1's
     five networks and their survey settled (`docs/ScopfChecklist.md`).
   - The `ac_scopf` example, and `scripts/benchmark-scopf.sh`'s `YBUS_BENCH_AC=1` mode, which
@@ -221,6 +223,12 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   - Surveyed on all 240 scenarios of Challenge 1's original bundles
     (`docs/benchmarks/scopf-s6-ac-2026-12-28.md`): every solution is feasible and better than
     S4's, at 3.5% of its objective by the geometric mean, in at most 592 s on an i7-14700K.
+- **Voltage bounds in the distributed slack, `DistributedSlack::voltage_bounds`** (goal 3, phase
+  S6): a bus that would pass its bound is held at it, its reactive power left out of balance by
+  what that takes (`AcSolution::voltage_held`). `scopf::response` uses it for a contingency whose
+  power flow takes a voltage past its emergency bound, which was discarded for the base case
+  carried over before. `ResponseSource::PowerFlow` reports `voltage_held` and the
+  `voltage_excess` it had without that, and `SourceCounts` counts them.
 - **`DcCheck::output_cuts`** (goal 3, phase S6): the DC contingency cuts written on the
   generators' outputs alone, for an AC OPF.
 - **The DC contingency check, `scopf::dc::DcCheck`** (goal 3, phase S5): for a base case DC

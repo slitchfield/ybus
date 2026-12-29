@@ -59,7 +59,10 @@ fn solved_base(instance: &GoInstance) -> OperatingPoint {
 
 fn excesses(source: &ResponseSource) -> &[VoltageExcess] {
     match source {
-        ResponseSource::CarriedOver(Fallback::Infeasible { voltage_excess, .. }) => voltage_excess,
+        ResponseSource::PowerFlow { voltage_excess, .. }
+        | ResponseSource::CarriedOver(Fallback::Infeasible { voltage_excess, .. }) => {
+            voltage_excess
+        }
         _ => &[],
     }
 }
@@ -74,9 +77,9 @@ fn short_of(test: &str, qmin: &str, qmax: &str, past: f64) -> (f64, Response, Op
     assert!(matches!(free.source, ResponseSource::PowerFlow { .. }));
     let vm = free.solution.point.vm_pu[2];
     let bounds = if vm > base.vm_pu[2] {
-        (0.5, vm - past)
+        (0.1, vm - past)
     } else {
-        (vm + past, 1.5)
+        (vm + past, 2.5)
     };
     let narrow = instance(&format!("{test}_narrow"), qmin, qmax, bounds);
     let response = respond(&Evaluator::new(&narrow).unwrap(), GEN_3_1_OUT, &base).unwrap();
@@ -84,7 +87,7 @@ fn short_of(test: &str, qmin: &str, qmax: &str, past: f64) -> (f64, Response, Op
 }
 
 #[test]
-fn a_discarded_response_lists_the_voltages_past_their_bounds() {
+fn a_voltage_past_its_bound_is_held_there_and_the_excess_listed() {
     // Held at −3 MVAr, bus 3's voltage rises; held at 0.5, it falls
     for (test, qmin, qmax, sign) in [
         ("rises", "-3.0", "30.0", 1.0),
@@ -96,13 +99,61 @@ fn a_discarded_response_lists_the_voltages_past_their_bounds() {
         assert_eq!(listed.len(), 1, "{:?}", response.source);
         assert_eq!(listed[0].bus, 2);
         assert!((listed[0].excess_pu - sign * 5e-4).abs() < 1e-9);
+        // The response stands, held at the bound for a small price
+        let ResponseSource::PowerFlow {
+            iterations: held_iterations,
+            voltage_held: 1,
+            ..
+        } = response.source
+        else {
+            panic!("{:?}", response.source);
+        };
+        let held = response.solution.point.vm_pu[2];
+        assert!((held - (vm - sign * 5e-4)).abs() < 1e-9, "{held}");
+        assert!(!response.evaluation.infeasible);
+        let short = response.evaluation.violations.q_balance;
+        assert_eq!(short.row, Some(2));
+        assert!((1e-4..0.05).contains(&short.value), "{short:?}");
+        // With the bound past the generator's set point too, the rise settles, held 0.3 p.u. down,
+        //   the only feasible answer at any price. The fall doesn't, its generator's voltage
+        //   control and the bound switching each other off, so the base case is carried over
+        let (vm, response, base) = short_of(&format!("{test}_far"), qmin, qmax, 0.3);
+        assert!((excesses(&response.source)[0].excess_pu - sign * 0.3).abs() < 1e-9);
+        let point = &response.solution.point;
+        if sign > 0.0 {
+            assert!((point.vm_pu[2] - (vm - 0.3)).abs() < 1e-9);
+            assert!(!response.evaluation.infeasible);
+        } else {
+            assert!(matches!(
+                response.source,
+                ResponseSource::CarriedOver(Fallback::Infeasible { .. })
+            ));
+            assert_eq!(point.vm_pu, base.vm_pu);
+        }
         // Within the tolerance, the response stands
         let (_, response, _) = short_of(&format!("{test}_little"), qmin, qmax, 5e-5);
-        assert!(matches!(response.source, ResponseSource::PowerFlow { .. }));
+        assert!(matches!(
+            response.source,
+            ResponseSource::PowerFlow {
+                voltage_held: 0,
+                ..
+            }
+        ));
+        assert!(excesses(&response.source).is_empty());
+        // The one held is solved both ways, the second starting from the base case again, so it
+        //   takes over twice the iterations of the one that stands
+        let ResponseSource::PowerFlow { iterations, .. } = response.source else {
+            unreachable!("matched above");
+        };
+        assert!(
+            held_iterations > 2 * iterations,
+            "{held_iterations} {iterations}"
+        );
     }
 }
 
-/// The AC OPF within `targets`, every contingency's response to it, and the voltage fall-backs
+/// The AC OPF within `targets`, every contingency's response to it, and how many had voltages
+/// past their bounds
 fn round(instance: &GoInstance, targets: &VoltageTargets) -> (f64, Responses, usize) {
     let mut case = instance.case.clone();
     targets.set_bounds(&mut case).unwrap();
@@ -128,7 +179,7 @@ fn round(instance: &GoInstance, targets: &VoltageTargets) -> (f64, Responses, us
 }
 
 #[test]
-fn tightening_network_01_leaves_fewer_voltage_fall_backs_and_a_lower_objective() {
+fn tightening_network_01_leaves_fewer_voltages_to_hold_and_a_lower_objective() {
     let Some(dir) = common::go_c1_dir() else {
         return;
     };

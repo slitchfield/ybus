@@ -2,7 +2,8 @@
 //! bounds (goal 3, phase S6 of `docs/ScopfChecklist.md`).
 //!
 //! A response ([`respond_all`](super::response::respond_all)) moves the voltages from the base
-//! case's, and one that leaves a bus outside its emergency bounds is discarded, at a price.
+//! case's, and one that leaves a bus outside its emergency bounds is held at them, or discarded
+//! where it can't be, either at a price.
 //! [`VoltageTargets`] holds two things that prevent it in the next base case:
 //!
 //! - **A margin,** hard and the same at every bus, inside the base case's bounds
@@ -90,7 +91,9 @@ impl VoltageTargets {
     /// Tightens the targets by `responses`, those to the last base case: a bus above its upper
     /// emergency bound in any contingency gets an upper target, its base case voltage less its
     /// largest excess, and one below its lower bound a lower target likewise. The excesses are
-    /// the discarded responses' ([`Fallback::Infeasible`]): one that stands has none.
+    /// those of the power flows whose voltages were then held at their bounds
+    /// ([`ResponseSource::PowerFlow`]'s `voltage_excess`) or that were discarded
+    /// ([`Fallback::Infeasible`]'s).
     ///
     /// A target is never loosened. It stays within the margin's bounds, and 0.001 p.u. from the
     /// bus's other target. Returns how many buses' targets moved.
@@ -103,7 +106,8 @@ impl VoltageTargets {
         self.check(base.len())?;
         let excesses = (responses.sources.iter())
             .filter_map(|source| match source {
-                ResponseSource::CarriedOver(Fallback::Infeasible { voltage_excess, .. }) => {
+                ResponseSource::PowerFlow { voltage_excess, .. }
+                | ResponseSource::CarriedOver(Fallback::Infeasible { voltage_excess, .. }) => {
                     Some(voltage_excess)
                 }
                 _ => None,

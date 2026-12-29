@@ -282,9 +282,9 @@ fn a_voltage_past_its_emergency_bound_gets_the_margin_and_then_a_target() {
     let [first, second, ..] = &solution.rounds[..] else {
         panic!("{:?}", solution.rounds);
     };
-    assert_eq!((first.sources.infeasible, first.targets), (1, 0));
+    assert_eq!((first.sources.voltage_held, first.targets), (1, 0));
     assert_eq!((first.targets_moved, second.targets), (1, 1));
-    assert_eq!(second.sources.infeasible, 0);
+    assert_eq!(second.sources.voltage_held, 0);
     assert_eq!(solution.stop, AcScopfStop::NothingToTighten);
     // With one, round 1 tries the margin alone first
     let solution = ac_scopf(&evaluator, &AcScopfOptions::default()).unwrap();
@@ -292,8 +292,44 @@ fn a_voltage_past_its_emergency_bound_gets_the_margin_and_then_a_target() {
     let [first, second, ..] = &solution.rounds[..] else {
         panic!("{:?}", solution.rounds);
     };
-    assert_eq!((first.sources.infeasible, first.targets_moved), (1, 0));
+    assert_eq!((first.sources.voltage_held, first.targets_moved), (1, 0));
+    assert_eq!((first.margin, second.margin), (false, true));
     assert_eq!(second.targets, 0);
+}
+
+#[test]
+fn a_first_opf_that_fails_is_solved_with_the_voltage_margin() {
+    // At 155 MW the OPF takes 16 iterations, and 14 with bounds 0.02 p.u. tighter
+    let instance = loaded_ring("ac_scopf_margin", 155.0);
+    let evaluator = Evaluator::new(&instance).unwrap();
+    let mut options = at_most(15);
+    options.voltage_margin_pu = 0.02;
+    let solution = ac_scopf(&evaluator, &options).unwrap();
+    check_answer(&evaluator, &solution);
+    assert!(solution.rounds.len() > 1, "{:?}", solution.stop);
+    assert!(solution.rounds[0].margin);
+    // Where it solves as it is, it has none
+    let solution = ac_scopf(&evaluator, &at_most(16)).unwrap();
+    assert!(!solution.rounds[0].margin && solution.rounds[1].margin);
+    // Without a margin to try, the loop stops there, on the first failure's answer
+    options.voltage_margin_pu = 0.0;
+    let solution = ac_scopf(&evaluator, &options).unwrap();
+    assert!(
+        matches!(solution.stop, AcScopfStop::NotConverged { round: 0, .. }),
+        "{:?}",
+        solution.stop
+    );
+    assert!(!solution.rounds[0].margin);
+    // A voltage past its bound with the margin in round 0 gets its target at once: at 100 MW the
+    //   OPF takes 13 iterations, and 12 with the margin
+    let instance = volts_ring("ac_scopf_margin_volts");
+    let evaluator = Evaluator::new(&instance).unwrap();
+    let mut options = at_most(12);
+    options.voltage_margin_pu = 0.02;
+    let solution = ac_scopf(&evaluator, &options).unwrap();
+    let first = &solution.rounds[0];
+    assert!(first.margin && first.sources.voltage_held > 0);
+    assert!(first.targets_moved > 0);
 }
 
 #[test]
@@ -310,6 +346,7 @@ fn an_opf_that_never_converges_stops_the_loop_with_the_best_round_so_far() {
     assert_eq!(solution.stop, stop(0, 5));
     assert_eq!((solution.best_round, solution.rounds.len()), (0, 1));
     assert_eq!(cuts(&solution.rounds[0]), (0, 0, 0, 0));
+    assert!(!solution.rounds[0].margin);
     // In round 1, with no cuts to drop: only it has a voltage target, at a price no solver
     //   can work with
     let instance = volts_ring("ac_scopf_never_later");
@@ -416,14 +453,15 @@ fn network_01_s_answer_is_nearly_all_generation_cost() {
     let evaluator = Evaluator::new(&instance).unwrap();
     let solution = ac_scopf(&evaluator, &AcScopfOptions::default()).unwrap();
     check_answer(&evaluator, &solution);
-    // Measured: 1.018e7 $/h, then 2.38e6, 3.269e4 (the best), 3.367e4 and 3.278e4, the cost
-    //   3.18e4 of the best; 69 voltage fall-backs, 3 and none
+    // Measured: 5.39e6 $/h, 3 power flows failing, then 1.790e5, 3.287e4 and 3.279e4 (the
+    //   best), its cost 3.17e4; 69 responses with a voltage held, 6 and none
     assert_eq!(solution.stop, AcScopfStop::NothingToTighten);
-    assert!(solution.rounds[0].objective > 1.0e7);
+    assert!(solution.rounds[0].objective > 5.0e6);
     assert!(solution.evaluation.objective < 3.302e4);
     assert!(solution.evaluation.penalty < 0.05 * solution.evaluation.cost);
-    assert!(solution.rounds[0].sources.infeasible > 50);
-    assert_eq!(solution.rounds[solution.best_round].sources.infeasible, 0);
+    assert!(solution.rounds[0].sources.voltage_held > 50);
+    assert!(solution.rounds.iter().all(|r| r.sources.infeasible == 0));
+    assert_eq!(solution.rounds[solution.best_round].sources.voltage_held, 0);
     assert!(solution.rounds[solution.best_round].targets > 0);
 }
 

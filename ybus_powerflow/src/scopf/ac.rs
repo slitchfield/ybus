@@ -2,7 +2,8 @@
 //! loop around one AC base case, tightened each round by what its contingencies' responses show.
 //!
 //! - **Round 0** is the AC OPF of the instance's case, as it is, and each contingency's
-//!   response to it ([`respond_all`]).
+//!   response to it ([`respond_all`]). If that OPF fails, it's tried again with the voltage
+//!   margin, whose points are all within the case's limits.
 //! - **Each later round** solves the AC OPF again, tightened, answers every contingency from
 //!   the new base case, and scores the solution by the competition's evaluator.
 //! - **The answer is the best round's,** so it never scores worse than round 0's.
@@ -14,7 +15,8 @@
 //! **What's tightened:**
 //!
 //! - **Voltages,** by [`VoltageTargets`]: every bus's bounds by a margin from round 1 on, and
-//!   soft targets at the buses that a response still leaves past their emergency bounds.
+//!   soft targets at the buses that a response's power flow still takes past their emergency
+//!   bounds, whether it was then held at them or discarded.
 //! - **Branch flows,** by cuts. Each contingency's worst line and worst transformer, if over the
 //!   rating by more than [`overload_mva`](AcScopfOptions::overload_mva), are candidates, those of
 //!   a discarded response included, and each round cuts the
@@ -29,7 +31,7 @@
 //! cut is kept, but the OPF gets only those within [`near_limit`](AcScopfOptions::near_limit) of
 //! their limits at the last base case, since the rest cost time and can stop it converging.
 //!
-//! **When an OPF fails,** its fall-back included, it's tried once more without the round's new
+//! **When a later OPF fails,** its fall-back included, it's tried once more without the round's new
 //! cuts, which are dropped. If that fails too, or there were none, the loop stops with the best
 //! round so far.
 
@@ -125,7 +127,8 @@ pub enum AcScopfStop {
     /// [`max_rounds`](AcScopfOptions::max_rounds) rounds were solved
     RoundLimit,
     /// A round's AC OPF didn't converge, its fall-back and its retry without the round's new
-    /// cuts included. If it was round 0, the solution is that round's all the same.
+    /// cuts included. If it was round 0, its retry with the voltage margin failed too, and the
+    /// solution is the first try's all the same.
     NotConverged {
         /// The round
         round: usize,
@@ -142,6 +145,8 @@ pub enum AcScopfStop {
 pub struct SourceCounts {
     /// The power flow's response
     pub power_flow: usize,
+    /// Those of `power_flow` with a voltage held at its bound
+    pub voltage_held: usize,
     /// Carried over, with no generator to respond
     pub no_participants: usize,
     /// Carried over, the power flow having failed
@@ -156,6 +161,9 @@ impl SourceCounts {
     fn of(sources: &[ResponseSource]) -> SourceCounts {
         let mut counts = SourceCounts::default();
         for source in sources {
+            if let ResponseSource::PowerFlow { voltage_held, .. } = source {
+                counts.voltage_held += usize::from(*voltage_held > 0);
+            }
             *match source {
                 ResponseSource::PowerFlow { .. } => &mut counts.power_flow,
                 ResponseSource::CarriedOver(why) => match why {
@@ -190,6 +198,9 @@ pub struct AcScopfRound {
     pub iterations: usize,
     /// Whether the OPF fell back to its second solver
     pub fell_back: bool,
+    /// Whether the OPF had the voltage margin: in every round but round 0, and in round 0 if it
+    /// failed without it
+    pub margin: bool,
     /// How many new cuts were dropped, the OPF having failed with them: 0 if it didn't
     pub cuts_dropped: usize,
     /// The new cuts made from its responses, for the next round
@@ -199,7 +210,7 @@ pub struct AcScopfRound {
     pub cuts_tightened: usize,
     /// The buses whose voltage targets its responses moved, for the next round
     pub targets_moved: usize,
-    /// The time to build and solve the OPF, a retry included
+    /// The time to build and solve the OPF, any retry included
     pub solve_time: Duration,
     /// The time to answer every contingency, score the solution and make the next cuts
     pub response_time: Duration,
@@ -542,13 +553,13 @@ fn scopf_with(
         new: 0,
     };
     let mut opf = options.opf.clone();
-    let mut solve = |cuts: &Cuts, targets: &VoltageTargets, round: usize| {
+    let mut solve = |cuts: &Cuts, targets: &VoltageTargets, margin: bool| {
         opf.constraints = targets.constraints();
         opf.constraints.extend(cuts.constraints(&penalty));
-        let case = if round == 0 {
-            &instance.case
-        } else {
+        let case = if margin {
             &tightened_case
+        } else {
+            &instance.case
         };
         ac_opf_with_options(case, &opf)
     };
@@ -559,11 +570,19 @@ fn scopf_with(
     let mut stop = AcScopfStop::RoundLimit;
     for round in 0..options.max_rounds {
         let started = Instant::now();
-        let mut solution: AcOpfSolution = solve(&cuts, &targets, round)?;
+        let mut margin = round > 0;
+        let mut solution: AcOpfSolution = solve(&cuts, &targets, margin)?;
         let mut cuts_dropped = 0;
         if !solution.converged() && cuts.new > 0 {
             cuts_dropped = cuts.drop_new();
-            solution = solve(&cuts, &targets, round)?;
+            solution = solve(&cuts, &targets, margin)?;
+        }
+        if !solution.converged() && round == 0 && options.voltage_margin_pu > 0.0 {
+            // The margin's points are the case's too, and can be easier to find
+            let tightened = solve(&cuts, &targets, true)?;
+            if tightened.converged() {
+                (solution, margin) = (tightened, true);
+            }
         }
         let solve_time = started.elapsed();
         let failed = !solution.converged();
@@ -590,6 +609,7 @@ fn scopf_with(
             targets: targets.len(),
             iterations: solution.iterations,
             fell_back: solution.first_attempt.is_some(),
+            margin,
             cuts_dropped,
             cuts_added: 0,
             cuts_tightened: 0,
@@ -607,9 +627,10 @@ fn scopf_with(
         let mut done = failed;
         if !done {
             (record.cuts_added, record.cuts_tightened) = cuts.update(&responses)?;
-            // Round 0 had no margin, which may be all its voltages need
-            let untried_margin =
-                round == 0 && options.voltage_margin_pu > 0.0 && record.sources.infeasible > 0;
+            // Without the margin yet, which may be all the voltages need
+            let untried_margin = !margin
+                && options.voltage_margin_pu > 0.0
+                && record.sources.infeasible + record.sources.voltage_held > 0;
             if !untried_margin {
                 record.targets_moved = targets.tighten(&responses)?;
             }
@@ -734,6 +755,8 @@ mod tests {
                 ResponseSource::PowerFlow {
                     iterations: 1,
                     imbalance_mw: 0.0,
+                    voltage_held: 0,
+                    voltage_excess: vec![],
                 },
                 carried(Fallback::Infeasible {
                     evaluation: Box::new(evaluation(discarded)),

@@ -16,6 +16,10 @@
 //! - **Voltages** (93 to 95): each bus with a generator in service holds its base case voltage
 //!   until its generators reach a reactive limit, and holds it again once its voltage passes
 //!   it the wrong way for the limit ([`ReactiveLimits::TwoWay`]).
+//! - **A voltage past its emergency bound:** the contingency is solved again with each bus that
+//!   would pass one held at it ([`DistributedSlack::voltage_bounds`]), the reactive power that
+//!   takes left as an imbalance there. The evaluator prices an imbalance, where a voltage out of
+//!   bounds makes the whole solution infeasible.
 //! - **Switched shunts** stay at their base case values.
 //! - **A bus the outage leaves with nothing** (no branch, load, shunt or generator in service)
 //!   is left out, keeping its base case voltage. Any other outage that splits the network
@@ -70,6 +74,13 @@ pub enum ResponseSource {
         /// over the buses (MW, [`AcSolution::imbalance_mw`](crate::ac::AcSolution::imbalance_mw)),
         /// or 0.0
         imbalance_mw: f64,
+        /// The buses held at an emergency voltage bound, at the price of the reactive power that
+        /// takes ([`AcSolution::voltage_held`](crate::ac::AcSolution::voltage_held)), or 0
+        voltage_held: usize,
+        /// If any are held, how far each bus was outside its bounds without that, in row order:
+        /// what [`VoltageTargets`](super::voltage::VoltageTargets) tightens the next base case
+        /// by. Empty otherwise.
+        voltage_excess: Vec<VoltageExcess>,
     },
     /// The base case carried over, since the power flow's response wasn't usable
     CarriedOver(Fallback),
@@ -87,7 +98,9 @@ pub enum Fallback {
     /// couldn't be set up (such as an outage splitting the network into islands)
     Failed(PowerflowError),
     /// The power flow's response breaks a hard constraint, such as a voltage bound, by more
-    /// than [`HARD_TOLERANCE`](super::evaluation::HARD_TOLERANCE)
+    /// than [`HARD_TOLERANCE`](super::evaluation::HARD_TOLERANCE), and holding the voltages at
+    /// their bounds gives no response either: it fails, is infeasible, or costs more than the
+    /// base case carried over
     Infeasible {
         /// The power flow response's evaluation: its largest hard violation is
         /// `evaluation.violations.max_hard()`
@@ -253,9 +266,14 @@ fn respond_with(
 ) -> Result<Response, PowerflowError> {
     let carried = ScopfSolution::carried_over(evaluator.instance(), c, base);
     let carried_evaluation = evaluator.evaluate_contingency(c, base, &carried)?;
-    let why = match power_flow(evaluator, network, c, base)? {
+    let why = match power_flow(evaluator, network, c, base, false)? {
         Err(why) => why,
-        Ok((solution, iterations, imbalance_mw)) => {
+        Ok(Flow {
+            solution,
+            iterations,
+            imbalance_mw,
+            ..
+        }) => {
             let evaluation = evaluator.evaluate_contingency(c, base, &solution)?;
             let excess = || {
                 (evaluator.voltage_excess(&solution.point.vm_pu))
@@ -269,9 +287,36 @@ fn respond_with(
                         source: ResponseSource::PowerFlow {
                             iterations,
                             imbalance_mw,
+                            voltage_held: 0,
+                            voltage_excess: vec![],
                         },
                         evaluation,
                     })
+                }
+                Some(Fallback::Infeasible {
+                    evaluation,
+                    voltage_excess,
+                }) if !voltage_excess.is_empty() => {
+                    // Again, with the voltages held at their bounds
+                    if let Ok(flow) = power_flow(evaluator, network, c, base, true)? {
+                        let held = evaluator.evaluate_contingency(c, base, &flow.solution)?;
+                        if fallback(&held, &carried_evaluation, Vec::new).is_none() {
+                            return Ok(Response {
+                                solution: flow.solution,
+                                source: ResponseSource::PowerFlow {
+                                    iterations: iterations + flow.iterations,
+                                    imbalance_mw: flow.imbalance_mw,
+                                    voltage_held: flow.voltage_held,
+                                    voltage_excess,
+                                },
+                                evaluation: held,
+                            });
+                        }
+                    }
+                    Fallback::Infeasible {
+                        evaluation,
+                        voltage_excess,
+                    }
                 }
                 Some(why) => why,
             }
@@ -307,16 +352,24 @@ fn fallback(
     }
 }
 
-/// Contingency `c`'s power flow response, its iterations and the imbalance it leaves (MW), or
-/// why there's none. The outer
-/// error is for a contingency the instance doesn't have.
-#[allow(clippy::type_complexity)]
+/// A contingency's power flow response, and what [`ResponseSource::PowerFlow`] says of it
+struct Flow {
+    solution: ContingencySolution,
+    iterations: usize,
+    imbalance_mw: f64,
+    voltage_held: usize,
+}
+
+/// Contingency `c`'s power flow response, with the voltages held within their emergency bounds
+/// if `hold_voltages`, or why there's none. The outer error is for a contingency the instance
+/// doesn't have.
 fn power_flow(
     evaluator: &Evaluator,
     network: &Network,
     c: usize,
     base: &OperatingPoint,
-) -> Result<Result<(ContingencySolution, usize, f64), Fallback>, PowerflowError> {
+    hold_voltages: bool,
+) -> Result<Result<Flow, Fallback>, PowerflowError> {
     let instance = evaluator.instance();
     let participating = evaluator.participating_generators(c)?;
     let weights: Vec<f64> = participating
@@ -331,6 +384,10 @@ fn power_flow(
     let mut slack = DistributedSlack::new(weights);
     slack.real_power_limits = true;
     slack.imbalance_weights = Some(vec![1.0; case.bus.len()]);
+    if hold_voltages {
+        let bounds = case.bus.iter().map(|bus| (bus.vmin_pu, bus.vmax_pu));
+        slack.voltage_bounds = Some(bounds.collect());
+    }
     let options = AcOptions {
         reactive_limits: ReactiveLimits::TwoWay,
         ..AcOptions::default()
@@ -351,11 +408,12 @@ fn power_flow(
                 pg_mw: solution.pg_mw,
                 qg_mvar: solution.qg_mvar,
             };
-            Ok((
-                ContingencySolution::new(point, delta_mw),
-                solution.iterations,
-                solution.imbalance_mw,
-            ))
+            Ok(Flow {
+                solution: ContingencySolution::new(point, delta_mw),
+                iterations: solution.iterations,
+                imbalance_mw: solution.imbalance_mw,
+                voltage_held: solution.voltage_held.len(),
+            })
         }
     })
 }
