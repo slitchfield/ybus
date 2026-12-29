@@ -51,6 +51,10 @@ name = "opf_batch"
 required-features = ["rayon"]
 
 [[example]]
+name = "ac_scopf"
+required-features = ["rayon"]
+
+[[example]]
 name = "dc_scopf"
 required-features = ["rayon"]
 

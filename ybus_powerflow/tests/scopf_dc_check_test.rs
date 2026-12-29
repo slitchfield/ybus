@@ -14,9 +14,8 @@ use ybus_powerflow::case::go::GoInstance;
 use ybus_powerflow::case::Case;
 use ybus_powerflow::dc::{dc_power_flow, DcModel, DcOptions};
 use ybus_powerflow::opf::ac::SoftLimits;
-use ybus_powerflow::opf::dc::{
-    dc_opf, dc_opf_with_options, DcOpfOptions, DcVariable, LinearConstraint,
-};
+use ybus_powerflow::opf::dc::{dc_opf, dc_opf_with_options, DcOpfOptions};
+use ybus_powerflow::opf::{LinearConstraint, OpfVariable};
 use ybus_powerflow::scopf::dc::{ContingencyCheck, DcCheck, PostOutage, Unchecked};
 use ybus_powerflow::scopf::evaluation::{
     contingency_flow_penalty, Evaluator, BASE_CASE_WEIGHT, PENALTY_BLOCKS_MVA, PENALTY_PRICES,
@@ -28,8 +27,9 @@ use ybus_powerflow::PowerflowError;
 fn cut_flow(cut: &LinearConstraint, rating: f64, va_deg: &[f64], pg_mw: &[f64]) -> f64 {
     let value: f64 = (cut.terms.iter())
         .map(|&(variable, a)| match variable {
-            DcVariable::Va(i) => a * va_deg[i],
-            DcVariable::Pg(k) => a * pg_mw[k],
+            OpfVariable::Va(i) => a * va_deg[i],
+            OpfVariable::Pg(k) => a * pg_mw[k],
+            _ => unreachable!("a DC cut has only angles and real outputs"),
         })
         .sum();
     value + rating - cut.upper
@@ -60,6 +60,16 @@ fn cut_difference(
             assert!((cut.lower + branch.rate_c_mva + constant).abs() < 1e-9);
             let found = cut_flow(&cut, branch.rate_c_mva, at.0, at.1);
             worst = worst.max((found - flows.pf_mw()[k]).abs());
+            // On the outputs alone, the same flow
+            let output = check.output_cuts(&[(c, k)], from.0, from.1).unwrap();
+            let [output] = &output[..] else {
+                panic!("{output:?}");
+            };
+            let outputs = |&(variable, _): &_| matches!(variable, OpfVariable::Pg(_));
+            assert!(output.terms.iter().all(outputs));
+            assert!((output.upper - output.lower - 2.0 * branch.rate_c_mva).abs() < 1e-9);
+            let same = cut_flow(output, branch.rate_c_mva, at.0, at.1);
+            assert!((same - found).abs() < 1e-7, "{c}, {k}: {same} {found}");
         }
     }
     worst
@@ -508,6 +518,10 @@ fn cuts_that_can_t_be_written_are_refused() {
         }
         other => panic!("{other:?}"),
     };
+    assert!(matches!(
+        check.output_cuts(&[(NO_EVENT, 0), (LINE_1_2, 1)], &va_deg, &pg_mw),
+        Err(PowerflowError::InvalidCut { branch: 1, .. })
+    ));
     // A bridge, and (3, '1') with nobody to make it up
     assert_eq!(reason(LINE_1_2, 1), "the contingency islands the network");
     assert_eq!(

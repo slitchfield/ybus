@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 use ybus_ipm::kkt::{KktFactorization, KktOrdering};
 use ybus_ipm::solution::Status;
 
-use super::{ContingencyCheck, DcCheck, PostOutage};
+use super::{ContingencyCheck, CutForm, DcCheck, PostOutage};
 use crate::dc::{DcOptions, PtdfSlack};
 use crate::opf::ac::{Penalty, SoftLimits};
-use crate::opf::dc::{DcOpfModel, DcOpfOptions, DcOpfSolution, DcVariable, LinearConstraint};
+use crate::opf::dc::{DcOpfModel, DcOpfOptions, DcOpfSolution};
+use crate::opf::{LinearConstraint, OpfVariable};
 use crate::opf::{OpfSolver, OpfStart};
 use crate::powerflow_error::PowerflowError;
 use crate::scopf::evaluation::{base_case_soft_limits, contingency_flow_penalty, Evaluator};
@@ -29,7 +30,7 @@ pub struct DcScopfOptions {
     /// scaled for Table 50's prices, with MIPS factoring its KKT matrix by the pivoted LDLᵀ
     /// ordered by AMD in place of LU: the cuts are dense rows, generator outputs mostly, and
     /// on GO Network 10's sixth scenario LU's factorization took 2.65 s with no cut and 47.0 s
-    /// with 478, the LDLᵀ's 0.49 s and 1.29 s.
+    /// with 478, the LDLᵀ's 0.49 s and 1.29 s. Its fall-back orders by AMD too.
     pub opf: DcOpfOptions,
     /// `N`, the most new pairs cut in a round: the candidates with the largest overloads.
     /// Another version of a pair already cut doesn't count (by default 50)
@@ -51,6 +52,9 @@ impl Default for DcScopfOptions {
         if let OpfSolver::Mips(mips) = &mut opf.solver {
             mips.kkt_factorization = KktFactorization::Ldlt;
             mips.kkt_ordering = KktOrdering::Amd;
+        }
+        if let Some(OpfSolver::Mehrotra(fallback)) = &mut opf.fallback {
+            fallback.kkt_ordering = KktOrdering::Amd;
         }
         DcScopfOptions {
             opf,
@@ -332,7 +336,7 @@ fn scopf_with(
             remade.append(&mut new);
             for (c, branch, _) in remade {
                 let constraint = check
-                    .cut_with(&sensitivity, c, branch, &solution.pg_mw)?
+                    .cut_with(&sensitivity, c, branch, &solution.pg_mw, CutForm::Angles)?
                     .soft(penalty.clone());
                 cuts.push(DcCut {
                     contingency: c,
@@ -376,12 +380,11 @@ fn priced(penalty: &Penalty, v: f64) -> f64 {
 /// A cut's flow (MW) at the angles `va_deg` and outputs `pg_mw`: its terms' value plus the
 /// constant its bounds carry, `rating − upper`
 fn cut_flow(cut: &LinearConstraint, rating_mw: f64, va_deg: &[f64], pg_mw: &[f64]) -> f64 {
-    let value: f64 = (cut.terms.iter())
-        .map(|&(variable, a)| match variable {
-            DcVariable::Va(i) => a * va_deg[i],
-            DcVariable::Pg(k) => a * pg_mw[k],
-        })
-        .sum();
+    let value = cut.value(|variable| match variable {
+        OpfVariable::Va(i) => va_deg[i],
+        OpfVariable::Pg(k) => pg_mw[k],
+        OpfVariable::Vm(_) | OpfVariable::Qg(_) => unreachable!("a DC cut has none"),
+    });
     value + rating_mw - cut.upper
 }
 

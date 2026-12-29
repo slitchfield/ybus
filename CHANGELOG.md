@@ -123,6 +123,10 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
     solution lists the held generators in `real_limited_generators`. New errors:
     `RealPowerLimitsInfeasible`, when every weighted generator is held, and
     `SwitchingDidNotSettle`, when the holding doesn't settle.
+  - **What's left when every weighted generator is held,** with `imbalance_weights` (`None`
+    by default; goal 3, phase S6): the buses take it, by one weight each, instead of
+    `RealPowerLimitsInfeasible`. `AcSolution::imbalance_mw` reports the total. A held
+    generator that could take it after all is let go.
 - **Two-way reactive limits, `ReactiveLimits::TwoWay`** (goal 3, phase S4): GO Challenge 1's
   PV/PQ condition (equations 93 to 95), which MATPOWER's `enforce_q_lims` doesn't meet. A bus
   past its generators' reactive limits is made PQ with them at their limits, as MATPOWER does,
@@ -144,6 +148,9 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   response is the carried-over one, and `ResponseSource` says why. On GO Network 01's first
   scenario, from the AC OPF's base case, 305 of the 377 contingencies are answered by the
   power flow, and the objective falls from 34.1 million to 10.2 million, still feasible.
+  - **The base case's Jacobian is reused** (goal 3, phase S6): laid out, ordered and factored
+    once, with each response starting from a copy of its factors. Answering all 2,402 of GO
+    Network 10's contingencies on 28 threads takes 20.8 s, against 46.2 s without the reuse.
   - `Evaluator::instance` and `Evaluator::participating_generators` (`G_Pk`).
   - `scopf_evaluate --respond` scores the responses too, and `scripts/benchmark-scopf.sh`
     passes it with `YBUS_BENCH_RESPOND=1`. Surveyed on all 240 Original Dataset scenarios
@@ -151,6 +158,11 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
     245,702 contingencies, every solution stays feasible, and the summed objective falls to
     27% of the carried-over baseline's. Most of the rest fall back for a voltage past its
     emergency bounds, which only an OPF's response could avoid.
+  - **Two kinds of failure answered since that survey** (goal 3, phase S6): participants all
+    held at their limits, what's left spread evenly over the buses and reported in
+    `ResponseSource::PowerFlow`'s `imbalance_mw`; and an outage that leaves a bus with
+    nothing at it, solved without the bus. On GO Network 07's first scenario, the 52
+    contingencies that failed are now answered, and the contingency penalties fall by 30%.
 - **Soft limits in the DC OPF, `soft_limits` in `DcOpfOptions`** (goal 3, phase S5): S3's
   `SoftLimits`, of which the DC OPF takes the real power balance and the flow limits, as the
   AC OPF takes them: a slack per block and direction, bounded by the block's size and priced
@@ -168,8 +180,8 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   builds for the default, and a solve with options that choose otherwise is refused with
   `PowerflowError::OptionsMismatch`.
 - **Constraints of the caller's in the DC OPF, `constraints` in `DcOpfOptions`** (goal 3,
-  phase S5): `LinearConstraint`s, `lower ≤ Σ coefficient·variable ≤ upper` over the angles
-  and outputs (`DcVariable::Va` and `Pg`, by case row), as MATPOWER's `mpc.A`, `mpc.l` and
+  phase S5): `opf::LinearConstraint`s, `lower ≤ Σ coefficient·variable ≤ upper` over the angles
+  and outputs (`OpfVariable::Va` and `Pg`, by case row), as MATPOWER's `mpc.A`, `mpc.l` and
   `mpc.u`, but in the case's units, degrees and MW. Each is hard, or soft with a `Penalty`
   priced above its upper bound and below its lower, as the soft limits are. `DcOpfSolution`
   reports each one's `constraint_value`, its bounds' multipliers (`mu_constraint_lower` and
@@ -179,6 +191,46 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   terms, a coefficient that isn't finite, bounds no value meets, or a term on a variable the
   OPF doesn't choose (an isolated bus's angle, or a generator that's out of service or at an
   isolated bus).
+- **Constraints of the caller's in the AC OPF, `constraints` in `AcOpfOptions`** (goal 3,
+  phase S6): the same `LinearConstraint`s, hard or soft, on the voltage magnitudes and reactive
+  outputs too (`OpfVariable::Vm`, in p.u., and `Qg`), which the DC OPF refuses as
+  `InvalidConstraint`. `AcOpfSolution` reports them as `DcOpfSolution` does, and a kept
+  `AcOpfModel` is built for their number and each one's blocks. With none, the default, every
+  case solves exactly as before.
+- **The base case's voltages tightened by the responses, `scopf::voltage::VoltageTargets`**
+  (goal 3, phase S6): a hard margin at every bus, and a soft target at each bus that the
+  contingencies' responses leave past its emergency bounds, its base case voltage less its
+  largest excess, as `LinearConstraint`s for the next AC OPF. `Fallback::Infeasible` lists the
+  excesses, as `voltage_excess`. On GO Network 01's first scenario two rounds take the objective
+  from 7.2 million to 93 thousand $/h. The new `PowerflowError::InvalidMargin` refuses a margin
+  that's negative or not finite.
+- **The AC SCOPF, `scopf::ac::ac_scopf`** (goal 3, phase S6, and `par_ac_scopf` with `rayon`): a
+  loop around one AC OPF. Each round solves the base case, answers every contingency by a power
+  flow, scores the solution by the competition's evaluator, tightens what the responses broke
+  (voltages by `VoltageTargets`, overloads by soft cuts whose limits follow the responses' AC
+  loadings) and solves again. `AcScopfSolution` holds the best round's solution, its evaluation
+  and every round's record, so it never scores worse than the untightened AC OPF's. It stops as
+  `AcScopfStop` says. A round whose OPF fails is tried once without its new cuts. Its OPFs
+  factor by the pivoted LDLᵀ with AMD, the fall-back correcting its inertia. On GO Network 01's
+  first scenario the objective falls from 10.2 million to 32.7 thousand $/h, and on Network
+  10's from 19.0 million to 572 thousand.
+  - If round 0's OPF fails, it's tried again with the voltage margin. `AcScopfRound::margin`
+    says whether a round's OPF had it.
+  - It stops after 5 rounds without a 0.1% improvement, 14 at most, as trials on Challenge 1's
+    five networks and their survey settled (`docs/ScopfChecklist.md`).
+  - The `ac_scopf` example, and `scripts/benchmark-scopf.sh`'s `YBUS_BENCH_AC=1` mode, which
+    runs it at any settings.
+  - Surveyed on all 240 scenarios of Challenge 1's original bundles
+    (`docs/benchmarks/scopf-s6-ac-2026-12-29.md`): every solution is feasible and better than
+    S4's, at 3.4% of its objective by the geometric mean, in at most 394 s on an i7-14700K.
+- **Voltage bounds in the distributed slack, `DistributedSlack::voltage_bounds`** (goal 3, phase
+  S6): a bus that would pass its bound is held at it, its reactive power left out of balance by
+  what that takes (`AcSolution::voltage_held`). `scopf::response` uses it for a contingency whose
+  power flow takes a voltage past its emergency bound, which was discarded for the base case
+  carried over before. `ResponseSource::PowerFlow` reports `voltage_held` and the
+  `voltage_excess` it had without that, and `SourceCounts` counts them.
+- **`DcCheck::output_cuts`** (goal 3, phase S6): the DC contingency cuts written on the
+  generators' outputs alone, for an AC OPF.
 - **The DC contingency check, `scopf::dc::DcCheck`** (goal 3, phase S5): for a base case DC
   point, the OPF's angles and outputs, each contingency's post-outage DC flows and their
   overloads against the contingency ratings (RATE_C): its worst branch, how many branches are
@@ -215,7 +267,8 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   and times. A new `PowerflowError::InvalidOption` refuses a setting that can't be used. The
   defaults (50 cuts a round, warm-started rounds, a 1e-3 MW tolerance, 20 rounds) are from
   trials on GO Networks 01 and 10, where every setting tried ended secure: Network 10 in 7
-  rounds, 92 cuts and 38.7 s in a release build, its generation cost 0.59% over round 0's.
+  rounds, 92 cuts and 38.7 s in a release build, its generation cost 0.59% over round 0's. The
+  fall-back's LDLᵀ is ordered by AMD too.
   - The `dc_scopf` example, and `scripts/benchmark-scopf.sh`'s `YBUS_BENCH_DC=1` mode, which
     runs it. Surveyed on all 240 Original Dataset scenarios
     (`docs/benchmarks/scopf-s5-dc-2026-12-26.md`): every scenario ends secure, in 3 to 11
@@ -261,8 +314,9 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   by struct literal needs the field, or `..` from an existing branch. MATPOWER files read as
   `ApparentPower`. A GO case's lines read as `Current` and its transformers as
   `ApparentPower`, as Challenge 1 rates them.
-- **Breaking: `AcSolution` is `#[non_exhaustive]`, with a new field, `delta_mw`** (goal 3,
-  phase S4): the distributed slack's `Δ`, `None` with the reference bus's slack. Code outside
+- **Breaking: `AcSolution` is `#[non_exhaustive]`, with new fields, `delta_mw` and
+  `imbalance_mw`** (goal 3, phases S4 and S6): the distributed slack's `Δ`, `None` with the
+  reference bus's slack, and what it leaves unbalanced. Code outside
   the crate can no longer build one by struct literal, or match it without `..`.
 - **Breaking: `DcOpfOptions` is no longer `Copy`,** since its `soft_limits` hold their blocks
   in a `Vec` (goal 3, phase S5), as `AcOpfOptions` in S3. Clone it where it was copied.

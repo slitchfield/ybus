@@ -14,7 +14,8 @@
 //!   `switched_shunts` is [`SwitchedShunts::Fixed`], which holds each at its setting in Ybus,
 //!   as part of its bus's shunt. A case read from a MATPOWER file has none. Then `s`, the soft
 //!   limits' slacks, none by default: one per block of each soft limit's [`Penalty`] and, for a
-//!   balance, per direction, each between 0 and its block's size ([`SoftLimits`]).
+//!   balance, per direction, each between 0 and its block's size ([`SoftLimits`]); then the
+//!   soft constraints' of the caller's, likewise, per block and direction.
 //! - **Nonlinear equalities** `Pmis` and `Qmis`: the real and imaginary parts of the power
 //!   balance `V ∘ conj(Ybus V) − Cg (Pg + jQg) + (Pd + jQd)/baseMVA = 0`, constant-power loads
 //!   (MATPOWER's default, with no voltage-dependent loads), less `j·b·Vm²` at each switched
@@ -31,12 +32,15 @@
 //!   each dispatchable load (a generator with `Pmin < 0 = Pmax` and a nonzero reactive limit),
 //!   `ang`, `makeAang`'s angle difference limits, and `ycon`, `makeAy`'s segment constraints.
 //!   (`opf_setup`'s first linear constraints, for PQ capability curves, are refused instead.)
-//!   Then, not MATPOWER's: the ties of identical generators' outputs, `Pg_i − Pg_lead = 0` and
-//!   `Qg_i − Qg_lead = 0`, unless the options' `identical_generators` is
+//!   Then, not MATPOWER's: the caller's constraints ([`AcOpfOptions::constraints`]), each
+//!   `l ≤ a·x ≤ u` in the case's units, scaled by `1/baseMVA` as a power is, less its slacks
+//!   above `u` plus those below `l` when it's soft; and the ties of identical generators'
+//!   outputs, `Pg_i − Pg_lead = 0` and `Qg_i − Qg_lead = 0`, unless the options'
+//!   `identical_generators` is
 //!   [`IdenticalGenerators::Independent`] (see [`crate::opf::ties`]).
 //! - **Objective:** the polynomial costs of `Pg` and `Qg` from [`OpfCosts`], constant terms
 //!   included as `opt_model`'s `nlp_costfcn` includes them, plus `Σ y`, plus each soft limit
-//!   slack at its block's price.
+//!   and soft constraint slack at its block's price.
 //!
 //! It is solved by [`mips`] from `nlpopf_solver`'s starting point, with MATPOWER's MIPS options
 //! for the AC OPF (`feastol` = `opf.violation` = 5e-6, `cost_mult` = 1e-4, the rest MIPS's
@@ -62,6 +66,9 @@ use ybus_sparse::Complex;
 
 use crate::ac::{check_impedance, Admittances};
 use crate::case::{Case, RatingKind};
+use crate::opf::constraints::{
+    constraint_shape, user_rows, Columns, LinearConstraint, OpfVariable, UserRow,
+};
 use crate::opf::cost::{CostVariable, OpfCosts, QuadraticCosts};
 use crate::opf::derivatives::{
     squared_magnitude_hessian, weighted_hessian, Flows, FlowsPlan, SquaredMagnitudeHessianPlan,
@@ -103,6 +110,12 @@ pub struct AcOpfOptions {
     /// default. They decide the model's structure, so a kept model is built for them
     /// ([`AcOpfModel::with_options`]), though each solve reads their sizes and prices.
     pub soft_limits: SoftLimits,
+    /// Linear constraints of the caller's on the voltages and outputs, as MATPOWER's `mpc.A`,
+    /// `mpc.l` and `mpc.u`, each hard or soft. None by default. Their number and each one's
+    /// number of blocks decide the model's structure, so a kept model is built for them
+    /// ([`AcOpfModel::with_options`]); their terms, bounds and prices are read on each solve.
+    /// The solution reports each one's value, multipliers and violation, in order.
+    pub constraints: Vec<LinearConstraint>,
 }
 
 /// Which of the AC OPF's limits are soft: each may be violated, at its [`Penalty`]'s price,
@@ -235,6 +248,7 @@ impl Default for AcOpfOptions {
             switched_shunts: SwitchedShunts::Continuous,
             fallback: Some(AcOpfOptions::mehrotra().solver),
             soft_limits: SoftLimits::default(),
+            constraints: Vec::new(),
         }
     }
 }
@@ -258,6 +272,7 @@ impl AcOpfOptions {
             switched_shunts: SwitchedShunts::Continuous,
             fallback: None,
             soft_limits: SoftLimits::default(),
+            constraints: Vec::new(),
         }
     }
 }
@@ -331,10 +346,20 @@ pub struct AcOpfSolution {
     /// least the larger of its two ends' overloads, and equal to it at an optimum. 0.0 for a
     /// branch without a flow limit, and while the limits are hard.
     pub overload_mva: Vec<f64>,
-    /// The soft limits' penalty, each slack at its block's price ($/hr), which `objective`
-    /// includes. 0.0 while every limit is hard.
+    /// The soft limits' and soft constraints' penalty, each slack at its block's price
+    /// ($/hr), which `objective` includes. 0.0 while every limit and constraint is hard.
     pub penalty: f64,
-    /// The total cost ($/hr): the generation's and the soft limits' `penalty`
+    /// Each of [`AcOpfOptions::constraints`]' value at the solution, `Σ coefficient·variable`
+    /// over the reported voltages and outputs, in its units
+    pub constraint_value: Vec<f64>,
+    /// The multiplier of each constraint's lower bound ($/hr per unit of the constraint)
+    pub mu_constraint_lower: Vec<f64>,
+    /// The multiplier of each constraint's upper bound ($/hr per unit of the constraint)
+    pub mu_constraint_upper: Vec<f64>,
+    /// Each soft constraint's violation, its slacks (in its units): at least its value's
+    /// distance outside its bounds, and equal to it at an optimum. 0.0 for a hard one.
+    pub constraint_violation: Vec<f64>,
+    /// The total cost ($/hr): the generation's and the `penalty`
     pub objective: f64,
     /// How the solver ended
     pub status: Status,
@@ -347,7 +372,7 @@ pub struct AcOpfSolution {
     pub residuals: KktResiduals,
     /// The solver's own result, on the model's variables `[Va, Vm, Pg, Qg, y, b, s]` (`b` the
     /// switched shunts' susceptances, under [`SwitchedShunts::Continuous`], and `s` the soft
-    /// limits' slacks) and constraints,
+    /// limits' slacks, then the soft constraints') and constraints,
     /// with each iteration's record. `status`, `iterations` and the results above are this
     /// solver's: the fall-back's, when one ran.
     pub solver: Solution,
@@ -364,7 +389,7 @@ impl AcOpfSolution {
 }
 
 /// The AC OPF's objective and nonlinear constraints over `x = [Va, Vm, Pg, Qg, y, b, s]`, for
-/// MIPS, where `s` are the soft limits' slacks (see `SoftPrices`).
+/// MIPS, where `s` are the slacks of the soft limits and constraints (see `SoftPrices`).
 #[derive(Clone)]
 struct AcOpfProblem {
     nb: usize,
@@ -386,7 +411,7 @@ struct AcOpfProblem {
     /// its index among the limited branches and its from and to buses (internal). Their
     /// limits are `|S|² − R²·Vm² ≤ 0` at each end, the others' `|S|² − R² ≤ 0`
     current: Vec<CurrentLimit>,
-    /// The soft limits' prices, which fix their slacks' columns
+    /// The soft limits' and constraints' prices, which fix their slacks' columns
     soft: SoftPrices,
     /// Each connected bus's constant-power load (p.u.)
     load: Vec<C64>,
@@ -404,7 +429,9 @@ struct AcOpfProblem {
 /// Their slacks are the columns after the switched shunts', each bounded by its block's size:
 /// - each bus's real balance's, its surplus's blocks then its shortfall's (`2·nb·p.len()`);
 /// - then each bus's reactive balance's (`2·nb·q.len()`);
-/// - then each limited branch's flow limit's (`nl·flow.len()`).
+/// - then each limited branch's flow limit's (`nl·flow.len()`);
+/// - then each of the caller's soft constraints', in order, its blocks above its upper bound
+///   then those below its lower (`rows`, one price per slack).
 ///
 /// A bus's surplus, `σ⁺`, is injection over withdrawal, as the GO Competition's Challenge 1
 /// formulation writes its balance, `Σ gen − load − flows = σ⁺ − σ⁻`.
@@ -413,11 +440,12 @@ struct SoftPrices {
     p: Vec<f64>,
     q: Vec<f64>,
     flow: Vec<f64>,
+    rows: Vec<f64>,
 }
 
 impl SoftPrices {
-    /// `soft`'s prices per p.u. at base `base`
-    fn new(soft: &SoftLimits, base: f64) -> Self {
+    /// `soft`'s prices per p.u. at base `base`, and the caller's constraints `user`'s
+    fn new(soft: &SoftLimits, user: &[UserRow], base: f64) -> Self {
         let prices = |penalty: &Option<Penalty>| {
             penalty.as_ref().map_or_else(Vec::new, |penalty| {
                 penalty.blocks.iter().map(|b| b.price * base).collect()
@@ -427,12 +455,15 @@ impl SoftPrices {
             p: prices(&soft.p_balance),
             q: prices(&soft.q_balance),
             flow: prices(&soft.flow),
+            rows: (user.iter().flat_map(UserRow::slacks))
+                .map(|(price, _)| price)
+                .collect(),
         }
     }
 
     /// How many slacks there are, for `nb` buses and `nl` limited branches
     fn count(&self, nb: usize, nl: usize) -> usize {
-        2 * nb * (self.p.len() + self.q.len()) + nl * self.flow.len()
+        2 * nb * (self.p.len() + self.q.len()) + nl * self.flow.len() + self.rows.len()
     }
 }
 
@@ -664,6 +695,7 @@ impl AcOpfProblem {
         repeat(&self.soft.p, 2 * nb)
             .chain(repeat(&self.soft.q, 2 * nb))
             .chain(repeat(&self.soft.flow, self.flow_max.len()))
+            .chain(self.soft.rows.iter().copied())
             .enumerate()
             .map(|(j, price)| (self.slack() + j, price))
     }
@@ -1301,6 +1333,10 @@ struct Inputs {
     power_factor: Vec<usize>,
     first_angle_row: usize,
     angle_limited: Vec<usize>,
+    /// The caller's constraints, and the first of their rows and of their slacks' columns
+    user: Vec<UserRow>,
+    first_user_row: usize,
+    first_user_slack: usize,
     /// The rows of `A` before the ties, and the ties' rows: in `A` when tied, and in the layout
     ///   always, as `map_start` maps onto it
     untied: usize,
@@ -1315,7 +1351,8 @@ struct Inputs {
 
 impl Inputs {
     /// `shunts` are the switched shunts that are variables, by case row, and `soft` the soft
-    /// limits, whose slacks follow them.
+    /// limits, whose slacks follow them. `constraints` are the caller's, whose slacks come last.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         case: &Case,
         network: &Network,
@@ -1323,6 +1360,7 @@ impl Inputs {
         mode: IdenticalGenerators,
         shunts: &[usize],
         soft: &SoftLimits,
+        constraints: &[LinearConstraint],
     ) -> Result<Inputs, PowerflowError> {
         let nb = network.bus_rows.len();
         let ng = network.gen_rows.len();
@@ -1340,8 +1378,17 @@ impl Inputs {
                 rate != 0.0 && rate < 1e10
             })
             .collect();
-        let slacks = slack_bounds(soft, nb, limited.len(), base);
+        let columns = Columns {
+            va,
+            vm: Some(vm),
+            pg,
+            qg: Some(qg),
+        };
+        let user = user_rows(case, network, constraints, columns)?;
+        let mut slacks = slack_bounds(soft, nb, limited.len(), base);
         let s = b + shunts.len();
+        let first_user_slack = s + slacks.len();
+        slacks.extend(user.iter().flat_map(UserRow::slacks).map(|(_, size)| size));
         let nx = s + slacks.len();
 
         // The variables' bounds
@@ -1367,7 +1414,7 @@ impl Inputs {
         xmin[s..].fill(0.0);
         xmax[s..].copy_from_slice(&slacks);
 
-        // The linear constraints, block by block: vl, ang, ycon
+        // The linear constraints, block by block: vl, ang, ycon, then the caller's
         let mut rows = LinearRows::default();
         let mut power_factor_rows = Vec::new();
         for (k, &row) in network.gen_rows.iter().enumerate() {
@@ -1379,6 +1426,14 @@ impl Inputs {
         let first_angle_row = rows.len();
         let angle_limited = rows.angle_limits(case, network, va);
         rows.piecewise(&costs, pg, Some(qg), y);
+        // The caller's constraints, before the ties, which a solve without them drops from the
+        //   end
+        let first_user_row = rows.len();
+        let mut slack = first_user_slack;
+        for row in &user {
+            row.push(&mut rows, slack);
+            slack += row.slacks().count();
+        }
         let untied = rows.len();
         let free_q = |k: usize| power_factor_rows.binary_search(&k).is_err();
         let tied = ties(case, network, IdenticalGenerators::Tied);
@@ -1412,6 +1467,9 @@ impl Inputs {
             power_factor: power_factor_rows,
             first_angle_row,
             angle_limited,
+            user,
+            first_user_row,
+            first_user_slack,
             untied,
             ties,
             limited,
@@ -1449,10 +1507,11 @@ impl Inputs {
 ///   case that changes one needs a new model. So does a switched shunt's bus or status, or the
 ///   number of switched shunts.
 /// - **Built for** the options' [`switched_shunts`](AcOpfOptions::switched_shunts), and which
-///   [`soft_limits`](AcOpfOptions::soft_limits) are soft with how many blocks each
+///   [`soft_limits`](AcOpfOptions::soft_limits) are soft with how many blocks each, and the
+///   number of [`constraints`](AcOpfOptions::constraints) with each one's number of blocks
 ///   ([`AcOpfModel::with_options`]): a solve with options that choose otherwise is refused
-///   with [`PowerflowError::OptionsMismatch`]. The blocks' sizes and prices are read from
-///   each solve's options.
+///   with [`PowerflowError::OptionsMismatch`]. The blocks' sizes and prices, and the
+///   constraints' terms and bounds, are read from each solve's options.
 ///
 /// [`ac_opf_with_options`] is `AcOpfModel::with_options(case, options)?.solve(case, options)`, so a model's
 /// solve of its own case gives the same results, bit for bit.
@@ -1475,6 +1534,8 @@ pub struct AcOpfModel {
     switched_shunts: SwitchedShunts,
     /// The soft limits the model was built for, whose number of blocks fixes its structure
     soft_limits: SoftLimits,
+    /// Each of the caller's constraints' number of blocks, 0 for a hard one
+    constraint_blocks: Vec<usize>,
     /// Each switched shunt's bus and status, from the model's case: they fix which are
     /// variables, or under `Fixed`, which the admittances hold
     shunt_signature: Vec<(usize, bool)>,
@@ -1540,19 +1601,24 @@ impl AcOpfModel {
     /// The problem's layout for `case` (see `opf::Layout`), and the `Inputs` it was read from:
     ///   `[Va, Vm, Pg, Qg, y, b]`; the power balances `P`, then `Q`; the flow limits `Sf`, then
     ///   `St`; and the rows of `A` as `Inputs::new` pushes them, power factors, angle limits,
-    ///   then the piecewise costs' segments
+    ///   then the piecewise costs' segments, the caller's constraints and the ties
     fn layout(&self, case: &Case) -> Result<(Layout, Inputs), PowerflowError> {
         Network::new(case, check_impedance)?;
         self.signature.check(case)?;
         self.check_shunts(case)?;
-        let inputs = Inputs::new(
+        let mut inputs = Inputs::new(
             case,
             &self.network,
             &self.refs,
             IdenticalGenerators::Tied,
             &self.shunts,
             &self.soft_limits,
+            &[],
         )?;
+        // The cold start's slacks are 0 whatever their bounds, so the constraints needn't be read
+        let slacks = 2 * self.constraint_blocks.iter().sum::<usize>();
+        inputs.xmin.extend((0..slacks).map(|_| 0.0));
+        inputs.xmax.extend((0..slacks).map(|_| f64::INFINITY));
         let network = &self.network;
         let buses = &network.bus_rows;
         let gens = &network.gen_rows;
@@ -1597,6 +1663,14 @@ impl AcOpfModel {
             layout
                 .columns
                 .extend((0..kf).map(|j| Key::FlowSlack(branch(k), j)));
+        }
+        for (n, &blocks) in self.constraint_blocks.iter().enumerate() {
+            layout.rows.push(Key::Constraint(n));
+            for above in [true, false] {
+                layout
+                    .columns
+                    .extend((0..blocks).map(|j| Key::ConstraintSlack(n, above, j)));
+            }
         }
         layout.rows.extend(inputs.ties.iter().map(|row| row.key));
         Ok((layout, inputs))
@@ -1648,8 +1722,10 @@ impl AcOpfModel {
     /// Builds the model of `case`'s network for the structure `options` choose, checking the
     /// case as [`ac_opf_with_options`] does. The structure is `options`'
     /// [`switched_shunts`](AcOpfOptions::switched_shunts), whether the switched shunts are
-    /// variables, and its [`soft_limits`](AcOpfOptions::soft_limits)' number of blocks of
-    /// each kind, which fix the slacks. Its solves take options that choose the same, and any
+    /// variables, its [`soft_limits`](AcOpfOptions::soft_limits)' number of blocks of each
+    /// kind, which fix the slacks, and the number of its
+    /// [`constraints`](AcOpfOptions::constraints) with each one's number of blocks. Its solves
+    /// take options that choose the same, and any
     /// solver.
     ///
     /// Returns the errors [`ac_opf_with_options`] returns before solving.
@@ -1677,6 +1753,7 @@ impl AcOpfModel {
             IdenticalGenerators::Tied,
             &shunts,
             &options.soft_limits,
+            &options.constraints,
         )?;
         let admittances = Admittances::new(
             case,
@@ -1720,7 +1797,7 @@ impl AcOpfModel {
                     CurrentLimit { n, from, to }
                 })
                 .collect(),
-            soft: SoftPrices::new(&options.soft_limits, case.base_mva),
+            soft: SoftPrices::new(&options.soft_limits, &inputs.user, case.base_mva),
             load: inputs.load.clone(),
             gen_buses: network.gen_buses.clone(),
             active: inputs.costs.active.clone(),
@@ -1745,6 +1822,7 @@ impl AcOpfModel {
             network,
             switched_shunts: mode,
             soft_limits: options.soft_limits.clone(),
+            constraint_blocks: constraint_shape(&options.constraints),
             shunt_signature: shunt_signature(case),
             shunts,
             fixed_mvar,
@@ -1779,8 +1857,9 @@ impl AcOpfModel {
     ///
     /// Returns [`ac_opf_with_options`]'s errors, `PowerflowError::CaseMismatch` or
     /// `TopologyMismatch` for a case the model can't solve, and `OptionsMismatch` for options
-    /// whose `switched_shunts` differs from the model's, or whose `soft_limits` have a
-    /// different number of blocks of any kind.
+    /// whose `switched_shunts` differs from the model's, whose `soft_limits` have a different
+    /// number of blocks of any kind, or whose `constraints` differ in number or in any one's
+    /// number of blocks.
     pub fn solve(
         &self,
         case: &Case,
@@ -1837,6 +1916,11 @@ impl AcOpfModel {
                 option: "soft_limits",
             });
         }
+        if constraint_shape(&options.constraints) != self.constraint_blocks {
+            return Err(PowerflowError::OptionsMismatch {
+                option: "constraints",
+            });
+        }
         Network::new(case, check_impedance)?;
         self.signature.check(case)?;
         self.check_shunts(case)?;
@@ -1853,6 +1937,7 @@ impl AcOpfModel {
             options.identical_generators,
             &self.shunts,
             &options.soft_limits,
+            &options.constraints,
         )?;
         self.check_patterns(case, &inputs)?;
         let Inputs {
@@ -1864,6 +1949,9 @@ impl AcOpfModel {
             u,
             first_angle_row,
             angle_limited,
+            user,
+            first_user_row,
+            first_user_slack,
             untied,
             ties,
             limited,
@@ -1876,7 +1964,7 @@ impl AcOpfModel {
         problem.load = load;
         problem.active = costs.active.clone();
         problem.reactive = costs.reactive.clone();
-        problem.soft = SoftPrices::new(&options.soft_limits, base);
+        problem.soft = SoftPrices::new(&options.soft_limits, &user, base);
         if cost_hessian_positions(&problem) != self.cost_hessian {
             return Err(self.cost_mismatch(&problem));
         }
@@ -2028,6 +2116,23 @@ impl AcOpfModel {
             .slack_prices()
             .map(|(column, price)| price * x[column])
             .sum();
+        let nc = user.len();
+        let mut constraint_value = vec![0.0; nc];
+        let (mut mu_constraint_lower, mut mu_constraint_upper) = (vec![0.0; nc], vec![0.0; nc]);
+        let mut constraint_violation = vec![0.0; nc];
+        let mut slacks = x[first_user_slack..].iter();
+        for (n, row) in user.iter().enumerate() {
+            constraint_value[n] = options.constraints[n].value(|variable| match variable {
+                OpfVariable::Va(bus) => va_deg[bus],
+                OpfVariable::Vm(bus) => vm_pu[bus],
+                OpfVariable::Pg(generator) => pg_mw[generator],
+                OpfVariable::Qg(generator) => qg_mvar[generator],
+            });
+            mu_constraint_lower[n] = multipliers.mu_l[first_user_row + n] / base;
+            mu_constraint_upper[n] = multipliers.mu_u[first_user_row + n] / base;
+            let violation: f64 = slacks.by_ref().take(row.slacks().count()).sum();
+            constraint_violation[n] = violation * base;
+        }
 
         Ok(AcOpfSolution {
             vm_pu,
@@ -2058,6 +2163,10 @@ impl AcOpfModel {
             q_imbalance_mvar,
             overload_mva,
             penalty,
+            constraint_value,
+            mu_constraint_lower,
+            mu_constraint_upper,
+            constraint_violation,
             objective: solution.f,
             status: solution.status,
             iterations: solution.iterations,
@@ -2706,6 +2815,43 @@ mpc.gencost = [
         assert!(problem.planned_lagrangian_hessian(&x, &v, &multipliers, 1e-4, &mut planned));
         let direct = problem.direct_lagrangian_hessian(&x, &v, &multipliers, 1e-4);
         assert_eq!(planned, direct);
+    }
+
+    #[test]
+    fn the_constraints_come_after_the_soft_limits_and_before_the_ties() {
+        // As the DC OPF's (`the_constraints_rows_come_before_the_ties`): a solve without the
+        //   ties drops their rows from the end, so they must be last
+        let mut case = Case::parse(CASE).unwrap();
+        let twin = case.generator[0].clone();
+        let costs = case.gencost.as_mut().unwrap();
+        costs.insert(1, costs[0].clone());
+        case.generator.insert(1, twin);
+        let blocks = [(1.0, 2.0), (f64::INFINITY, 3.0)];
+        let options = AcOpfOptions {
+            soft_limits: soft_limits(),
+            constraints: vec![
+                LinearConstraint::new([(OpfVariable::Pg(0), 1.0)], 0.0, 30.0),
+                LinearConstraint::new([(OpfVariable::Vm(1), 100.0)], 90.0, 101.0)
+                    .soft(Penalty::new(blocks).unwrap()),
+            ],
+            ..AcOpfOptions::default()
+        };
+        let model = AcOpfModel::with_options(&case, &options).unwrap();
+        let (layout, inputs) = model.layout(&case).unwrap();
+        assert!(layout.tie_rows() > 0);
+        let n = layout.rows.len() - layout.tie_rows();
+        assert_eq!(
+            layout.rows[n - 2..n],
+            [Key::Constraint(0), Key::Constraint(1)]
+        );
+        let nx = model.problem.nx();
+        assert_eq!((layout.columns.len(), inputs.xmin.len()), (nx, nx));
+        assert_eq!(
+            layout.columns[nx - 4..],
+            [(true, 0), (true, 1), (false, 0), (false, 1)]
+                .map(|(above, j)| Key::ConstraintSlack(1, above, j))
+        );
+        assert_eq!(model.problem.soft.rows, [200.0, 300.0, 200.0, 300.0]);
     }
 
     #[test]

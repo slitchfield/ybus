@@ -5,8 +5,8 @@
 #   carried over, on every contingency: with the AC OPF's defaults, (S3) with Challenge 1's
 #   soft limits, and (S4) the default baseline's base case with each contingency's response by
 #   a power flow. Or (S5, YBUS_BENCH_DC=1) runs each scenario's DC SCOPF by contingency
-#   screening instead. Each scenario runs in its own process (ybus_powerflow's scopf_evaluate
-#   example, or dc_scopf) under a time limit and an address-space limit, so a scenario that
+#   screening instead, or (S6, YBUS_BENCH_AC=1) its AC SCOPF. Each scenario runs in its own process (ybus_powerflow's scopf_evaluate
+#   example, dc_scopf or ac_scopf) under a time limit and an address-space limit, so a scenario that
 #   fails is recorded as such instead of stopping the survey.
 #
 # Usage: scripts/benchmark-scopf.sh [<output.csv>]
@@ -37,6 +37,12 @@
 #                         record in target/scopf-dc-survey-details/<scenario>/rounds.csv, built
 #                         with the rayon feature to check the contingencies in parallel; the
 #                         data tests are the DC OPF's, the check's and the loop's
+#   YBUS_BENCH_AC         set to 1 for the AC SCOPF (S6) likewise: target/scopf-ac-survey.csv,
+#                         and rounds.csv below target/scopf-ac-survey-details/; the data tests
+#                         are the evaluator's, the responses' and the loop's
+#   YBUS_BENCH_AC_ARGS    settings for it, as ac_scopf's name=value arguments, separated by
+#                         spaces (default: none, so its defaults)
+#   YBUS_BENCH_DETAILS    the details' folder, in place of the default
 #   YBUS_BENCH_RESUME     set to 1 to resume an interrupted survey: the scenarios with a
 #                         result.csv are kept, not run again, and the rest run as usual.
 #                         Otherwise every scenario's old result.csv is removed first
@@ -48,8 +54,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DATA="$("${ROOT}/scripts/fetch-go-c1.sh")"
 DC="${YBUS_BENCH_DC:-0}"
+AC="${YBUS_BENCH_AC:-0}"
+if [[ "${DC}" == 1 && "${AC}" == 1 ]]; then
+    echo "error: YBUS_BENCH_DC and YBUS_BENCH_AC are two surveys: set one" >&2
+    exit 1
+fi
 if [[ "${DC}" == 1 ]]; then
     OUT="${1:-${ROOT}/target/scopf-dc-survey.csv}"
+elif [[ "${AC}" == 1 ]]; then
+    OUT="${1:-${ROOT}/target/scopf-ac-survey.csv}"
 else
     OUT="${1:-${ROOT}/target/scopf-survey.csv}"
 fi
@@ -59,6 +72,12 @@ OUT="$(cd "$(dirname "${OUT}")" && pwd)/$(basename "${OUT}")"
 DETAILS="${ROOT}/target/scopf-survey-details"
 if [[ "${DC}" == 1 ]]; then
     DETAILS="${ROOT}/target/scopf-dc-survey-details"
+elif [[ "${AC}" == 1 ]]; then
+    DETAILS="${ROOT}/target/scopf-ac-survey-details"
+fi
+if [[ -n "${YBUS_BENCH_DETAILS:-}" ]]; then
+    mkdir -p "${YBUS_BENCH_DETAILS}"
+    DETAILS="$(cd "${YBUS_BENCH_DETAILS}" && pwd)"
 fi
 TIMEOUT="${YBUS_BENCH_TIMEOUT:-3600}"
 MEMORY_GIB="${YBUS_BENCH_MEMORY:-10}"
@@ -81,6 +100,10 @@ if [[ "${DC}" == 1 ]]; then
     TESTS=(--test go_opf_data_test --test scopf_dc_check_test --test scopf_dc_screening_test)
     FEATURES=(--features rayon)
     EXAMPLE=dc_scopf
+elif [[ "${AC}" == 1 ]]; then
+    TESTS=(--test go_evaluation_data_test --test scopf_response_test --test scopf_ac_test)
+    FEATURES=(--features rayon)
+    EXAMPLE=ac_scopf
 fi
 
 # The port still scores c_slack as evaluation.py did, and the OPF's data checks hold
@@ -103,6 +126,8 @@ cargo build --release --quiet --manifest-path "${ROOT}/Cargo.toml" -p ybus_power
 EVALUATE="${ROOT}/target/release/examples/${EXAMPLE}"
 if [[ "${DC}" == 1 ]]; then
     ARGS=()
+elif [[ "${AC}" == 1 ]]; then
+    read -r -a ARGS <<< "${YBUS_BENCH_AC_ARGS:-}"
 else
     ARGS=(--no-files "${SOFT[@]}" "${RESPOND[@]}")
 fi

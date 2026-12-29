@@ -11,18 +11,22 @@
 //! [`solution_files`] reads and writes the two files ([`ScopfSolution::read_files`],
 //! [`ScopfSolution::write_files`]), [`evaluation`] scores a solution as the competition's
 //! evaluator did ([`evaluation::evaluate`]), [`response`] answers each contingency of a given
-//! base case by a power flow ([`response::respond_all`]), and [`dc`] checks each contingency of
-//! a DC base case ([`dc::DcCheck`]).
+//! base case by a power flow ([`response::respond_all`]), [`voltage`] tightens the base case's
+//! voltages by what the responses show ([`voltage::VoltageTargets`]), [`dc`] checks each
+//! contingency of a DC base case ([`dc::DcCheck`]), and [`ac`] puts them together: the AC SCOPF,
+//! an AC base case solved again and again, tightened by its responses ([`ac::ac_scopf`]).
 //!
 //! Solutions are in the files' units (MW, MVAr, degrees and per unit), indexed by the
 //! instance's rows: bus row `i` is `instance.raw.buses[i]`, generator row `k` is
 //! `instance.case.generator[k]`, and contingency `c` is
 //! `instance.contingencies.contingencies[c]`.
 
+pub mod ac;
 pub mod dc;
 pub mod evaluation;
 pub mod response;
 pub mod solution_files;
+pub mod voltage;
 
 use crate::case::go::GoInstance;
 use crate::opf::ac::AcOpfSolution;

@@ -50,6 +50,9 @@ use ybus_sparse::compressed_matrix::CsrMatrix;
 use crate::case::Case;
 use crate::dc::Bdc;
 use crate::opf::ac::{Penalty, SoftLimits};
+use crate::opf::constraints::{
+    constraint_shape, user_rows, Columns, LinearConstraint, OpfVariable,
+};
 use crate::opf::cost::OpfCosts;
 use crate::opf::ties::ties;
 use crate::opf::{
@@ -83,8 +86,9 @@ pub struct DcOpfOptions {
     ///
     /// Large prices need the objective scaled: [`DcOpfOptions::with_soft_limits`] scales it.
     pub soft_limits: SoftLimits,
-    /// Linear constraints of the caller's on the angles and outputs, as MATPOWER's `mpc.A`,
-    /// `mpc.l` and `mpc.u`, each hard or soft. None by default. Their number and each one's
+    /// Linear constraints of the caller's on the angles and real outputs, as MATPOWER's
+    /// `mpc.A`, `mpc.l` and `mpc.u`, each hard or soft. None by default. Their number and each
+    /// one's
     /// number of blocks decide the model's structure, so a kept model is built for them
     /// ([`DcOpfModel::with_options`]); their terms, bounds and prices are read on each solve.
     /// The solution reports each one's value, multipliers and violation, in order.
@@ -157,174 +161,6 @@ impl DcOpfOptions {
 
 /// The objective's scale under soft limits ([`DcOpfOptions::with_soft_limits`])
 const SOFT_COST_MULT: f64 = 1e-4;
-
-/// A variable of the DC OPF that a [`LinearConstraint`]'s term names, by its row of the case's
-/// table, in the case's units
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DcVariable {
-    /// A bus's voltage angle (degrees), by its row of `Case::bus`
-    Va(usize),
-    /// A generator's real power output (MW), by its row of `Case::generator`
-    Pg(usize),
-}
-
-/// A linear constraint of the caller's on the DC OPF's angles and outputs,
-/// `lower ≤ Σ coefficient·variable ≤ upper`, in the case's units (degrees and MW), as a row of
-/// MATPOWER's `mpc.A` with its `mpc.l` and `mpc.u`. Equal bounds make an equality, and an
-/// infinite one leaves its side open. Terms on the same variable add.
-///
-/// A soft one ([`LinearConstraint::soft`]) may be violated at a price: its [`Penalty`]'s
-/// blocks, in the row's units and $/hr per unit, priced above its upper bound and below its
-/// lower. The model scales a row by `1/baseMVA`, as it scales a power, so a row in MW is solved
-/// as one in p.u.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-pub struct LinearConstraint {
-    /// Each term's variable and coefficient
-    pub terms: Vec<(DcVariable, f64)>,
-    /// The lower bound, or `f64::NEG_INFINITY`
-    pub lower: f64,
-    /// The upper bound, or `f64::INFINITY`
-    pub upper: f64,
-    /// Its price per unit of violation either way, or `None` for a hard constraint
-    pub penalty: Option<Penalty>,
-}
-
-impl LinearConstraint {
-    /// The hard constraint `lower ≤ Σ coefficient·variable ≤ upper` over `terms`
-    pub fn new(terms: impl IntoIterator<Item = (DcVariable, f64)>, lower: f64, upper: f64) -> Self {
-        LinearConstraint {
-            terms: terms.into_iter().collect(),
-            lower,
-            upper,
-            penalty: None,
-        }
-    }
-
-    /// This constraint made soft, violated at `penalty`'s prices
-    pub fn soft(mut self, penalty: Penalty) -> Self {
-        self.penalty = Some(penalty);
-        self
-    }
-}
-
-/// The caller's constraints as the problem takes them: each one's terms on the model's
-/// variables (internal angle `Va(i)` or output `Pg(k)`, coefficient per rad or p.u.), its
-/// bounds and its blocks as `(price, size)`, all scaled by `1/baseMVA`
-#[derive(Clone, Debug, PartialEq)]
-struct UserRow {
-    angles: Vec<(usize, f64)>,
-    outputs: Vec<(usize, f64)>,
-    lower: f64,
-    upper: f64,
-    blocks: Vec<(f64, f64)>,
-}
-
-impl UserRow {
-    /// Its number of slacks: a block each way
-    fn slacks(&self) -> usize {
-        2 * self.blocks.len()
-    }
-}
-
-/// Each constraint's number of blocks, 0 for a hard one, which fix a model's structure
-fn constraint_shape(constraints: &[LinearConstraint]) -> Vec<usize> {
-    constraints
-        .iter()
-        .map(|c| {
-            c.penalty
-                .as_ref()
-                .map_or(0, |penalty| penalty.blocks().len())
-        })
-        .collect()
-}
-
-/// `constraints` checked against `case`'s network and scaled for the problem at base `base`.
-///
-/// Returns `PowerflowError::RowOutOfRange` for a term past its table's end, and
-/// `InvalidConstraint` as that error describes.
-fn user_rows(
-    case: &Case,
-    network: &Network,
-    constraints: &[LinearConstraint],
-    base: f64,
-) -> Result<Vec<UserRow>, PowerflowError> {
-    let mut bus_index = vec![None; case.bus.len()];
-    for (i, &row) in network.bus_rows.iter().enumerate() {
-        bus_index[row] = Some(i);
-    }
-    let mut gen_index = vec![None; case.generator.len()];
-    for (k, &row) in network.gen_rows.iter().enumerate() {
-        gen_index[row] = Some(k);
-    }
-    constraints
-        .iter()
-        .enumerate()
-        .map(|(n, constraint)| {
-            let invalid = |reason| PowerflowError::InvalidConstraint {
-                constraint: n,
-                reason,
-            };
-            let (lower, upper) = (constraint.lower, constraint.upper);
-            if lower.is_nan() || upper.is_nan() {
-                return Err(invalid("a bound is NaN"));
-            }
-            if lower > upper || lower == f64::INFINITY || upper == f64::NEG_INFINITY {
-                return Err(invalid("no value meets its bounds"));
-            }
-            if constraint.terms.is_empty() {
-                return Err(invalid("it has no terms"));
-            }
-            let (mut angles, mut outputs) = (Vec::new(), Vec::new());
-            for &(variable, coefficient) in &constraint.terms {
-                if !coefficient.is_finite() {
-                    return Err(invalid("a coefficient isn't finite"));
-                }
-                match variable {
-                    DcVariable::Va(row) => {
-                        let index = *bus_index.get(row).ok_or(PowerflowError::RowOutOfRange {
-                            table: "bus",
-                            row,
-                            len: case.bus.len(),
-                        })?;
-                        let i =
-                            index.ok_or_else(|| invalid("a term on an isolated bus's angle"))?;
-                        angles.push((i, coefficient * 180.0 / PI / base));
-                    }
-                    DcVariable::Pg(row) => {
-                        let index = *gen_index.get(row).ok_or(PowerflowError::RowOutOfRange {
-                            table: "generator",
-                            row,
-                            len: case.generator.len(),
-                        })?;
-                        let k = index.ok_or_else(|| {
-                            invalid(
-                                "a term on a generator the OPF leaves out, out of service or at \
-                                 an isolated bus",
-                            )
-                        })?;
-                        outputs.push((k, coefficient));
-                    }
-                }
-            }
-            let blocks = constraint
-                .penalty
-                .as_ref()
-                .map_or_else(Vec::new, |penalty| {
-                    (penalty.blocks().iter())
-                        .map(|b| (b.price * base, b.size / base))
-                        .collect()
-                });
-            Ok(UserRow {
-                angles,
-                outputs,
-                lower: lower / base,
-                upper: upper / base,
-                blocks,
-            })
-        })
-        .collect()
-}
 
 /// A DC optimal power flow's results, indexed like the case's own tables, as `rundcopf`
 /// reports them.
@@ -706,8 +542,8 @@ impl DcOpfModel {
         SoftBlocks::new(&options.soft_limits, case.base_mva)?;
         let network = Network::new(case, check_reactance)?;
         reference_buses(case, &network)?;
-        user_rows(case, &network, &options.constraints, case.base_mva)?;
         let nb = network.bus_rows.len();
+        user_rows(case, &network, &options.constraints, dc_columns(nb))?;
         let bdc = Bdc::new(case, nb, &network.branch_rows, &network.ends);
         Ok(DcOpfModel {
             signature: Signature::new(case),
@@ -785,8 +621,8 @@ impl DcOpfModel {
         Network::new(case, check_reactance)?;
         self.signature.check(case)?;
         let network = &self.network;
-        let user = user_rows(case, network, &options.constraints, base)?;
         let nb = network.bus_rows.len();
+        let user = user_rows(case, network, &options.constraints, dc_columns(nb))?;
         let ng = network.gen_rows.len();
         let refs = reference_buses(case, network)?;
         let costs = OpfCosts::new(case, &network.gen_rows, false)?;
@@ -807,15 +643,14 @@ impl DcOpfModel {
         let mut next = s + soft.count(nb, limited.len());
         for row in &user {
             user_slack.push(next);
-            next += row.slacks();
+            next += row.slacks().count();
         }
         let nx = next;
 
         let (mut xmin, mut xmax) = self.bounds(case, &refs, nx);
         slack_bounds(&soft, nb, limited.len(), s, &mut xmin, &mut xmax);
         for (row, &first) in user.iter().zip(&user_slack) {
-            let sizes = row.blocks.iter().chain(&row.blocks).map(|&(_, size)| size);
-            for (j, size) in sizes.enumerate() {
+            for (j, (_, size)) in row.slacks().enumerate() {
                 (xmin[first + j], xmax[first + j]) = (0.0, size);
             }
         }
@@ -856,14 +691,10 @@ impl DcOpfModel {
         let angle_limited = rows.angle_limits(case, network, va);
         rows.piecewise(&costs, pg, None, y);
         // The caller's constraints, before the ties, which a solve without them drops from the
-        //   end: above the upper bound `−1`, below the lower `+1`
+        //   end
         let first_user_row = rows.len();
         for (row, &first) in user.iter().zip(&user_slack) {
-            let k = row.blocks.len();
-            let entries = (row.angles.iter().map(|&(i, a)| (va + i, a)))
-                .chain(row.outputs.iter().map(|&(g, a)| (pg + g, a)))
-                .chain((0..2 * k).map(|j| (first + j, if j < k { -1.0 } else { 1.0 })));
-            rows.push(entries, row.lower, row.upper);
+            row.push(&mut rows, first);
         }
         // The ties, or for a solve without them, how many a mapped start carries
         let untied = rows.len();
@@ -901,12 +732,7 @@ impl DcOpfModel {
             c[s + j] = price;
         }
         for (row, &first) in user.iter().zip(&user_slack) {
-            let prices = row
-                .blocks
-                .iter()
-                .chain(&row.blocks)
-                .map(|&(price, _)| price);
-            for (j, price) in prices.enumerate() {
+            for (j, (price, _)) in row.slacks().enumerate() {
                 c[first + j] = price;
             }
         }
@@ -1001,22 +827,18 @@ impl DcOpfModel {
         let (mut mu_constraint_lower, mut mu_constraint_upper) = (vec![0.0; nc], vec![0.0; nc]);
         let mut constraint_violation = vec![0.0; nc];
         for (n, (row, &first)) in user.iter().zip(&user_slack).enumerate() {
-            constraint_value[n] = (options.constraints[n].terms.iter())
-                .map(|&(variable, coefficient)| match variable {
-                    DcVariable::Va(bus) => coefficient * va_deg[bus],
-                    DcVariable::Pg(generator) => coefficient * pg_mw[generator],
-                })
-                .sum();
+            constraint_value[n] = options.constraints[n].value(|variable| match variable {
+                OpfVariable::Va(bus) => va_deg[bus],
+                OpfVariable::Pg(generator) => pg_mw[generator],
+                OpfVariable::Vm(_) | OpfVariable::Qg(_) => unreachable!("refused above"),
+            });
             mu_constraint_lower[n] = multipliers.mu_l[first_user_row + n] / base;
             mu_constraint_upper[n] = multipliers.mu_u[first_user_row + n] / base;
-            let slacks = &x[first..first + row.slacks()];
+            let slacks = &x[first..first + row.slacks().count()];
             constraint_violation[n] = slacks.iter().sum::<f64>() * base;
-            let prices = row
-                .blocks
-                .iter()
-                .chain(&row.blocks)
-                .map(|&(price, _)| price);
-            penalty += prices.zip(slacks).map(|(price, s)| price * s).sum::<f64>();
+            penalty += (row.slacks().zip(slacks))
+                .map(|((price, _), s)| price * s)
+                .sum::<f64>();
         }
 
         Ok(DcOpfSolution {
@@ -1044,6 +866,16 @@ impl DcOpfModel {
             solver: solution,
             first_attempt,
         })
+    }
+}
+
+/// Where the variables a caller's constraint can name start, for `nb` connected buses
+fn dc_columns(nb: usize) -> Columns {
+    Columns {
+        va: 0,
+        vm: None,
+        pg: nb,
+        qg: None,
     }
 }
 
@@ -1122,8 +954,8 @@ mpc.gencost = [
         let case = Case::parse(TIED).unwrap();
         let options = DcOpfOptions {
             constraints: vec![
-                LinearConstraint::new([(DcVariable::Pg(0), 1.0)], 0.0, 30.0),
-                LinearConstraint::new([(DcVariable::Va(1), 1.0)], -10.0, 10.0)
+                LinearConstraint::new([(OpfVariable::Pg(0), 1.0)], 0.0, 30.0),
+                LinearConstraint::new([(OpfVariable::Va(1), 1.0)], -10.0, 10.0)
                     .soft(Penalty::new([(f64::INFINITY, 1.0)]).unwrap()),
             ],
             ..DcOpfOptions::default()

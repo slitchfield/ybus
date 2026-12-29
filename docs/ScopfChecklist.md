@@ -8,8 +8,8 @@ in detail. The later phases are coarse, and each is planned with the maintainer 
 comes. Each unchecked item of a planned phase is sized to be one commit.
 
 **Decision points** are marked **(Decision)**. The decisions of phases S0, S1 and S2 are made
-(2026-12-24), S3's and S4's (2026-12-25), and S5's (2026-12-26); the rest are decided with
-the maintainer before the phase that needs each.
+(2026-12-24), S3's and S4's (2026-12-25), S5's (2026-12-26) and S6's (2026-12-28); the rest are
+decided with the maintainer before the phase that needs each.
 
 ## Goals
 
@@ -2021,25 +2021,805 @@ PTDF and LODF columns by sparse solves (`DcSensitivity`). It lacks soft limits i
 
 ## Phase S6: The AC SCOPF
 
-Coarse. The base case and the contingencies together. The full problem is too large to solve at
-once on these networks: Network 10 has 7,977 buses and up to 2,402 contingencies, so a model
-with every contingency's voltages would have about 19 million buses.
-- **(Decision) The architecture.** The options to weigh:
-  - **Screening with a subset:** the base case solved with a few contingencies' full models
-    attached, the rest evaluated by S4's responses, and the worst added, as in S5.
-  - **Decomposition:** the base case and the contingencies solved separately, coupled by cuts
-    or penalties on the base case variables.
-  - **Base case only, then responses:** S3's problem with tightened limits, then S4's responses.
-    The simplest, and a baseline for the others.
-- **(Decision) The KKT systems' size:** whether the subset problem's KKT matrices need the
-  structure goal 6 studies, or the multifrontal LDLᵀ suffices at the subset sizes reached.
-- **Scored** by S2's evaluator on every scenario.
+Planned 2026-12-28. An AC base case chosen with its contingencies in mind, and scored: solve the
+base case, answer every contingency by S4's responses, tighten the limits the responses broke,
+and solve again. The full problem is too large to solve at once: Network 10 has 7,977 buses and
+up to 2,402 contingencies, so a model with every contingency's voltages would have about 19
+million buses. Here contingencies reach the OPF only as tighter voltage bounds and added linear
+rows, so it stays about the base case's size.
+
+**How others do it** (read 2026-12-28, by a summary of each paper, not checked in detail):
+- **LLNL's gollnlp,** first in Challenge 1 ([Petra and Aravena](https://arxiv.org/abs/2110.01669)):
+  a base case with a sparse surrogate of each important contingency's penalty, a function of the
+  failing element's base case flow, calibrated by solving that contingency. Each contingency is
+  a problem of its own, solved by an interior-point method with the complementarity relaxed.
+- **GO-SNIP,** second ([Curtis et al.](https://arxiv.org/abs/2110.01737)): a base case with full
+  copies of a few contingencies, about three added at a time, chosen by screening. The rest are
+  evaluated by a fast Newton solve, and fully where that leaves a penalty. Warm starts didn't
+  work well for them.
+
+**What was measured first** (2026-12-28, i7-14700K, a throwaway probe). S4's responses' penalties
+by source, on each network's Offline scenario 1 of the first bundle:
+
+| Network | Contingency penalty | Voltage fall-backs | Failed | Costlier | Power flow's own |
+|---|---|---|---|---|---|
+| 01 | 1.01e7 | 63% | 30% | 0 | 6.5% |
+| 03 | 1.12e6 | 0 | 0 | 99.8% | 0.2% |
+| 05 | 1.45e7 | 100% | 0 | 0 | 0.0% |
+| 07 | 8.56e5 | 0 | 30% | 0 | 70% |
+| 10 | 1.85e7 | 99.3% | 0 | 0 | 0.7% |
+
+The voltage excesses are small: 2.8e-4 to 5.1e-4 p.u. at the median, up to 7.6e-2. So the probe
+lowered every bus's `vmax` by a margin, kept each generator's output within a fraction of its
+range of S5's DC dispatch, or both, then ran S4's responses:
+
+| Network | Contingencies | Objective, S4's | Best variant tried | Its objective | Fall |
+|---|---|---|---|---|---|
+| 01 | every | 1.02e7 | margin 0.003, band 2% | 1.28e6 | 87% |
+| 03 | every | 1.15e6 | margin 0.003, band 5% | 2.46e4 | 98% |
+| 05 | every 5th | 1.48e7 | margin 0.02 | 1.48e6 | 90% |
+| 07 | every 3rd | 8.49e5 | band 2% | 4.82e5 | 43% |
+| 10 | every 12th | 1.94e7 | margin 0.01 | 5.68e5 | 97% |
+
+A sampled network's penalty is scaled up by its stride. It's one scenario a network and one
+pass, no repeated rounds; the band wasn't tried on Networks 05 and 10; and Network 03's OPF failed
+(`NumericalFailure`) at a 2% band with no margin.
+
+**The algorithm:**
+```text
+ROUND 0: S4's answer
+  best  = the AC OPF, untightened, and its responses
+  cuts  = from those responses, as in step 4
+  vmax' = vmax - margin, at every bus (vmin' = vmin + margin likewise)
+  targets = none
+
+EACH ROUND AFTER
+  1. Base case:  the AC OPF, the base case's limits hard, within vmin' and vmax', with the
+                 soft cuts and the soft voltage targets.
+                 If it fails, retry once without the round's new cuts, else stop.
+  2. Responses:  every contingency, in parallel, by S4's power flow, participants all at
+                 their limits held there and the rest left as a priced imbalance.
+                 The base case is carried over where that fails, breaks a hard bound or
+                 costs more.
+  3. Score:      by S2's evaluator. Better than best: best = this round's.
+  4. Tighten:    a bus over its voltage bound in a discarded response: its upper target falls
+                 to its base case voltage less its largest excess over the contingencies (the
+                 lower one rises likewise).
+                 A branch overloaded in a contingency: a soft cut for the pair, or its cut's
+                 limit reset by the response's AC loading; at most N new pairs a round, the
+                 largest overloads. A violation is priced as the evaluator charges it.
+  5. Stop:       nothing left to tighten, the objective no longer improving, or the round
+                 limit.
+
+OUTPUT: best, as solution1.txt and solution2.txt
+```
+- **It can't score worse than S4,** whose answer is the first `best`.
+- **It's a heuristic:** no optimality guarantee, and a round may score worse than the last.
+- **Costs are weighed against contingency penalties** for overloads, by the cuts' prices. A voltage target's price is only a setting, not what the evaluator charges.
+
+**Decisions** (decided with the maintainer, 2026-12-28):
+- [x] **The architecture.** Decided: the loop above. It first began with S5's DC SCOPF, for its
+      cuts, dropped with the maintainer after item 5's prototype, where the responses' own cuts
+      did as well. The alternatives were full copies of a few
+      contingencies in the OPF, as GO-SNIP has them, and surrogates of their penalties, as LLNL
+      has them. Copies need soft limits, on which MIPS converged in none of S3's 240 scenarios:
+      they wait for goal 7.
+- [x] **Voltages.** Decided: a small uniform margin, hard, then a soft target at each bus the
+      responses find past a bound: its base case voltage less its largest excess.
+      - **First decided** as the hard bounds lowered by the excess. Changed with the maintainer
+        after item 4's prototype (2026-12-28), where that often did nothing at first.
+- [x] **Overloads.** Decided: S5's cuts in the AC OPF, soft, each priced by S5's
+      `contingency_flow_penalty`, and written in the generators' outputs, not angles. Item 6
+      tries them against the probe's band around the DC dispatch, and the choice returns to the
+      maintainer if the band does better.
+      - **First decided** as hard cuts, loosened by the overload the DC SCOPF paid for. Changed
+        with the maintainer after item 3's prototype (2026-12-28): hard cuts failed on Network
+        07's scenario 1, where soft ones in outputs converged in all 22 solves, and the AC OPF
+        meets a cut in angles without moving the real flow as much.
+- [x] **Failed responses.** Decided: with every participant at a limit, they're held there and
+      the leftover imbalance is priced, S4's follow-up. Network 07's failures are all of this
+      kind, 30% of its penalty and nearly all that's left with the band.
+- [x] **The KKT systems' size.** Decided: nothing new is needed, since each OPF is about the
+      base case's size. Goal 6's structure waits for a model with contingencies inside.
+- [x] **The KKT factorization.** Decided: the SCOPF's OPFs, AC and DC, factor by the LDLᵀ
+      ordered by AMD, by default. `ac_opf` and `dc_opf` on their own keep LU with COLAMD,
+      MATPOWER's results bit for bit.
+      - **DC:** `DcScopfOptions`' MIPS already does (S5). Its fall-back, the predictor-corrector,
+        orders by the matched ordering, and moves to AMD.
+      - **AC:** the loop's MIPS moves from LU. Its fall-back already uses the LDLᵀ and AMD.
+      - **Measured first** (i7-14700K, one solve each, six at a time): the AC OPF by both, on
+        14 scenarios of the first bundle's Offline networks, with and without a 0.01 p.u.
+        voltage margin. All 28 pairs end alike, with the same iterations and fall-backs, the
+        objectives within 5.5e-12 relative. One pair, Network 05's scenario 7 with the
+        margin, fails both ways. No cuts were in these solves. Where MIPS itself converged:
+
+        | Network | LU | LDLᵀ | Faster |
+        |---|---|---|---|
+        | 01 | 0.14–0.19 s | 0.06–0.08 s | 2.1–2.4× |
+        | 03 | 0.20–0.24 s | 0.11–0.13 s | 1.7–2.2× |
+        | 05 | 3.3–4.4 s | 0.75–1.03 s | 3.9–4.7× |
+        | 07 | 2.9–3.3 s | 0.54–0.61 s | 5.1–5.5× |
+        | 10 | 16.4–21.0 s | 2.1–2.6 s | 7.2–8.7× |
+
+**The items:**
+- [x] **Responses S4 left failing:** every participant held at its limit, the leftover imbalance
+      priced; and an outage that cuts off only an empty bus, solved without that bus. Tested on
+      the hand-built network, and data-gated on Network 07's LINE-570-571-1 and a bus 65
+      islanding outage. No response pays more than S4's.
+      - **Done (2026-12-28):**
+        - **All participants held:** `DistributedSlack` gains `imbalance_weights`, one per bus.
+          Once every weighted generator is held, the buses take what's left by those weights:
+          the same one unknown in Newton's method, in `Δ`'s place. The responses weigh every
+          bus alike, so a little at each stays in Table 50's cheapest block. If what's left
+          could be met by a held generator, the nearest to coming off its limit is let go.
+          Without the weights it's `RealPowerLimitsInfeasible`, as before.
+          `AcSolution::imbalance_mw` and `ResponseSource::PowerFlow` report the total, and
+          `scopf_evaluate`'s `sources.csv` has it as a new last column.
+        - **An empty bus:** a bus at an end of an outaged branch, left with no branch, load,
+          shunt or generator in service, is isolated in the response's case and keeps its base
+          voltage. Any other split still fails.
+      - **Measured,** on six scenarios against S4's build: the first bundle's Offline scenario 1
+        of each network, and the second's Network 01 scenario 9. Only the failures meant
+        changed, every other response keeping its source and penalty:
+        - **Network 07:** all 52 failures answered, the contingency penalty from 8.56e5 to
+          5.95e5 (30% less). They leave 0.017 MW at the median, the changed losses, and 134 MW
+          at most.
+        - **Network 01's scenario 9:** both outages that cut off an empty bus (buses 235 and
+          271) answered. They gain almost nothing (5e-5 $/h each): the bus carried nothing.
+        - **Still failing:** 3 and 2 on Network 01, which don't converge.
+      - **Tests:** `ac_solve_test.rs` (the shortfall and the surplus shared by weight, each bus
+        out by its share; nothing changed while a generator can move; a held generator let go,
+        both ways; equal limits; the refusals) and `scopf_response_test.rs` (15 MW left on the
+        hand-built network, its penalty by hand; an empty bus, and one with a shunt or load;
+        data-gated, Network 07's LINE-570-571-1 and Network 01's transformer to bus 235).
+        Mutations: 12 of 15 caught, after the equal limits' test was added; the 3 left change
+        only Newton's starting point or which generator is let go first, not the solution.
+- [x] **Reuse across responses:** each builds its model and lays out its Jacobian afresh; reuse
+      the base case's where the outage allows. The same responses, and the time measured on
+      Networks 05 and 10. One pass over the 240 scenarios is estimated at 35 minutes on the
+      i7-14700K, from the five scenarios above, and every round takes one.
+      - **Measured first (2026-12-28),** by a throwaway prototype on the first bundle's Offline
+        scenario 1 of each network. A response takes 1.2 switching rounds on average on
+        Network 03, 2.4 to 3.4 on 01, 07 and 10, and 4.1 on 05, and each lays out, orders and
+        factors its Jacobian again: 64 to 80% of a response's time. Refactoring with the pivots
+        kept takes a fifth or less of a factorization's time. Per response, one thread, a
+        sample of the contingencies (all of them on 01 and 03):
+
+        | Network | Today | One layout per response | + the base's analysis | + its factors |
+        |---|---|---|---|---|
+        | 01 | 2.66 ms | 1.35 ms | 1.09 ms | 0.85 ms |
+        | 03 | 2.97 ms | 2.00 ms | 1.44 ms | 1.09 ms |
+        | 05 | 33.2 ms | 13.4 ms | 11.6 ms | 8.6 ms |
+        | 07 | 16.6 ms | 9.2 ms | 8.1 ms | 5.9 ms |
+        | 10 | 115 ms | 54 ms | 47 ms | 36 ms |
+
+        Every contingency, 28 threads, today against the last column:
+
+        | Network | Contingencies | Today | Prototype | Faster |
+        |---|---|---|---|---|
+        | 05 | 3,150 | 9.7 s | 4.7 s | 2.1× |
+        | 07 | 990 | 1.9 s | 1.2 s | 1.6× |
+        | 10 | 2,402 | 45.3 s | 21.8 s | 2.1× |
+
+        On all of these (7,010 contingencies with 01's and 03's), every response keeps its
+        source and iterations, and its penalty to 4e-6 $/h.
+      - **Why less in parallel:** neither version gains past 8 to 14 threads on Network 10,
+        and keeping freed memory changes nothing, so it's most likely memory bandwidth, not
+        allocation. Workspaces kept per thread aren't worth adding.
+      - **Design** (decided with the maintainer, 2026-12-28):
+        - **One Jacobian for every round and every contingency:** `SupersetJacobian`, which
+          `solve_with_limits` already uses, gains the distributed slack. `Δ` takes the
+          reference bus's angle column, which no round solves for, and the reference's real
+          power balance that row. Its column stores every bus's real power row, so any weights
+          fit, the imbalance's included, and it's ordered last, so it adds no other fill.
+        - **Shared from the base case:** the layout over the base network, its ordering and its
+          LU factors at the base case's voltages, made once per base case, private to the crate.
+          Each response starts from its own copy of those factors, never the last response's,
+          so the results stay the same at any thread count and in any order.
+        - **An outaged branch** keeps its Ybus positions, restamped as exact zeros rather than
+          subtracted.
+        - **Kept as they are:** each contingency's own `AcModel` (8% of the prototype's time on
+          Network 10), so the islanding checks and errors don't change; Newton's method, its
+          tolerance and the switching rules. No held Jacobians or low-rank updates, which would
+          change the iterates.
+        - **Its own layout instead** where the outage changes the reference bus or isolates a
+          bus, or where the base case's factorization fails.
+        - **`solve_distributed` on its own** uses the same Jacobian, laid out per call, so the
+          slack has one Newton path and `JacobianAssembly` loses its slack rows. The plain
+          power flow isn't touched: MATPOWER's bit for bit.
+      - **Rounding.** Decided: the responses' and `solve_distributed`'s answers may change in
+        rounding, since the pivots and elimination order differ. By the prototype, voltages
+        move by 2.3e-13 p.u. at most and powers by 1.5e-9 MW or MVAr, about 1,000 times below
+        Newton's tolerance.
+      - **Bar:** on scenario 1 of each network, Offline and Real-Time, of both bundles, every
+        contingency: the same sources and iterations, and each penalty within 1e-5 $/h or
+        1e-8 relative, whichever is larger. Any other difference is explained one by one.
+        At least 1.8× faster over a parallel pass on Networks 05 and 10.
+      - **Tests:** the slack's row and column against finite differences, as today, and the
+        superset restricted to a round's unknowns against that round's own Jacobian; a zeroed
+        branch against the model without it; `respond` equal to `respond_all` and to
+        `par_respond_all`, bit for bit; an outage that moves the reference and one that isolates
+        a bus, by their own layouts; a refactorization that has to pivot again; S4's and item
+        1's tests unchanged.
+      - **Left for later:** the factors' patterns shared between threads and 32-bit indices,
+        which would cut the memory traffic. Both change `ybus_sparse`'s `Lu`.
+      - **Done (2026-12-28),** as designed: `BaseJacobian` in `ac.rs`, private to the crate, and
+        `SupersetJacobian` with the slack. No public item is added or changed.
+        - **The bar, met:** on scenario 1 of all 18 network folders, 23,432 contingencies, every
+          response keeps its source and iterations; penalties move by 3.3e-6 $/h at most, and
+          voltages by 3.2e-13 p.u.
+        - **Times,** a parallel pass with 28 threads, nothing else running: Network 05 from
+          9.8 s to 4.7 s (2.1×), and Network 10 from 46.2 s to 20.8 s (2.2×).
+        - **Tests:** in `ac.rs`, the slack's row and column by finite differences; a branch
+          out of service, zero in the base's Ybus and Jacobian, bit for bit the outaged network's
+          own; a base that doesn't cover the network (another reference, an isolated bus, a
+          branch it lacks or has elsewhere) left unused; and pivots chosen again. In
+          `scopf_response_test.rs`, an outage that moves the reference bus. All 11 mutations caught.
+- [x] **Constraints of the caller's in the AC OPF:** S5's `LinearConstraint` in `AcOpfOptions`,
+      on outputs, angles and voltage magnitudes, hard or soft. With none, MIPS stays
+      MATPOWER's bit for bit.
+      - **Measured first (2026-12-28),** by a throwaway prototype on the first bundle's Offline
+        networks, with a 0.01 p.u. voltage margin. Each round solves the AC OPF with S5's DC
+        cuts as rows, answers every contingency, and shifts each cut's bound by the gap between
+        the row's value and the response's loading. The same cuts, written three ways:
+        - **Angles,** as S5 writes them: `Va` and `Pg` terms.
+        - **Linearised:** each base flow's AC derivatives at the last round, `Va` and `Vm`.
+        - **Outputs:** each base flow by PTDF, `Pg` terms alone.
+
+        The contingency penalty ($/h) with no cuts, then after the last of 3 rounds (2 on
+        Networks 05 and 10). Soft rows are priced by S5's `contingency_flow_penalty`:
+
+        | Scenario | No cuts | Angles, hard | Outputs, hard | Linearised, soft | Outputs, soft |
+        |---|---|---|---|---|---|
+        | 01, 1 | 5.60e6 | 9.6e5 | 5.2e5 | 1.0e7 | 5.2e5 |
+        | 01, 5 | 2.13e6 | 1.3e6 | 1.3e6 | 8.6e6 | 5.0e5 |
+        | 03, 1 | 1.15e6 | 2.0e3 | 20 | 0.0003 | 13 |
+        | 03, 5 | 1.40e4 | 1.1e4 | 2.9e3 | 9.7e3 | 2.1e3 |
+        | 05, 1 | 3.67e5 | – | 3.0e5 | 3.2e5 | 3.0e5 |
+        | 07, 1 | 6.00e5 | failed | failed | 750 | 230 |
+        | 07, 5 | 1.46e6 | – | 8.8e4 | 1.2e4 | 9.3e4 |
+        | 10, 1 | 1.96e6 | – | – | – | 2.3e6 |
+
+        - **Angles mislead the AC OPF.** It moves the angles without moving the real flow as
+          much: on Network 03 a row's prediction of the next loading is off by 13 to 69% of the
+          rating at the median in rounds 2 and 3, against 0.2 to 2.9% for the outputs.
+        - **Hard rows can fail:** on Network 07's scenario 1, in round 1 written in angles or
+          outputs and in round 3 linearised, MIPS and its fall-back alike (`NumericalFailure`).
+        - **Soft rows converge.** All 22 solves with soft output rows, by MIPS itself. S3's
+          240 failures priced every balance and flow limit; here only the cuts have slacks.
+        - **Network 10's penalty rises** though its cuts work (the worst overload of a cut pair
+          falls from 139% to 9% of the rating): 5 more responses fall back to the base case
+          carried over. Why wasn't looked at; there it's nearly always a voltage bound, which
+          the voltage tightening is for.
+        - **What the outputs cost:** a row has a term per generator, so the OPF with soft rows
+          takes 8.8 s against 0.7 s on Network 05, and 10 to 15 s against 2.7 s on Network 10,
+          with other runs beside it. A round's responses on Network 10 take 21 s.
+      - **Design:**
+        - **One `LinearConstraint` for both OPFs,** moved from `opf::dc` to `opf`, its variable
+          `DcVariable` renamed `OpfVariable` with `Va`, `Vm`, `Pg` and `Qg`. The DC OPF refuses
+          the last two as `InvalidConstraint`. Both are S5's and unreleased, so nothing
+          published breaks, and a DC cut goes into either OPF as it is.
+        - **`constraints` in `AcOpfOptions`,** none by default, as `DcOpfOptions` has it: checked
+          and scaled by the same code, the rows after the piecewise costs' segments and before
+          the ties, the slacks after the soft limits'.
+        - **Soft rows allowed,** by the row's own `Penalty`. They're linear, so they add columns
+          with a price and no derivatives: the Hessian and nonlinear Jacobians gain none.
+        - **The model** is built for the rows' number and blocks, and refuses others with
+          `OptionsMismatch`; terms, bounds and prices are read on each solve. A warm start
+          matches rows by position.
+        - **The solution** reports `constraint_value`, `mu_constraint_lower`,
+          `mu_constraint_upper` and `constraint_violation`, and `penalty` includes theirs.
+        - **Not in this item:** writing the cuts. The loop's item gets them in outputs, from
+          `DcCheck`.
+      - **Decided with the maintainer (2026-12-28),** for the loop's item:
+        - **Soft cuts,** not the hard ones first decided for S6. Each is priced in the AC OPF
+          itself, so the DC SCOPF's paid overload no longer loosens it.
+        - **Cuts in outputs** rather than angles, slower to solve as measured above.
+      - **Tests:** a cap on an output against the same `pmax`, and on a reactive output against
+        `qmax`; a cap on a magnitude against the same `vmax`; an equality; a soft row violated
+        until it's worth its price, and its blocks in turn; the KKT residuals of a solve with
+        soft rows; both solvers, and LU against the LDLᵀ; the refusals; a model refusing other
+        rows; a warm start into one more row; and no rows, bit for bit today's results on the
+        MATPOWER cases.
+      - **Left for later,** if the OPF's time matters in the loop: output rows are dense, and
+        one extra set of DC angles, tied to the outputs by the DC balance, would make them
+        sparse with the same values.
+      - **Done (2026-12-28),** as designed: `opf/constraints.rs` holds the rows' checks and
+        scaling for both OPFs.
+        - **Unchanged without rows,** bit for bit against the commit before: the AC OPF on 43
+          MATPOWER cases, and on the 29 smaller of them also by `mehrotra()` and with soft
+          limits. So is the DC OPF, on the 43 without rows and on 40 with two, one of them soft.
+        - **Tests:** `ac_opf_constraints_test.rs`, on case30. Solved to 1e-10, a cap on a real
+          output, a reactive one, a magnitude and an angle difference match the case's own limit:
+          outputs within 1.1e-5 MW or MVAr, objectives within 3.6e-11, multipliers within
+          3.5e-8. An equality over every kind of variable, its multiplier against the
+          objective's slope; soft rows either way and in blocks, beside the soft limits; both
+          solvers and both factorizations; the refusals; a kept model; and a warm start into one
+          more row. A unit test holds the rows before the ties. All 21 mutations are caught, 3
+          of them only after the tests were strengthened.
+- [x] **Voltage tightening:** the uniform margin, hard, and a soft target at each bus with an
+      excess in the discarded responses. The instance and the evaluator keep the true bounds.
+      - **Measured first (2026-12-28),** by a throwaway prototype: the AC OPF and every response,
+        round after round, with no cuts. The margin is hard and 0.005 p.u. An excess is a
+        response's voltage past its emergency bound, the largest over the contingencies. Four
+        ways to tighten a bus by it:
+        - **From the bound,** as first decided: the hard bound moves by the excess.
+        - **From the base voltage:** the hard bound moves to the base case's voltage less the
+          excess (plus it, for a lower bound).
+        - **Halved:** the same, going back half way to the last bounds solved, up to 4 times,
+          when the OPF fails.
+        - **Soft:** the same target as a soft row on the bus's `Vm`, priced in $/h per p.u. The
+          hard bounds stay at the margin.
+
+        The best objective ($/h) over the rounds run (4 or 5 on Network 01, fewer where nothing
+        was left to tighten; 4 on 05's scenario 1; 2 on the rest). `–` wasn't run:
+
+        | Scenario | Margin alone | From the bound | Halved | Soft, 1e4 | Soft, 1e5 | Soft, 1e6 |
+        |---|---|---|---|---|---|---|
+        | 01, 1 | 7.23e6 | 1.34e6 | 4.76e5 | 3.63e6 | 9.3e4 | 3.7e4 |
+        | 01, 2 | 4.43e6 | – | 2.77e6 | 2.77e6 | 2.77e6 | 2.77e6 |
+        | 01, 3 | 7.26e6 | – | 3.70e5 | 7.01e6 | 3.8e4 | 3.9e4 |
+        | 01, 4 | 6.42e6 | – | 1.64e6 | 5.57e6 | 1.66e6 | 1.64e6 |
+        | 01, 5 | 4.02e6 | – | 1.56e6 | 1.56e6 | 1.56e6 | 1.56e6 |
+        | 01, 7 | 7.80e6 | – | 2.17e6 | 5.37e6 | 1.32e6 | 1.17e6 |
+        | 05, 1 | 1.00e6 | 7.82e5 | 7.31e5 | – | 6.71e5 | 8.84e5 |
+        | 05, 5 | 2.58e6 | – | 6.49e5 | – | 6.49e5 | – |
+        | 05, 7 | 2.47e6 | – | – | – | 7.35e5 | – |
+        | 10, 1 | 3.46e6 | 1.79e6 | – | – | 1.46e6 | – |
+
+        - **From the bound does nothing at first** where the base voltage is already further
+          inside it than the excess: all 16 offending buses on Network 01's scenario 1, whose
+          objective doesn't move for two rounds, and 22 of 46 on Network 05's.
+        - **From the base voltage, hard, asks too much:** on Network 01's scenario 1 the OPF
+          fails (`NumericalFailure`) in the first round. Halving recovers, but took 3 rounds
+          there to move the objective.
+        - **Soft targets can't make the OPF infeasible.** At 1e5 all 29 tightened solves
+          converged, one by the fall-back. At 1e6 one ended at `MaxIterations` on Network 05's
+          scenario 1, and 1e4 is too cheap: targets are missed on 01's scenarios 1, 3, 4 and 7.
+        - **Few rounds matter:** voltage fall-backs fall from 32 to 5 on Network 10 in two
+          rounds, from 96 to 4 and 98 to 4 on Network 05's scenarios 5 and 7. A later round can
+          score worse (6.7e5 to 7.6e5 on 05's scenario 1), so the best is kept.
+        - **Failed responses go too:** Network 01's 3 on scenarios 1 and 3, and 2 on 4 and 7.
+          Network 10's 6 stay, not looked into.
+        - **Networks 03 and 07** have no voltage excess in the scenarios tried: nothing to do.
+        - **Soft rows on voltages and soft cuts together** weren't tried: the loop's item does.
+      - **Design:**
+        - **The excesses kept:** `Fallback::Infeasible` lists the buses its power flow leaves
+          past an emergency bound by more than `HARD_TOLERANCE`, with the signed excess (p.u.),
+          as `voltage_excess`. Before, a discarded response left only its worst bus. A response
+          that stands can't have one, so `Response` needs no field of its own.
+        - **`scopf::voltage`,** public, with `VoltageTargets`:
+          - *The margin:* every bus's `vmax` lowered and `vmin` raised by it, hard, at most a
+            quarter of the bus's range.
+          - *The targets:* per bus, an upper and a lower one, none at first. Each round, a bus's
+            upper target falls to its base voltage less its largest excess, and its lower one
+            rises likewise. A target only ever tightens, stays within the hard bounds, and stops
+            1e-3 p.u. short of the other.
+          - *The rows:* one `LinearConstraint` on `Vm` per bus with a target, soft, at the price.
+        - **The price** 1e5 $/h per p.u., and the margin 0.005 p.u., both options of the loop's
+          whose defaults the trials settle.
+        - **The score** never sees the rows' penalty: the evaluator prices the solution with the
+          true bounds.
+        - **The OPF model** is rebuilt when a bus gets its first target, since a row is added;
+          a row keeps its place after, so warm starts can follow.
+      - **Decided with the maintainer (2026-12-28):** soft targets measured from the base
+        voltage, in place of the hard bounds first decided, which hold only the margin.
+      - **Tests:** on the evaluator's hand-built network, an excess of a response that stands
+        and of one discarded, against the voltages by hand, and none within the tolerance;
+        `respond_all`'s against `par_respond_all`'s; a target from the base voltage, both ways;
+        one that only tightens; one held at the hard bound, and short of the other target; the
+        margin's cap on a narrow bus; the rows as the OPF takes them; an OPF whose target can't
+        be met, still solved. Data-gated: on Network 01's scenario 1, two rounds with fewer
+        voltage fall-backs and a lower objective. Then mutations.
+      - **Bar:** the prototype's soft column at 1e5 reproduced on Networks 01, 05 and 10, and
+        S4's responses unchanged bit for bit but for the new field.
+      - **Done (2026-12-28),** as designed.
+        - **The bar, met:** the prototype's best objectives at 1e5 reproduced on the first
+          scenario of Networks 01, 05 and 10 and on 05's seventh. To the first base case, all
+          8,699 responses of the last three are bit for bit the commit before's. Only Network
+          05's fourth round differs, 6.72e5 where the prototype had 7.6e5, most likely because the
+          prototype also tightened by excesses within the tolerance, now left alone.
+        - **Tests:** in `voltage.rs`, the margin and its cap, the targets, their limits, an
+          isolated bus and the rows; in `scopf_voltage_test.rs`, a discarded response's list
+          both ways and one within the tolerance on the hand-built network, and three rounds on
+          Network 01's scenario 1, from 7.23e6 to 9.3e4 $/h and from 4 voltage fall-backs to
+          none. All 20 mutations are caught, 3 of them only after tests were added.
+- [x] **The loop,** `ac_scopf` (name settled in the item), and its parallel form, reporting each
+      round's objective, tightenings, cuts, sources and times. Its cuts are soft and in the
+      generators' outputs, as decided, which `DcCheck` has to write. Its default options factor
+      by the LDLᵀ with AMD, as decided, and the DC SCOPF's fall-back moves to AMD with them,
+      S5's data tests rerun.
+      - **Measured first (2026-12-28),** by a throwaway prototype of the whole loop on the first
+        bundle's Offline networks: the margin 0.005 p.u., the targets at 1e5, and soft cuts in
+        outputs priced by `contingency_flow_penalty`. A cut's limit is shifted each round by the
+        gap between the response's AC loading and the cut's value. The cuts' pairs came from:
+        - **Neither:** voltages alone, as item 4 left it.
+        - **The DC start and the responses:** the DC SCOPF's pairs, as the algorithm has it,
+          and each round's new ones: each contingency's worst line and transformer more than
+          0.1 MVA over its rating, the 50 largest, from discarded responses too.
+        - **The responses alone:** no DC SCOPF, S4's answer giving the first pairs.
+
+        The best objective ($/h) over the rounds run (4 to 6, but 3 on Network 10, where
+        voltages alone ran 2):
+
+        | Scenario | S4's answer | Voltages alone | DC start and responses | Responses alone |
+        |---|---|---|---|---|
+        | 01, 1 | 1.02e7 | 9.28e4 | 3.26e4 | 3.27e4 |
+        | 01, 5 | 7.32e6 | 1.56e6 | 3.83e4 | 3.86e4 |
+        | 03, 1 | 1.15e6 | 1.15e6 | 2.56e4 | 2.55e4 |
+        | 03, 5 | 3.63e4 | 3.65e4 | 2.68e4 | 2.43e4 |
+        | 05, 1 | 1.49e7 | 6.71e5 | 4.46e5 | 4.46e5 |
+        | 07, 1 | 6.54e5 | 6.58e5 | 5.93e4 | 5.94e4 |
+        | 07, 5 | 1.51e6 | 1.52e6 | 6.55e4 | 7.04e4 |
+        | 10, 1 | 1.90e7 | 1.46e6 | 6.55e5 | 6.56e5 |
+
+        - **The parts work together:** most of what's left is the generation cost (3.2e4 of the
+          3.27e4 on 01's scenario 1, 4.42e5 of 4.46e5 on 05's, 5.71e5 of 6.56e5 on 10's).
+        - **The DC start isn't worth it.** Its cuts do as well as the responses' alone within
+          two or three rounds, take 25 s to find on Network 10, and slow the OPF: 99 cuts
+          against 32 there. On 05's scenario 1 they made the second round's OPF fail.
+        - **OPFs fail as cuts gather,** by MIPS and its fall-back alike (`NumericalFailure`, then
+          `MaxIterations`), mostly on Network 03: 8 rounds over its 10 scenarios, with only the
+          cuts within 10% of their limits given to the OPF. Also on 05's scenarios 5 and 7, up
+          to 33 s a failure. The cause isn't known. Fewer cuts a round (10), a 1 MVA
+          threshold, `cost_mult` at 1e-5 and 1e-6, and flatter prices each left 8 to 15.
+        - **Leaving out the round's new cuts** solved it in 6 of those 8, and on Network 05. The
+          other two ended the loop with an earlier round's best.
+        - **Idle cuts matter:** dropping cuts further than 10% from their limits rescued 05's
+          scenario 1 with the DC start, and changes the best on Networks 01 and 07 by nothing
+          that shows.
+        - **Rounds:** Network 01 settles in 2 or 3, while 05's scenario 1 still gained in its
+          fourth. A round can score worse and a later one better (07's scenario 5).
+        - **Network 10's 6 failed responses** cost under 0.01 $/h together: nothing to fix.
+      - **Design:**
+        - **`scopf::ac`,** `ac_scopf(evaluator, options)` and `par_ac_scopf` with `rayon`, laid
+          out as `scopf::dc`'s screening. Both give the same answer, bit for bit.
+        - **The algorithm** as S6 has it, but for stage 0: S4's answer is round 0 and the first
+          `best`, and its responses give the first cuts. No DC SCOPF.
+        - **The cuts:** `DcCheck::output_cuts`, as `cuts` but each base flow by PTDF, `Pg` terms
+          alone. The loop keeps every pair it has cut, and gives the OPF those within 10% of
+          their limits at the last base case.
+        - **DC cuts on AC flows:** a cut's limit is the rating less its shift, the response's AC
+          loading less the cut's value at that base case. A pair whose response was discarded
+          keeps its last shift, or the DC flow's if it has none.
+        - **When an OPF fails:** once more without the round's new cuts, then stop with `best`.
+          The voltage targets stay, being soft.
+        - **Stop:** nothing to tighten or cut, the best not bettered by 0.1% in two rounds,
+          an OPF failure, or the round limit, `AcScopfStop` saying which.
+        - **The answer,** `AcScopfSolution`: the best round's `ScopfSolution`, its evaluation
+          and sources, which round it was, every round's report, and the stop.
+        - **`AcScopfOptions`:** the OPF's options, the margin, the targets' price, the cuts per
+          round, the overload that makes a pair a candidate, the 10%, the round limit and the
+          0.1%. Item 6 settles the values.
+      - **First step of the item:** an hour's look at why the OPFs fail, on Network 03's
+        scenario 2 (its second round), since it bounds what the loop can reach there.
+      - **Decided with the maintainer (2026-12-28):**
+        - **No DC start,** in place of stage 0 as decided. `dc_scopf` stays as it is, on its own.
+        - **The failure rule:** drop the new cuts, retry once, then stop.
+      - **Tests:** an output cut's value against the angle cut's at balanced points, both kinds
+        of outage; a shifted cut's limit by hand; on the hand-built network, a round's cuts,
+        targets and stop by hand; the best kept when a later round is worse; each stop; a failed
+        OPF retried without its new cuts; `ac_scopf` against `par_ac_scopf`, bit for bit; the
+        evaluator's own score of the answer. Data-gated: Networks 01 and 03's scenario 1 against
+        S4's answer. Then mutations.
+      - **Bar:** the last column reproduced within 1% on Networks 01, 05, 07 and 10, never
+        worse than S4's answer on any scenario tried, and every solution feasible.
+      - **The OPF failures, looked into (2026-12-28):** on Network 03's scenario 2 MIPS
+        nears the optimum, then its steps shrink to nothing. Over six of the network's failing
+        OPFs, no setting of its step bound, centering, starting slacks, scaling or step control
+        solved more than two, nor did LU or the matched ordering. What cured them is the
+        **inertia correction in the fall-back** (`inertia_correction`, LDLᵀ only). Over the
+        network's 10 scenarios, 5 rounds each:
+
+        | Fall-back | Failed OPFs | Loops ended by one | Sum of the bests ($/h) |
+        |---|---|---|---|
+        | As it was | 8 | 2 | 2.725e5 |
+        | Adaptive filter line search | 5 | 0 | 2.666e5 |
+        | Monotone filter line search | 6 | 3 | 2.834e5 |
+        | Inertia correction | 0 | 0 | 2.586e5 |
+
+        - **As the first solver** the corrected predictor-corrector also failed on none there,
+          but failed on Network 05's scenario 5, so MIPS stays first.
+        - **On Network 05's scenario 5** the fall-back is still slow, 17 to 25 s an OPF, but no
+          longer fails: its third round keeps the 50 cuts it dropped without the correction,
+          7.80e5 against 8.69e5 $/h.
+      - **Done (2026-12-28),** as designed, with these settled while building it:
+        - **`AcScopfOptions`' fall-back** corrects its inertia, as above.
+        - **A cut's reset limit counts as tightening** if it falls by more than the 0.1 MVA while
+          its branch is still overloaded, so the loop goes on with no new pair to cut.
+        - **A pair that can't be cut** (nobody to make up the lost output) doesn't use one of the
+          round's 50 places.
+        - **Round 0's voltage excesses** set no targets, unless the margin is 0: the margin may be
+          all they need.
+        - **`stall_rounds`,** the two rounds, is an option too, for item 6.
+        - **The DC SCOPF's fall-back** orders by AMD; S5's data tests pass unchanged.
+      - **The bar, met but for one scenario** (default options, 10 rounds at most, but 5 on
+        Network 05 and 4 on Network 10). Every solution is feasible and better than S4's:
+
+        | Scenario | Prototype | Loop | Best round | Stop |
+        |---|---|---|---|---|
+        | 01, 1 | 3.27e4 | 3.27e4 | 2 | nothing to tighten |
+        | 01, 5 | 3.86e4 | 3.86e4 | 3 | nothing to tighten |
+        | 03, 1 | 2.55e4 | 2.48e4 | 9 | nothing to tighten |
+        | 03, 5 | 2.43e4 | 2.68e4 | 1 | not improving |
+        | 05, 1 | 4.46e5 | 4.46e5 | 4 | round limit |
+        | 07, 1 | 5.94e4 | 5.93e4 | 7 | not improving |
+        | 07, 5 | 7.04e4 | 7.42e4 | 2 | not improving |
+        | 10, 1 | 6.56e5 | 6.56e5 | 3 | round limit |
+
+        - **The miss, 5% on Network 07's scenario 5,** is the two-round stop: its next four rounds
+          leave a response discarded for a voltage, 1.5e5 $/h, and with the stop off it reaches
+          6.82e4 in round 9. Network 03's scenario 5, not in the bar, reaches 2.45e4 likewise.
+          Item 6 weighs the rounds against the time.
+      - **Tests:** `scopf_ac_test.rs` (14, on the hand-built ring, and data-gated on Networks 01
+        and 03), 4 in `ac.rs`, and the output cuts against the angle cuts in
+        `scopf_dc_check_test.rs`. All 36 mutations that change anything are caught, 2 of them
+        only after tests were added.
+- [x] **Trials for the defaults,** on every network and more than one scenario each, reported to
+      the maintainer before they're fixed: the soft cuts against the band; the margin; `N`; the
+      round limit; what counts as no longer improving (item 5's two rounds stop Networks 03 and
+      07 early); and how many rounds pay for themselves.
+      - **Measured first (2026-12-28),** on the first bundle's Offline networks, 9 to 16 rounds a
+        run with the two-round stop off:
+        - **The band loses.** Every generator held within 2% or 10% of its range of the DC
+          SCOPF's dispatch, with the cuts and targets as they are: 13 times the loop's objective
+          or worse on Networks 01 (3 scenarios) and 07 (1), where one OPF failed too, and on
+          Network 03 (4) an OPF fails in round 0 or 1 every time. As decided, the cuts stay.
+        - **The margin and `N` hardly matter** where tried: 0.002 to 0.02 p.u. moves Network 01's
+          bests by under 1%, as 10 cuts a round does. Network 03's differ by up to 14%, with
+          no pattern. Networks 05 and 10, whose penalties are voltages, are
+          still to be tried.
+        - **Network 03 doesn't settle.** On six scenarios the objective swings between 2.3e4 and
+          1.7e6 $/h from one round to the next, while the generation cost moves about 1%. The best
+          comes in round 8 to 14, so more rounds are more draws, not convergence.
+        - **On Network 07's scenario 5** one response discarded for a voltage costs 8e4 $/h for
+          four rounds, its target not enough.
+        - **The stopping rules, replayed** on nine recorded runs (six of Network 03, two of 07 and
+          one of 05), against each run's best in its first 11 rounds:
+
+          | Stop after | Rounds | Over the best, mean | Worst | Time, all nine |
+          |---|---|---|---|---|
+          | 2 rounds without 0.1% (now) | 5.2 | 9.3% | 18% | 232 s |
+          | 3 | 6.8 | 7.9% | 18% | 276 s |
+          | 4 | 7.8 | 7.3% | 18% | 316 s |
+          | 5 | 9.0 | 5.8% | 18% | 359 s |
+          | never, 11 rounds at most | 10.4 | 0 | 0 | 384 s |
+
+          An improvement of 1% rather than 0.1% changes almost nothing.
+        - **Two changes to the loop, prototyped** for Network 03's swings:
+          - *A limit on each generator's step* from the best round's dispatch, halved after a
+            worse round: OPFs fail, and the bests are mostly poorer. Dropped.
+          - *A generator outage's cut remade each round,* since the generators at a limit in its
+            response change with the dispatch (S5's loop keeps a version for each): half the
+            wild rounds, and the best after 7 rounds 2 to 12% lower on five of the six scenarios
+            and 4% higher on the other. After 11 it's 3% higher on average, and Network 07's
+            scenario 5 is twice as high until round 9. Not settled: it goes to the trials.
+      - **Design:**
+        - **An `ac_scopf` example,** as `dc_scopf`'s, writing one row a scenario and one a round,
+          every setting an argument, and `scripts/benchmark-scopf.sh`'s mode for it. The survey
+          (item 8) uses them too. The remade cuts are an option of the loop while they're tried,
+          and kept only if they win.
+        - **The scenarios:** 20, four a network: two Offline and two Real-Time, half from the
+          second bundle but for Network 10, which it lacks. None is one used above, so the
+          defaults aren't chosen on the scenarios that suggested them. Item 5 ran all of Network
+          03's first Offline ones, so its two Offline are from the second bundle.
+        - **The score:** a run's best over the lowest any run found for that scenario, averaged
+          (geometric mean) by network and then over the networks, so Network 03's swings and
+          Network 05's size don't decide it.
+        - **The noise first:** the same runs with settings changed by nothing that matters (`N` 49
+          and 51, the overload 0.101 MVA), to see how far chance moves each network's score. A
+          default changes only if it gains more than that, and no network loses over 1%.
+        - **Stage 1, the rounds:** all 20 at today's settings, 16 rounds, no stop. Every round
+          limit, stall count and improvement is then replayed from the records, at no more runs.
+        - **Stage 2, one setting at a time,** on 10 of the 20: the margin (0.002, 0.01), the
+          targets' price (1e4, 1e6), `N` (20, 100), the overload (1 MVA), the 10% (5%, 30%) and
+          the remade cuts.
+        - **Stage 3:** what gained, together, on all 20, against stage 1.
+        - **The report** to the maintainer: the scores by network, and a curve of score against
+          time for the rounds, before any default is fixed.
+      - **Decided with the maintainer (2026-12-28):**
+        - **The time a scenario may take:** 10 minutes on the i7-14700K, Network 10 included (26
+          to 38 s a round there, beside other runs). The defaults are those that score best
+          within it.
+        - **The band is dropped** for now, with no more trials, on the figures above.
+      - **Stage 1, the rounds (2026-12-28).** Each rule's answer over the same run's best in 16
+        rounds, the 20 scenarios by network, and 16 fresh ones of Networks 03 and 07 (below):
+
+        | Stop after | 01 | 03 | 05 | 07 | 10 | Mean | Worst | Fresh | Time, all 20 |
+        |---|---|---|---|---|---|---|---|---|---|
+        | 2, 10 at most (item 5's) | 0 | 1.8% | 36% | 2.1% | 27% | 12.5% | 107% | 2.9% | 1,192 s |
+        | 3, 16 at most | 0 | 1.6% | 36% | 2.0% | 6.1% | 8.4% | 86% | 2.6% | 1,351 s |
+        | 4, 16 at most | 0 | 1.1% | 0 | 2.0% | 0 | 0.6% | 8.2% | 1.2% | 1,849 s |
+        | **5, 16 at most** | 0 | 1.1% | 0 | 0 | 0 | 0.2% | 4.3% | 0.2% | 1,900 s |
+        | 6, 16 at most | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1,923 s |
+        | 5, 10 at most | 0 | 1.6% | 0 | 1.8% | 6.1% | 1.9% | 27% | 2.1% | 1,741 s |
+
+        - **Networks 05 and 10** go several rounds with no gain, then drop as a last discarded
+          response is mended. Two rounds stop on such a plateau.
+        - **An improvement of 1%** in place of 0.1% gives 0.6% at five rounds.
+        - **Against time,** every scenario cut off at a limit: 79% over at 30 s, 47% at 60, 13% at
+          120, 8.6% at 180, 3.6% at 240 and 0 at 300. Networks 01 and 03 take seconds in all, and
+          07 is within 4% by 15 s.
+        - **The slowest scenario** took 443 s, Network 05's (05O-010, 4), in 11 rounds of up to
+          76 s. The loop has no time limit, so one that ran all 16 such rounds would pass the 10
+          minutes: the survey is to show whether any does. Peak memory is 4.1 GiB.
+        - **Two runs ended on a failed OPF:** Network 07's (07O-020, 13) in round 7, after four
+          rounds adrift from round 2's best, 8% over the lowest found, and Network 05's (05R-10,
+          4) in round 8, its best round 7's.
+      - **Stage 2, one setting at a time (2026-12-28),** on 16 of the 20, all but the four slowest,
+        since the runs were cheaper than planned. Over the lowest any trial found, 16 rounds with
+        no stop. Network 05 is at 0 in every one:
+
+        | Setting | 01 | 03 | 07 | 10 | Mean |
+        |---|---|---|---|---|---|
+        | As it is | 0.1% | 3.2% | 2.8% | 0 | 1.2% |
+        | The noise: `N` 49, 51, overload 0.101 | 0.1% | 2.7–3.9% | 2.8–3.4% | 0 | 1.2–1.4% |
+        | Near limit 30% | 0.1% | 1.1% | 1.6% | 0 | 0.6% |
+        | Margin 0.01 | 0.2% | 1.6% | 1.7% | 0.1% | 0.7% |
+        | `N` 100 | 0.1% | 2.9% | 1.4% | 0 | 0.9% |
+        | `N` 20 | 0.1% | 2.7% | 1.8% | 0 | 0.9% |
+        | Near limit 5% | 0.1% | 3.8% | 2.5% | 0 | 1.3% |
+        | Price 1e6 | 0.1% | 3.2% | 3.6% | 0 | 1.4% |
+        | Remade generator cuts | 0.6% | 2.1% | 4.5% | 0 | 1.4% |
+        | Overload 1 MVA | 1.2% | 2.5% | 3.4% | 0 | 1.4% |
+        | Margin 0.002 | 0.1% | 2.7% | 7.8% | 0 | 2.1% |
+        | Price 1e4 | 0.1% | 3.2% | 2.8% | 137% | 20% |
+
+        `N` 20 and 100 gain alike, so chance moves the mean by more than the noise runs show.
+      - **The gains on fresh scenarios (2026-12-28),** added since those above were picked on the
+        scenarios that score them: 16 more of Networks 03 and 07, eight each, where the settings
+        differ. None gains more than chance, so none is changed:
+
+        | Setting | 03 | 07 | Both | Better, worse (by 0.2%) |
+        |---|---|---|---|---|
+        | As it is | 2.7% | 0.3% | 1.5% | |
+        | Near limit 30% | 2.3% | 0.7% | 1.5% | 5, 6 |
+        | Near limit 100% | 2.0% | 0.7% | 1.4% | 7, 5 |
+        | Margin 0.01 | 1.1% | 0.6% | 0.8% | 7, 5 |
+        | `N` 100 | 4.2% | 1.0% | 2.6% | 2, 10 |
+        | Near limit 30%, margin 0.01 | 1.2% | 0.7% | 0.9% | 7, 6 |
+        | Near limit 30%, `N` 100 | 3.0% | 1.4% | 2.2% | 6, 9 |
+        | All three | 1.1% | 1.3% | 1.2% | 7, 7 |
+
+        The margin of 0.01 comes nearest, 0.65% ± 0.52% (one standard error) better, but 0.4%
+        ± 0.8% worse once the loop stops after five rounds.
+      - **Stage 3 wasn't run:** with no setting changed there's nothing to try together.
+      - **Decided with the maintainer (2026-12-28):** the loop stops after **5 rounds without a
+        0.1% improvement, 16 at most,** the other settings stay as they were, and the remade
+        generator cuts come out of the code.
+      - **Done (2026-12-28).** The defaults, run as they are:
+        - **The trials' 16 scenarios** give the replay's rounds exactly.
+        - **Item 5's scenarios** meet its bar, Network 07's scenario 5 included, which had missed
+          it. All 26 solutions are feasible and better than S4's:
+
+          | Scenario | Item 5 | Now | Best round | Rounds |
+          |---|---|---|---|---|
+          | 01, 1 | 3.27e4 | 3.27e4 | 2 | 5 |
+          | 01, 5 | 3.86e4 | 3.86e4 | 3 | 4 |
+          | 03, 1 | 2.48e4 | 2.48e4 | 9 | 10 |
+          | 03, 5 | 2.68e4 | 2.28e4 | 11 | 16 |
+          | 05, 1 | 4.46e5 | 4.42e5 | 5 | 6 |
+          | 05, 5 | | 4.12e5 | 10 | 11 |
+          | 07, 1 | 5.93e4 | 5.93e4 | 10 | 11 |
+          | 07, 5 | 7.42e4 | 6.68e4 | 10 | 16 |
+          | 10, 1 | 6.56e5 | 5.72e5 | 8 | 9 |
+          | 10, 5 | | 1.51e6 | 5 | 11 |
+
+        - **The time,** for the three slowest, alone on the machine: Network 05's scenario 5 in
+          240 s, and Network 10's 1 in 236 s and 5 in 424 s, its memory 5.4 GiB. Beside four other
+          runs they took 712 to 918 s, so the survey's times need the large networks run alone.
+        - **Tests:** the defaults, the five stalled rounds, and limits that move by less than
+          `overload_mva` where an overload can't be avoided, a gap item 5's mutations had left. All
+          8 mutations of the stopping rule and what counts as tightening are caught.
+- [x] **The survey's bar,** written before it runs. Written 2026-12-28 with the maintainer, after
+      item 6's trials on 46 scenarios.
+
+      **The bar.** `YBUS_BENCH_AC=1 scripts/benchmark-scopf.sh` on all 240 scenarios (Networks
+      01, 03 and 07 sixty each, 05 forty, 10 twenty): the `ac_scopf` example, each scenario in
+      its own process, built with `rayon` (`par_ac_scopf`: the responses in parallel, the OPF
+      serially), at the loop's defaults, limited to 3600 s and 12 GiB, on the i7-14700K.
+      Networks 05 and 10 run one scenario at a time with the machine to themselves, and the
+      others four at a time. Items 1 to 5 are hard: a miss goes to the maintainer before
+      anything else is done, and the bar changes only with them. Items 6 to 10 are recorded,
+      and each failure in them is diagnosed.
+      1. **Every scenario is scored:** `ac_scopf` returns for all 240 within the limits, every
+         contingency answered, and the evaluator's own score of the answer is the loop's.
+      2. **The checks still hold:** the script first runs its data tests with
+         `YBUS_REQUIRE_CASES=1`, `scopf_ac_test` among them, and stops if any fails.
+      3. **Every solution is feasible** by S2's evaluator.
+      4. **None scores worse than S4's,** by S4's committed record
+         (`scopf-s4-responses-2026-12-25.csv`), nor than its own round 0. The second holds by
+         the loop's choice of the best round, so a miss is a bug. On the trials' scenarios round
+         0 is S4's answer within 1e-4, but on Network 07 27 to 47% lower, where item 1 answers
+         the contingencies S4 left failing.
+      5. **Every scenario takes at most 10 minutes,** the loop's time without the reading (item
+         6's decision). One of Networks 01, 03 or 07 that's over is run again alone, and that
+         time counts.
+      6. **The score,** per scenario and network: the objective against S4's, `c_slack`'s and the
+         solution's own generation cost, which no optimum is shown to reach but which shows what
+         the penalties add. **One over 25% above its generation cost is diagnosed.** In the
+         trials one was, Network 10's scenario 5 at 173%, the rest at most 17%.
+      7. **The stops:** how many loops end by each `AcScopfStop`, and the rounds and the best
+         round. Each `NotConverged` is diagnosed, round 0's above all. In the trials two of 46
+         ended so.
+      8. **The rounds' OPFs:** the fall-backs, the retries without the new cuts, and the
+         iterations.
+      9. **The responses at the best round,** by source, as S4's item 6, against S4's counts.
+      10. **Times and peak memory:** the OPFs' and the responses', per round and in all. Round 0's
+          time is S4's on this machine, so S4's survey isn't run again.
+
+      **The first run missed item 5 (2026-12-28)** and met the other hard items: Network 10's
+      scenario 2 took 634 s Offline and 642 s Real-Time, in 15 rounds. A round there grows from
+      21 s to 49 s, its OPF from 2 s to 28 s, as the cuts reach 283. **Decided with the
+      maintainer: 14 rounds at most, not 16,** the bar as it was, and the scenarios that went
+      past 14 rounds run again. Replayed from the first run's rounds, no other rule changed:
+
+      | Rounds at most | Slowest | Scenarios worse | By at most |
+      |---|---|---|---|
+      | 16 | 642 s | | |
+      | 15 | 642 s | 5 | 0.9% |
+      | **14** | 592 s | 8 | 1.1% |
+      | 13 | 543 s | 23 | 10% |
+      | 12 | 493 s | 27 | 10% |
+
+      Two things to weigh: 592 s is only 8 s inside the limit, and the default was chosen on the
+      survey's own scenarios.
+- [x] **The survey:** the 240 scenarios scored by S2's evaluator, recorded in
+      `docs/benchmarks/` against the bar, with the CHANGELOG entry. Its times are the
+      i7-14700K's, where S1 to S5's were the i7-6600U laptop's, so S4's are taken from round 0
+      (the bar's item 10).
+      - **Done (2026-12-28),** the bar met on the second run
+        ([`scopf-s6-ac-2026-12-28.md`](benchmarks/scopf-s6-ac-2026-12-28.md)): all 240 feasible
+        and better than S4's, at 3.5% of its objective (the geometric mean), the slowest in 592 s.
+      - **12 scenarios over 25% above their cost:** on Networks 05 and 10 a few responses
+        discarded, many for a voltage a few 1e-3 p.u. past its bound; on Network 03 the OPF's
+        balance residual and overloads.
+      - **9 loops ended on a failed OPF,** 4 in round 0. Those 4 are feasible, and 3 solve with
+        the loop's voltage margin.
+
+- [x] **Round 0 again with the voltage margin,** when its OPF fails without it (a follow-up from
+      the survey, taken up with the maintainer 2026-12-29). The margin's points all lie within the
+      limits, so its solution is one of the untightened problem's. If it fails too, the first
+      failure's answer stands, as now, and a round's record says whether its OPF had the margin.
+      - **Done (2026-12-29),** by the bar below: the three loops expected to go past round 0 do,
+        ending 27% to 32% lower. Network 05's 05R-10 scenario 6 fails with the margin too.
+- [x] **Responses that hold a voltage bound** (likewise). Where a contingency's power flow leaves
+      buses outside their emergency bounds, it's solved again with each such bus held at its
+      bound, the reactive power that takes left as an imbalance at the bus, which the evaluator
+      prices, where a voltage past its bound is infeasible at any size.
+      - **In the power flow:** a voltage bound per bus for the distributed slack, switched as the
+        reactive limits are: a bus that doesn't hold its voltage is held at a bound it passes,
+        and let go once the bound no longer needs the imbalance.
+      - **In the response:** the held solution stands if it's feasible and costs no more than the
+        base case carried over. The source keeps the first power flow's excesses, so the loop's
+        voltage targets tighten as before.
+      - **The bar for both, written before they run:** the survey again, all 240 scenarios as
+        before. 144 can change, those with a round holding a voltage discard or a failed round
+        0. The other 96 are to give the survey's rounds exactly.
+        1. The survey's hard items 1 to 5 hold.
+        2. The survey's scenarios over 25% on Networks 05 and 10 with no failed power flow end
+           within 25% of their cost, or are diagnosed.
+        3. Of the four loops that failed in round 0, the three the margin solves go on past it.
+        4. A scenario over 1% worse than in the survey is diagnosed.
+      - **Done (2026-12-29),** the bar met
+        ([`scopf-s6-ac-2026-12-29.md`](benchmarks/scopf-s6-ac-2026-12-29.md)): no response is
+        discarded for a voltage in any round, and every scenario of Networks 05 and 10 is within
+        25% of its cost, where nine weren't. 18 scenarios improve by over 1%, by up to 61%, none
+        is worse by over 0.72%, and the 96 that couldn't change didn't.
+      - **The slowest takes 394 s,** not 592 s: the loops reach their best in fewer rounds.
+      - **What's left:** the power flows that don't converge, 32 at the best rounds, not
+        diagnosed; and on Network 10's scenario 2 one bus held 2.3 p.u. short.
+
+**Left for later:** responses that move the shunts, and contingencies inside the OPF, both
+waiting on goal 7.
 
 ## Phase S7: The survey
 
-Coarse. Every scenario of the Original Datasets (S0) solved and scored by S2's evaluator, under
-a bar written before it runs: feasibility, and the score against `c_slack` and our own earlier
-runs. Recorded in `docs/benchmarks/` with times, as the reader's survey was.
+- [x] **Covered by S6's survey** (decided with the maintainer, 2026-12-29): every scenario solved
+      and scored by S2's evaluator, under a bar written before it ran, against `c_slack` and S4's
+      record, with times
+      ([`scopf-s6-ac-2026-12-28.md`](benchmarks/scopf-s6-ac-2026-12-28.md), and again with S6's
+      follow-ups, [`scopf-s6-ac-2026-12-29.md`](benchmarks/scopf-s6-ac-2026-12-29.md)).
 
 ## Later
 

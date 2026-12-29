@@ -5,10 +5,9 @@ mod common;
 
 use ybus_powerflow::case::{BusType, Case};
 use ybus_powerflow::opf::dc::{
-    dc_opf, dc_opf_with_options, DcOpfModel, DcOpfOptions, DcOpfSolution, DcVariable,
-    LinearConstraint,
+    dc_opf, dc_opf_with_options, DcOpfModel, DcOpfOptions, DcOpfSolution,
 };
-use ybus_powerflow::opf::{OpfStart, Penalty, WarmStart};
+use ybus_powerflow::opf::{LinearConstraint, OpfStart, OpfVariable, Penalty, WarmStart};
 use ybus_powerflow::powerflow_error::PowerflowError;
 
 fn case30() -> Option<Case> {
@@ -30,14 +29,14 @@ fn output_difference(a: &DcOpfSolution, b: &DcOpfSolution) -> f64 {
 
 /// The DC flow on branch row `k` from its end angles, `c·(Va_f − Va_t − shift)` (MW): its
 /// terms, `c` on the from bus's angle and `−c` on the to bus's, and the constant `−c·shift`
-fn flow_terms(case: &Case, k: usize) -> (Vec<(DcVariable, f64)>, f64) {
+fn flow_terms(case: &Case, k: usize) -> (Vec<(OpfVariable, f64)>, f64) {
     let branch = &case.branch[k];
     let row = |label: usize| case.bus.iter().position(|b| b.bus_label == label).unwrap();
     let c = case.base_mva * std::f64::consts::PI / 180.0 / branch.x / branch.effective_tap();
     (
         vec![
-            (DcVariable::Va(row(branch.from_label)), c),
-            (DcVariable::Va(row(branch.to_label)), -c),
+            (OpfVariable::Va(row(branch.from_label)), c),
+            (OpfVariable::Va(row(branch.to_label)), -c),
         ],
         -c * branch.shift_deg,
     )
@@ -68,7 +67,7 @@ fn a_row_capping_an_output_moves_the_dispatch_as_its_pmax_does() {
     let mut capped = case.clone();
     capped.generator[g].pmax_mw = cap;
     let by_hand = dc_opf(&capped).unwrap();
-    let row = LinearConstraint::new([(DcVariable::Pg(g), 1.0)], f64::NEG_INFINITY, cap);
+    let row = LinearConstraint::new([(OpfVariable::Pg(g), 1.0)], f64::NEG_INFINITY, cap);
     let solution = dc_opf_with_options(&case, &with(vec![row])).unwrap();
     assert!(by_hand.converged() && solution.converged());
     // Measured: the outputs within 8.4e-9 MW, the objectives within 7.5e-13, and the cap
@@ -95,7 +94,7 @@ fn a_row_raising_an_output_moves_the_dispatch_as_its_pmin_does() {
     let mut raised = case.clone();
     raised.generator[g].pmin_mw = floor;
     let by_hand = dc_opf(&raised).unwrap();
-    let row = LinearConstraint::new([(DcVariable::Pg(g), 1.0)], floor, f64::INFINITY);
+    let row = LinearConstraint::new([(OpfVariable::Pg(g), 1.0)], floor, f64::INFINITY);
     let solution = dc_opf_with_options(&case, &with(vec![row])).unwrap();
     assert!(by_hand.converged() && solution.converged());
     // Measured: the outputs within 1.6e-8 MW, and the floor worth 0.571 $/MWh either way
@@ -114,7 +113,7 @@ fn an_equality_row_holds_its_value() {
     // The first two generators' outputs together, held 10 MW under their free sum
     let total = free.pg_mw[0] + free.pg_mw[1] - 10.0;
     let row = LinearConstraint::new(
-        [(DcVariable::Pg(0), 1.0), (DcVariable::Pg(1), 1.0)],
+        [(OpfVariable::Pg(0), 1.0), (OpfVariable::Pg(1), 1.0)],
         total,
         total,
     );
@@ -195,7 +194,7 @@ fn a_soft_row_s_blocks_are_priced_in_turn() {
         .max_by(|&a, &b| free.pg_mw[a].total_cmp(&free.pg_mw[b]))
         .unwrap();
     let cap = free.pg_mw[g] - 20.0;
-    let hard = LinearConstraint::new([(DcVariable::Pg(g), 1.0)], f64::NEG_INFINITY, cap);
+    let hard = LinearConstraint::new([(OpfVariable::Pg(g), 1.0)], f64::NEG_INFINITY, cap);
     let held = dc_opf_with_options(&case, &with(vec![hard.clone()])).unwrap();
     let w = held.mu_constraint_upper[0];
     let penalty = Penalty::new([(5.0, w / 2.0), (f64::INFINITY, 10.0 * w)]).unwrap();
@@ -243,7 +242,7 @@ fn bad_rows_are_refused() {
             }
         }
     };
-    let va = |row: usize| [(DcVariable::Va(row), 1.0)];
+    let va = |row: usize| [(OpfVariable::Va(row), 1.0)];
     invalid(LinearConstraint::new(va(1), f64::NAN, 1.0), "NaN");
     invalid(LinearConstraint::new(va(1), 2.0, 1.0), "no value");
     invalid(
@@ -252,23 +251,30 @@ fn bad_rows_are_refused() {
     );
     invalid(LinearConstraint::new([], 0.0, 1.0), "no terms");
     invalid(
-        LinearConstraint::new([(DcVariable::Va(1), f64::INFINITY)], 0.0, 1.0),
+        LinearConstraint::new([(OpfVariable::Va(1), f64::INFINITY)], 0.0, 1.0),
         "finite",
     );
     invalid(LinearConstraint::new(va(lone), 0.0, 1.0), "isolated bus");
     invalid(
-        LinearConstraint::new([(DcVariable::Pg(5), 1.0)], 0.0, 1.0),
+        LinearConstraint::new([(OpfVariable::Pg(5), 1.0)], 0.0, 1.0),
         "leaves out",
     );
-    let out_of_range = |variable: DcVariable, table: &str| {
+    // The AC OPF's variables
+    for variable in [OpfVariable::Vm(1), OpfVariable::Qg(0)] {
+        invalid(
+            LinearConstraint::new([(variable, 1.0)], 0.0, 1.0),
+            "in a DC OPF",
+        );
+    }
+    let out_of_range = |variable: OpfVariable, table: &str| {
         let row = LinearConstraint::new([(variable, 1.0)], 0.0, 1.0);
         assert!(matches!(
             dc_opf_with_options(&case, &with(vec![row])),
             Err(PowerflowError::RowOutOfRange { table: t, .. }) if t == table
         ));
     };
-    out_of_range(DcVariable::Va(case.bus.len()), "bus");
-    out_of_range(DcVariable::Pg(case.generator.len()), "generator");
+    out_of_range(OpfVariable::Va(case.bus.len()), "bus");
+    out_of_range(OpfVariable::Pg(case.generator.len()), "generator");
 }
 
 #[test]
@@ -276,7 +282,7 @@ fn a_model_is_built_for_its_constraints_blocks() {
     let Some(case) = case30() else {
         return;
     };
-    let row = |upper: f64| LinearConstraint::new([(DcVariable::Pg(0), 1.0)], 0.0, upper);
+    let row = |upper: f64| LinearConstraint::new([(OpfVariable::Pg(0), 1.0)], 0.0, upper);
     let soft = |upper: f64, blocks: usize| {
         let penalty = match blocks {
             1 => Penalty::new([(f64::INFINITY, 10.0)]),
@@ -300,7 +306,7 @@ fn a_model_is_built_for_its_constraints_blocks() {
     refused(vec![soft(100.0, 2), row(100.0)]);
     // Other bounds, terms and prices are values the solve reads
     let other = with(vec![
-        LinearConstraint::new([(DcVariable::Pg(1), 1.0)], 0.0, 50.0),
+        LinearConstraint::new([(OpfVariable::Pg(1), 1.0)], 0.0, 50.0),
         soft(30.0, 2),
     ]);
     assert_eq!(
@@ -323,7 +329,7 @@ fn a_warm_start_maps_the_constraints_by_their_position() {
     let g = (0..case.generator.len())
         .max_by(|&a, &b| free.pg_mw[a].total_cmp(&free.pg_mw[b]))
         .unwrap();
-    let second = LinearConstraint::new([(DcVariable::Pg(g), 1.0)], 0.0, free.pg_mw[g] - 5.0)
+    let second = LinearConstraint::new([(OpfVariable::Pg(g), 1.0)], 0.0, free.pg_mw[g] - 5.0)
         .soft(Penalty::new([(f64::INFINITY, 1000.0)]).unwrap());
     let one = with(vec![first.clone()]);
     let two = with(vec![first, second]);

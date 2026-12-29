@@ -37,6 +37,10 @@
 //!   point, and wherever the same participants are at their limits; elsewhere, a later check
 //!   finds it out. If none is free to move, the reference bus takes up the rest.
 //!
+//! [`DcCheck::output_cuts`] writes the same flows on the outputs alone, for an AC OPF
+//! ([`ac_scopf`](super::ac::ac_scopf)): each base flow by PTDF, `Σ PTDF_l,g·p_g` over every
+//! generator in service, plus the constant that makes it the given angles' at the given point.
+//!
 //! [`contingency_flow_penalty`]: super::evaluation::contingency_flow_penalty
 //! [`GoInstance::contingency_case`]: crate::case::go::GoInstance::contingency_case
 //! [`DcSensitivity::lodf_columns`]: crate::dc::DcSensitivity::lodf_columns
@@ -54,12 +58,16 @@ pub use screening::{
 use super::evaluation::{Evaluator, Participant};
 use crate::dc::{DcModel, DcOptions};
 use crate::dc::{DcSensitivity, PtdfSlack};
-use crate::opf::dc::{DcVariable, LinearConstraint};
+use crate::opf::{LinearConstraint, OpfVariable};
 use crate::powerflow_error::PowerflowError;
 
 /// How far a generator outage's participants may fall short of making up its lost output
 /// before it's [`Unchecked::Short`] (MW)
 const SHORT_TOLERANCE_MW: f64 = 1e-6;
+
+/// The largest coefficient [`DcCheck::output_cuts`] leaves out: rounding, from generators whose
+/// output doesn't reach the branch
+const OUTPUT_TERM_FLOOR: f64 = 1e-9;
 
 /// The DC contingency check of an instance, set up once ([`DcCheck::new`]) for any number of
 /// base points.
@@ -70,9 +78,20 @@ pub struct DcCheck {
     ratings_mw: Vec<f64>,
     /// Each contingency's outage and response
     contingencies: Vec<Outage>,
-    /// The case's numbers of buses and generators, which a point must match
+    /// The number of buses, which a point must match
     buses: usize,
-    generators: usize,
+    /// Each generator's bus row, `None` for one out of service
+    generators: Vec<Option<usize>>,
+}
+
+/// What a cut writes its base flows on
+#[derive(Clone, Copy)]
+pub(super) enum CutForm<'a> {
+    /// The angles
+    Angles,
+    /// The outputs, by PTDF, with the base flows (MW, by case branch row) they give at the
+    /// point the cut is made at
+    Outputs(&'a [f64]),
 }
 
 /// A contingency's outage, as the check applies it
@@ -184,6 +203,7 @@ impl DcCheck {
         let instance = evaluator.instance();
         let case = &instance.case;
         let model = DcModel::new(case)?;
+        let rows = case.bus_indices();
         let contingencies = (0..instance.outages.len())
             .map(|c| {
                 let (lost, participants) = evaluator.real_power_response(c);
@@ -206,7 +226,9 @@ impl DcCheck {
             ratings_mw: case.branch.iter().map(|b| b.rate_c_mva).collect(),
             contingencies,
             buses: case.bus.len(),
-            generators: case.generator.len(),
+            generators: (case.generator.iter())
+                .map(|g| g.status.then(|| rows[&g.bus_label]))
+                .collect(),
         })
     }
 
@@ -310,18 +332,46 @@ impl DcCheck {
         let study = self.model.study(&DcOptions::default())?;
         let sensitivity = study.sensitivity(PtdfSlack::Reference)?;
         (pairs.iter())
-            .map(|&(c, branch)| self.cut_with(&sensitivity, c, branch, pg_mw))
+            .map(|&(c, branch)| self.cut_with(&sensitivity, c, branch, pg_mw, CutForm::Angles))
+            .collect()
+    }
+
+    /// [`DcCheck::cuts`] on the generators' outputs alone, with no angles: each base flow by
+    /// PTDF from every generator in service, the loads as they are. At the base point each
+    /// describes the same flow as its angle cut, and at any other balanced point of the same
+    /// loads too, but for coefficients under 1e-9, which are left out.
+    ///
+    /// They're for an AC OPF, whose angles can move without its real flows: a cut on the
+    /// outputs moves the dispatch ([`ac_scopf`](super::ac::ac_scopf)). They're denser than the
+    /// angles' for a branch outage, with a term per generator.
+    ///
+    /// # Errors
+    ///
+    /// [`DcCheck::cut`]'s, the first in `pairs`'s order.
+    pub fn output_cuts(
+        &self,
+        pairs: &[(usize, usize)],
+        va_deg: &[f64],
+        pg_mw: &[f64],
+    ) -> Result<Vec<LinearConstraint>, PowerflowError> {
+        let flows = self.base_flows(va_deg, pg_mw)?;
+        let study = self.model.study(&DcOptions::default())?;
+        let sensitivity = study.sensitivity(PtdfSlack::Reference)?;
+        let form = CutForm::Outputs(&flows);
+        (pairs.iter())
+            .map(|&(c, branch)| self.cut_with(&sensitivity, c, branch, pg_mw, form))
             .collect()
     }
 
     /// Contingency `c`'s cut on `branch` at the outputs `pg_mw`, whose shape is checked, from
-    /// `sensitivity`, this check's model's
-    fn cut_with(
+    /// `sensitivity`, this check's model's, its base flows written as `form`
+    pub(super) fn cut_with(
         &self,
         sensitivity: &DcSensitivity<'_>,
         c: usize,
         branch: usize,
         pg_mw: &[f64],
+        form: CutForm<'_>,
     ) -> Result<LinearConstraint, PowerflowError> {
         let outage = self.contingency(c)?;
         let branches = self.ratings_mw.len();
@@ -363,10 +413,26 @@ impl DcCheck {
                 Err(error) => return Err(error),
             }
         }
-        // The generators' part, as `(generator, coefficient)` and a constant, of each
-        //   branch's flow, before any branch outage
-        let mut flow = self.base_terms(l);
-        let mut outaged_flow = outaged.map(|(_, k_internal, _)| self.base_terms(k_internal));
+        // The PTDF rows of the branch and the outaged one, where something needs them
+        let ptdf = if matches!(form, CutForm::Outputs(_)) || !outage.lost.is_empty() {
+            let mut rows = vec![branch];
+            rows.extend(outaged.map(|(k, _, _)| k));
+            sensitivity.ptdf_rows(&rows)?
+        } else {
+            Vec::new()
+        };
+        // Each branch's base flow, then what a generator outage adds to it, before any branch
+        //   outage
+        let (mut flow, mut outaged_flow) = match form {
+            CutForm::Angles => (
+                self.base_terms(l),
+                outaged.map(|(_, k_internal, _)| self.base_terms(k_internal)),
+            ),
+            CutForm::Outputs(flows) => (
+                self.output_terms(&ptdf[0], flows[branch], pg_mw),
+                outaged.map(|(k, _, _)| self.output_terms(&ptdf[1], flows[k], pg_mw)),
+            ),
+        };
         if !outage.lost.is_empty() {
             let lost: f64 = outage.lost.iter().map(|&(k, _)| pg_mw[k]).sum();
             let points: Vec<(f64, &Participant)> = (outage.participants.iter())
@@ -375,9 +441,6 @@ impl DcCheck {
             let delta_mw = balance(&points, lost).map_err(|_| {
                 invalid("the participants can't make up the contingency's lost output")
             })?;
-            let mut rows = vec![branch];
-            rows.extend(outaged.map(|(k, _, _)| k));
-            let ptdf = sensitivity.ptdf_rows(&rows)?;
             response_terms(&mut flow, &ptdf[0], outage, &points, delta_mw);
             if let Some(outaged_flow) = &mut outaged_flow {
                 response_terms(outaged_flow, &ptdf[1], outage, &points, delta_mw);
@@ -387,15 +450,24 @@ impl DcCheck {
             flow.add(&outaged_flow, lodf);
         }
         let rating = self.ratings_mw[branch];
+        let least = match form {
+            CutForm::Angles => 0.0,
+            CutForm::Outputs(_) => OUTPUT_TERM_FLOOR,
+        };
         let terms = (flow.angles.into_iter())
-            .map(|(bus, a)| (DcVariable::Va(bus), a))
-            .chain((flow.outputs.into_iter()).map(|(generator, a)| (DcVariable::Pg(generator), a)))
-            .filter(|&(_, a)| a != 0.0);
+            .map(|(bus, a)| (OpfVariable::Va(bus), a))
+            .chain((flow.outputs.into_iter()).map(|(generator, a)| (OpfVariable::Pg(generator), a)))
+            .filter(|&(_, a)| a.abs() > least);
         Ok(LinearConstraint::new(
             terms,
             -rating - flow.constant,
             rating - flow.constant,
         ))
+    }
+
+    /// The base case's DC model
+    pub(super) fn model(&self) -> &DcModel {
+        &self.model
     }
 
     /// Contingency `c`'s outage, or [`PowerflowError::RowOutOfRange`]
@@ -429,6 +501,20 @@ impl DcCheck {
         }
     }
 
+    /// A branch's base flow (MW) as terms on the outputs of the generators in service, by its
+    /// PTDF row `ptdf`, and the constant that makes it `flow_mw` at the outputs `pg_mw`
+    fn output_terms(&self, ptdf: &[f64], flow_mw: f64, pg_mw: &[f64]) -> FlowTerms {
+        let outputs: BTreeMap<usize, f64> = (self.generators.iter().enumerate())
+            .filter_map(|(k, &bus)| Some((k, ptdf[bus?])))
+            .collect();
+        let value: f64 = outputs.iter().map(|(&k, a)| a * pg_mw[k]).sum();
+        FlowTerms {
+            angles: BTreeMap::new(),
+            outputs,
+            constant: flow_mw - value,
+        }
+    }
+
     fn check_with(
         &self,
         va_deg: &[f64],
@@ -458,11 +544,15 @@ impl DcCheck {
 
     /// The base flows (MW, one per case branch row) of the angles `va_deg`, checking the
     /// point's shape
-    fn base_flows(&self, va_deg: &[f64], pg_mw: &[f64]) -> Result<Vec<f64>, PowerflowError> {
+    pub(super) fn base_flows(
+        &self,
+        va_deg: &[f64],
+        pg_mw: &[f64],
+    ) -> Result<Vec<f64>, PowerflowError> {
         super::mismatch(|| "base case va_deg".to_string(), self.buses, va_deg.len())?;
         super::mismatch(
             || "base case pg_mw".to_string(),
-            self.generators,
+            self.generators.len(),
             pg_mw.len(),
         )?;
         let model = &self.model;

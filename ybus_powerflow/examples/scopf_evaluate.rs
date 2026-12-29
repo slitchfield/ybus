@@ -315,7 +315,7 @@ fn response_columns(responses: &Responses, seconds: f64) -> String {
     let mut kinds = std::collections::BTreeMap::new();
     for source in &responses.sources {
         match source {
-            ResponseSource::PowerFlow { iterations: n } => {
+            ResponseSource::PowerFlow { iterations: n, .. } => {
                 power_flow += 1;
                 iterations = iterations.max(*n);
             }
@@ -324,7 +324,7 @@ fn response_columns(responses: &Responses, seconds: f64) -> String {
                 *failures.entry(kind(error)).or_insert(0) += 1;
             }
             ResponseSource::CarriedOver(Fallback::NoParticipatingGenerators) => none += 1,
-            ResponseSource::CarriedOver(Fallback::Infeasible { evaluation }) => {
+            ResponseSource::CarriedOver(Fallback::Infeasible { evaluation, .. }) => {
                 infeasible += 1;
                 let (name, _) = largest_hard(&evaluation.violations);
                 *kinds.entry(name.to_string()).or_insert(0) += 1;
@@ -342,9 +342,11 @@ fn response_columns(responses: &Responses, seconds: f64) -> String {
 
 /// Each contingency's response source: its label, where it came from (`power_flow`, or the
 /// fall-back's kind), the power flow's iterations, the failure's message, the infeasible
-/// response's largest hard violation's kind and value, and the chosen response's penalty
+/// response's largest hard violation's kind and value, the chosen response's penalty, and the
+/// real power a power flow's leaves unbalanced with every participant held (MW)
 fn sources(instance: &GoInstance, responses: &Responses) -> String {
-    let mut text = String::from("ctg,source,iterations,failure,hard_kind,hard_value,penalty\n");
+    let mut text =
+        String::from("ctg,source,iterations,failure,hard_kind,hard_value,penalty,imbalance_mw\n");
     for ((contingency, source), evaluation) in instance
         .contingencies
         .contingencies
@@ -352,8 +354,12 @@ fn sources(instance: &GoInstance, responses: &Responses) -> String {
         .zip(&responses.sources)
         .zip(&responses.evaluations)
     {
+        let imbalance_mw = match source {
+            ResponseSource::PowerFlow { imbalance_mw, .. } => *imbalance_mw,
+            _ => 0.0,
+        };
         let (name, iterations, failure, hard) = match source {
-            ResponseSource::PowerFlow { iterations } => (
+            ResponseSource::PowerFlow { iterations, .. } => (
                 "power_flow",
                 iterations.to_string(),
                 String::new(),
@@ -368,7 +374,7 @@ fn sources(instance: &GoInstance, responses: &Responses) -> String {
             ResponseSource::CarriedOver(Fallback::NoParticipatingGenerators) => {
                 ("no_participants", String::new(), String::new(), ("", 0.0))
             }
-            ResponseSource::CarriedOver(Fallback::Infeasible { evaluation }) => (
+            ResponseSource::CarriedOver(Fallback::Infeasible { evaluation, .. }) => (
                 "infeasible",
                 String::new(),
                 String::new(),
@@ -381,7 +387,7 @@ fn sources(instance: &GoInstance, responses: &Responses) -> String {
         };
         writeln!(
             text,
-            "{},{name},{iterations},{failure},{},{:?},{:?}",
+            "{},{name},{iterations},{failure},{},{:?},{:?},{imbalance_mw:?}",
             contingency.label, hard.0, hard.1, evaluation.penalty
         )
         .unwrap();

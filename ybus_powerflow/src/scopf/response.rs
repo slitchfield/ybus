@@ -9,16 +9,32 @@
 //!   the contingency ([`Evaluator::participating_generators`]) share `Δ_k` by their
 //!   participation factors, each held at a limit it would pass
 //!   ([`DistributedSlack::real_power_limits`]), so their outputs are the ones the evaluator
-//!   recomputes from `Δ_k`. The other generators keep their base case outputs.
+//!   recomputes from `Δ_k`. The other generators keep their base case outputs. Where every
+//!   participant is held, the imbalance left is spread evenly over the buses
+//!   ([`DistributedSlack::imbalance_weights`]), which the evaluator prices: a little at each
+//!   bus stays in its cheapest block.
 //! - **Voltages** (93 to 95): each bus with a generator in service holds its base case voltage
 //!   until its generators reach a reactive limit, and holds it again once its voltage passes
 //!   it the wrong way for the limit ([`ReactiveLimits::TwoWay`]).
+//! - **A voltage past its emergency bound:** the contingency is solved again with each bus that
+//!   would pass one held at it ([`DistributedSlack::voltage_bounds`]), the reactive power that
+//!   takes left as an imbalance there. The evaluator prices an imbalance, where a voltage out of
+//!   bounds makes the whole solution infeasible.
 //! - **Switched shunts** stay at their base case values.
+//! - **A bus the outage leaves with nothing** (no branch, load, shunt or generator in service)
+//!   is left out, keeping its base case voltage. Any other outage that splits the network
+//!   fails.
 //!
 //! **The fall-back.** The response is the power flow's unless it fails, or breaks a hard
 //! constraint by more than the evaluator's tolerance, or pays more penalty than the base case
 //! carried over ([`ScopfSolution::carry_over`]'s response) would. Then it's the carried-over
 //! one, and [`ResponseSource`] says why.
+//!
+//! **What the responses share.** Each power flow solves against the base case's Jacobian, laid
+//! out, ordered and factored once, with an outaged branch's entries zero, and starts from a copy
+//! of the base case's factors, so a response doesn't depend on which others were solved, or on
+//! how many threads. An outage that changes the reference bus or isolates a bus has a Jacobian
+//! of its own.
 //!
 //! [`respond`] answers one contingency, and [`respond_all`] (or `par_respond_all` with the
 //! `rayon` feature) every contingency of an instance:
@@ -41,7 +57,7 @@
 
 use super::evaluation::{CaseEvaluation, Evaluator};
 use super::{ContingencySolution, OperatingPoint, ScopfSolution};
-use crate::ac::{AcModel, AcOptions, DistributedSlack, ReactiveLimits};
+use crate::ac::{AcModel, AcOptions, BaseJacobian, DistributedSlack, ReactiveLimits};
 use crate::case::go::GoInstance;
 use crate::case::{BusType, Case};
 use crate::powerflow_error::PowerflowError;
@@ -54,6 +70,17 @@ pub enum ResponseSource {
     PowerFlow {
         /// Its Newton iterations, summed over its switching rounds
         iterations: usize,
+        /// The real power it leaves unbalanced with every participant at a limit, summed
+        /// over the buses (MW, [`AcSolution::imbalance_mw`](crate::ac::AcSolution::imbalance_mw)),
+        /// or 0.0
+        imbalance_mw: f64,
+        /// The buses held at an emergency voltage bound, at the price of the reactive power that
+        /// takes ([`AcSolution::voltage_held`](crate::ac::AcSolution::voltage_held)), or 0
+        voltage_held: usize,
+        /// If any are held, how far each bus was outside its bounds without that, in row order:
+        /// what [`VoltageTargets`](super::voltage::VoltageTargets) tightens the next base case
+        /// by. Empty otherwise.
+        voltage_excess: Vec<VoltageExcess>,
     },
     /// The base case carried over, since the power flow's response wasn't usable
     CarriedOver(Fallback),
@@ -71,11 +98,17 @@ pub enum Fallback {
     /// couldn't be set up (such as an outage splitting the network into islands)
     Failed(PowerflowError),
     /// The power flow's response breaks a hard constraint, such as a voltage bound, by more
-    /// than [`HARD_TOLERANCE`](super::evaluation::HARD_TOLERANCE)
+    /// than [`HARD_TOLERANCE`](super::evaluation::HARD_TOLERANCE), and holding the voltages at
+    /// their bounds gives no response either: it fails, is infeasible, or costs more than the
+    /// base case carried over
     Infeasible {
         /// The power flow response's evaluation: its largest hard violation is
         /// `evaluation.violations.max_hard()`
         evaluation: Box<CaseEvaluation>,
+        /// Every bus it leaves outside its emergency voltage bounds by more than the
+        /// tolerance, in row order: what [`VoltageTargets`](super::voltage::VoltageTargets)
+        /// tightens the next base case by. Empty if it breaks another hard constraint alone.
+        voltage_excess: Vec<VoltageExcess>,
     },
     /// The power flow's response pays more penalty than the carried-over one
     Costlier {
@@ -83,6 +116,16 @@ pub enum Fallback {
         /// the carried-over response's in [`Response::evaluation`]
         evaluation: Box<CaseEvaluation>,
     },
+}
+
+/// How far a contingency's power flow leaves a bus's voltage outside its emergency bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct VoltageExcess {
+    /// The bus's row
+    pub bus: usize,
+    /// The excess (p.u.): positive above the upper bound, negative below the lower
+    pub excess_pu: f64,
 }
 
 /// One contingency's response: the solution, where it came from, and its evaluation.
@@ -131,7 +174,7 @@ pub fn respond(
             len: instance.outages.len(),
         });
     }
-    respond_with(evaluator, &instance.contingency_case(), c, base)
+    respond_with(evaluator, &Network::new(instance, base), c, base)
 }
 
 /// Every contingency's response to `base`, one after another.
@@ -167,9 +210,9 @@ fn respond_all_with(
 ) -> Result<Responses, PowerflowError> {
     let instance = evaluator.instance();
     check(instance, &base)?;
-    let case = instance.contingency_case();
+    let network = Network::new(instance, &base);
     let contingencies: Vec<usize> = (0..instance.outages.len()).collect();
-    let one = |&c: &usize| respond_with(evaluator, &case, c, &base);
+    let one = |&c: &usize| respond_with(evaluator, &network, c, &base);
     let results: Vec<Result<Response, PowerflowError>> = if parallel {
         crate::opf::batch::par_map(&contingencies, one)
     } else {
@@ -196,26 +239,84 @@ fn check(instance: &GoInstance, base: &OperatingPoint) -> Result<(), PowerflowEr
     base.check(0, instance.case.bus.len(), instance.case.generator.len())
 }
 
-/// Contingency `c`'s response, given the instance's `contingency_case()`
+/// What every response to a base case shares.
+struct Network {
+    /// The instance's `contingency_case()` at the base case, as [`at_base`] sets it
+    case: Case,
+    /// Its Jacobian, or `None` if it has none to share (no reference bus, or islands), when
+    /// each response lays out its own
+    jacobian: Option<BaseJacobian>,
+}
+
+impl Network {
+    fn new(instance: &GoInstance, base: &OperatingPoint) -> Network {
+        let mut case = instance.contingency_case();
+        at_base(&mut case, base);
+        let jacobian = BaseJacobian::new(&case).ok();
+        Network { case, jacobian }
+    }
+}
+
+/// Contingency `c`'s response, given what the responses to `base` share
 fn respond_with(
     evaluator: &Evaluator,
-    contingency_case: &Case,
+    network: &Network,
     c: usize,
     base: &OperatingPoint,
 ) -> Result<Response, PowerflowError> {
     let carried = ScopfSolution::carried_over(evaluator.instance(), c, base);
     let carried_evaluation = evaluator.evaluate_contingency(c, base, &carried)?;
-    let why = match power_flow(evaluator, contingency_case, c, base)? {
+    let why = match power_flow(evaluator, network, c, base, false)? {
         Err(why) => why,
-        Ok((solution, iterations)) => {
+        Ok(Flow {
+            solution,
+            iterations,
+            imbalance_mw,
+            ..
+        }) => {
             let evaluation = evaluator.evaluate_contingency(c, base, &solution)?;
-            match fallback(&evaluation, &carried_evaluation) {
+            let excess = || {
+                (evaluator.voltage_excess(&solution.point.vm_pu))
+                    .map(|(bus, excess_pu)| VoltageExcess { bus, excess_pu })
+                    .collect()
+            };
+            match fallback(&evaluation, &carried_evaluation, excess) {
                 None => {
                     return Ok(Response {
                         solution,
-                        source: ResponseSource::PowerFlow { iterations },
+                        source: ResponseSource::PowerFlow {
+                            iterations,
+                            imbalance_mw,
+                            voltage_held: 0,
+                            voltage_excess: vec![],
+                        },
                         evaluation,
                     })
+                }
+                Some(Fallback::Infeasible {
+                    evaluation,
+                    voltage_excess,
+                }) if !voltage_excess.is_empty() => {
+                    // Again, with the voltages held at their bounds
+                    if let Ok(flow) = power_flow(evaluator, network, c, base, true)? {
+                        let held = evaluator.evaluate_contingency(c, base, &flow.solution)?;
+                        if fallback(&held, &carried_evaluation, Vec::new).is_none() {
+                            return Ok(Response {
+                                solution: flow.solution,
+                                source: ResponseSource::PowerFlow {
+                                    iterations: iterations + flow.iterations,
+                                    imbalance_mw: flow.imbalance_mw,
+                                    voltage_held: flow.voltage_held,
+                                    voltage_excess,
+                                },
+                                evaluation: held,
+                            });
+                        }
+                    }
+                    Fallback::Infeasible {
+                        evaluation,
+                        voltage_excess,
+                    }
                 }
                 Some(why) => why,
             }
@@ -230,11 +331,17 @@ fn respond_with(
 
 /// Why the power flow's response, evaluated as `power_flow`, gives way to the carried-over
 /// one, evaluated as `carried_over`, if it does: it breaks a hard constraint, or it pays more
-/// penalty than a carried-over response that doesn't.
-fn fallback(power_flow: &CaseEvaluation, carried_over: &CaseEvaluation) -> Option<Fallback> {
+/// penalty than a carried-over response that doesn't. `voltage_excess` lists the power flow's
+/// voltages past their bounds.
+fn fallback(
+    power_flow: &CaseEvaluation,
+    carried_over: &CaseEvaluation,
+    voltage_excess: impl FnOnce() -> Vec<VoltageExcess>,
+) -> Option<Fallback> {
     if power_flow.infeasible {
         Some(Fallback::Infeasible {
             evaluation: Box::new(power_flow.clone()),
+            voltage_excess: voltage_excess(),
         })
     } else if !carried_over.infeasible && power_flow.penalty > carried_over.penalty {
         Some(Fallback::Costlier {
@@ -245,15 +352,24 @@ fn fallback(power_flow: &CaseEvaluation, carried_over: &CaseEvaluation) -> Optio
     }
 }
 
-/// Contingency `c`'s power flow response and its iterations, or why there's none. The outer
-/// error is for a contingency the instance doesn't have.
-#[allow(clippy::type_complexity)]
+/// A contingency's power flow response, and what [`ResponseSource::PowerFlow`] says of it
+struct Flow {
+    solution: ContingencySolution,
+    iterations: usize,
+    imbalance_mw: f64,
+    voltage_held: usize,
+}
+
+/// Contingency `c`'s power flow response, with the voltages held within their emergency bounds
+/// if `hold_voltages`, or why there's none. The outer error is for a contingency the instance
+/// doesn't have.
 fn power_flow(
     evaluator: &Evaluator,
-    contingency_case: &Case,
+    network: &Network,
     c: usize,
     base: &OperatingPoint,
-) -> Result<Result<(ContingencySolution, usize), Fallback>, PowerflowError> {
+    hold_voltages: bool,
+) -> Result<Result<Flow, Fallback>, PowerflowError> {
     let instance = evaluator.instance();
     let participating = evaluator.participating_generators(c)?;
     let weights: Vec<f64> = participating
@@ -264,15 +380,21 @@ fn power_flow(
     if !weights.iter().any(|&w| w > 0.0) {
         return Ok(Err(Fallback::NoParticipatingGenerators));
     }
-    let case = response_case(instance, contingency_case, c, base)?;
+    let case = response_case(instance, &network.case, c)?;
     let mut slack = DistributedSlack::new(weights);
     slack.real_power_limits = true;
+    slack.imbalance_weights = Some(vec![1.0; case.bus.len()]);
+    if hold_voltages {
+        let bounds = case.bus.iter().map(|bus| (bus.vmin_pu, bus.vmax_pu));
+        slack.voltage_bounds = Some(bounds.collect());
+    }
     let options = AcOptions {
         reactive_limits: ReactiveLimits::TwoWay,
         ..AcOptions::default()
     };
-    let solved =
-        AcModel::new(&case).and_then(|model| model.solve_distributed(&case, &options, &slack));
+    let solved = AcModel::new(&case).and_then(|model| {
+        model.solve_distributed_from(&case, &options, &slack, network.jacobian.as_ref())
+    });
     Ok(match solved {
         Err(error) => Err(Fallback::Failed(error)),
         Ok(solution) => {
@@ -286,44 +408,49 @@ fn power_flow(
                 pg_mw: solution.pg_mw,
                 qg_mvar: solution.qg_mvar,
             };
-            Ok((
-                ContingencySolution::new(point, delta_mw),
-                solution.iterations,
-            ))
+            Ok(Flow {
+                solution: ContingencySolution::new(point, delta_mw),
+                iterations: solution.iterations,
+                imbalance_mw: solution.imbalance_mw,
+                voltage_held: solution.voltage_held.len(),
+            })
         }
     })
 }
 
-/// Contingency `c`'s network for its power flow: `contingency_case` with the outage applied,
-/// starting from `base`'s voltages, with its outputs and switched shunts. Each bus with a
-/// generator in service holds its voltage at `base`'s (the set point of 93 to 95) as a PV bus,
-/// the reference staying one if it has one, and the other buses are PQ, whatever the case's
-/// bus types: the evaluator holds every generator to (93 to 95).
+/// Contingency `c`'s network for its power flow: `base_case`, the network at the base case
+/// ([`at_base`]), with the outage applied. A bus the outage leaves without a generator in service
+/// is PQ, and one it leaves with nothing is isolated.
 fn response_case(
     instance: &GoInstance,
-    contingency_case: &Case,
+    base_case: &Case,
     c: usize,
-    base: &OperatingPoint,
 ) -> Result<Case, PowerflowError> {
-    let mut case = instance.outages[c].apply(contingency_case)?;
+    let mut case = instance.outages[c].apply(base_case)?;
+    set_bus_types(&mut case);
     let rows = case.bus_indices();
-    let mut has_generator = vec![false; case.bus.len()];
+    for &branch in &instance.outages[c].branches {
+        for label in [case.branch[branch].from_label, case.branch[branch].to_label] {
+            if left_with_nothing(&case, rows[&label]) {
+                case.bus[rows[&label]].bus_type = BusType::Isolated;
+            }
+        }
+    }
+    Ok(case)
+}
+
+/// Sets `case` to `base`'s voltages, outputs and switched shunts, with each generator's set point
+/// its bus's voltage at `base` (the set point of 93 to 95).
+fn at_base(case: &mut Case, base: &OperatingPoint) {
+    let rows = case.bus_indices();
     for (k, generator) in case.generator.iter_mut().enumerate() {
-        let bus = rows[&generator.bus_label];
         generator.pg_mw = base.pg_mw[k];
         generator.qg_mvar = base.qg_mvar[k];
-        generator.vg_pu = base.vm_pu[bus];
-        has_generator[bus] |= generator.status;
+        generator.vg_pu = base.vm_pu[rows[&generator.bus_label]];
     }
     for (i, bus) in case.bus.iter_mut().enumerate() {
         bus.vm_pu = base.vm_pu[i];
         bus.va_deg = base.va_deg[i];
-        bus.bus_type = match bus.bus_type {
-            BusType::Isolated => BusType::Isolated,
-            BusType::Ref if has_generator[i] => BusType::Ref,
-            _ if has_generator[i] => BusType::PV,
-            _ => BusType::PQ,
-        };
     }
     for shunt in &mut case.switched_shunt {
         if shunt.status {
@@ -331,7 +458,37 @@ fn response_case(
             shunt.bs_mvar = base.bs_mvar[rows[&shunt.bus_label]];
         }
     }
-    Ok(case)
+    set_bus_types(case);
+}
+
+/// Makes each bus with a generator in service a PV bus, which holds its voltage, the reference
+/// staying one if it has one, and the other buses PQ, whatever `case`'s bus types: the evaluator
+/// holds every generator to (93 to 95). Isolated buses stay so.
+fn set_bus_types(case: &mut Case) {
+    let rows = case.bus_indices();
+    let mut has_generator = vec![false; case.bus.len()];
+    for generator in &case.generator {
+        has_generator[rows[&generator.bus_label]] |= generator.status;
+    }
+    for (bus, has_generator) in case.bus.iter_mut().zip(has_generator) {
+        bus.bus_type = match bus.bus_type {
+            BusType::Isolated => BusType::Isolated,
+            BusType::Ref if has_generator => BusType::Ref,
+            _ if has_generator => BusType::PV,
+            _ => BusType::PQ,
+        };
+    }
+}
+
+/// Whether nothing in service is at `case`'s bus row `row`: no branch, load, shunt or
+/// generator. Its voltage then matters to nothing else.
+fn left_with_nothing(case: &Case, row: usize) -> bool {
+    let bus = &case.bus[row];
+    let label = bus.bus_label;
+    [bus.pd_mw, bus.qd_mvar, bus.gs_mw, bus.bs_mvar] == [0.0; 4]
+        && !(case.branch.iter()).any(|b| b.status && (b.from_label == label || b.to_label == label))
+        && !(case.generator.iter()).any(|g| g.status && g.bus_label == label)
+        && !(case.switched_shunt.iter()).any(|s| s.status && s.bus_label == label)
 }
 
 #[cfg(test)]
@@ -372,6 +529,15 @@ mod tests {
 
     #[test]
     fn the_power_flow_s_response_stands_unless_infeasible_or_costlier() {
+        let excess = || {
+            vec![VoltageExcess {
+                bus: 7,
+                excess_pu: 2e-4,
+            }]
+        };
+        let fallback = |ours: &CaseEvaluation, carried: &CaseEvaluation| {
+            super::fallback(ours, carried, excess)
+        };
         let carried = evaluation(100.0, 0.0);
         assert_eq!(fallback(&evaluation(50.0, 0.0), &carried), None);
         assert_eq!(fallback(&evaluation(100.0, 0.0), &carried), None);
@@ -385,7 +551,8 @@ mod tests {
         assert_eq!(
             fallback(&evaluation(50.0, 2e-4), &carried),
             Some(Fallback::Infeasible {
-                evaluation: Box::new(evaluation(50.0, 2e-4))
+                evaluation: Box::new(evaluation(50.0, 2e-4)),
+                voltage_excess: excess(),
             })
         );
         // Against an infeasible carried-over response, a feasible one stands at any price
@@ -394,7 +561,8 @@ mod tests {
         assert_eq!(
             fallback(&evaluation(0.5, 3e-4), &infeasible),
             Some(Fallback::Infeasible {
-                evaluation: Box::new(evaluation(0.5, 3e-4))
+                evaluation: Box::new(evaluation(0.5, 3e-4)),
+                voltage_excess: excess(),
             })
         );
     }

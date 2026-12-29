@@ -78,7 +78,7 @@ pub fn base_case_soft_limits() -> SoftLimits {
 
 /// The price of one contingency's flow over a branch's rating, for a cut
 /// ([`DcCheck::cut`](super::dc::DcCheck::cut)) made soft with
-/// [`LinearConstraint::soft`](crate::opf::dc::LinearConstraint::soft): Table 50's blocks
+/// [`LinearConstraint::soft`](crate::opf::LinearConstraint::soft): Table 50's blocks
 /// ([`PENALTY_BLOCKS_MVA`], then unbounded, at [`PENALTY_PRICES`]) weighted by
 /// `(1 − δ)/max(1, K)` ([`BASE_CASE_WEIGHT`]), as one of `contingencies` (`K`) contingencies'
 /// penalty enters the objective. The evaluator prices a branch once, on the larger of its
@@ -109,7 +109,7 @@ pub struct Violation {
 
 impl Violation {
     /// No violation, nowhere: a kind of constraint that isn't evaluated
-    const NONE: Violation = Violation {
+    pub(super) const NONE: Violation = Violation {
         value: 0.0,
         row: None,
     };
@@ -573,6 +573,50 @@ impl<'a> Evaluator<'a> {
     pub fn evaluate_base(&self, base: &OperatingPoint) -> Result<CaseEvaluation, PowerflowError> {
         self.check_point(base, 0)?;
         Ok(self.base_case(&self.point(base)))
+    }
+
+    /// The buses whose voltage in `vm_pu` is outside its emergency bounds by more than
+    /// [`HARD_TOLERANCE`], with the excess (p.u.), negative below the lower bound
+    pub(crate) fn voltage_excess<'v>(
+        &'v self,
+        vm_pu: &'v [f64],
+    ) -> impl Iterator<Item = (usize, f64)> + 'v {
+        (vm_pu.iter().enumerate()).filter_map(|(i, &vm)| {
+            let (above, below) = (vm - self.emax[i], vm - self.emin[i]);
+            if above > HARD_TOLERANCE {
+                Some((i, above))
+            } else if below < -HARD_TOLERANCE {
+                Some((i, below))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Case branch row `branch`'s loading at `point` as its contingency rating limits it
+    /// (MVA): the rating plus the larger of its ends' excesses over it, negative for an end
+    /// under it. The branch is taken as in service, if the case has it so.
+    pub(crate) fn contingency_loading(&self, branch: usize, point: &OperatingPoint) -> f64 {
+        let point = self.point(point);
+        let lines = self.lines.len();
+        let (flows, branch, volts) = if branch < lines {
+            let line = &self.lines[branch];
+            // a line's rating is on its current, R·v
+            let volts = (point.vm[line.from], point.vm[line.to]);
+            (line_flows(line, &point), line, volts)
+        } else {
+            let transformer = &self.transformers[branch - lines];
+            (
+                transformer_flows(transformer, &point),
+                transformer,
+                (1.0, 1.0),
+            )
+        };
+        let [pf, qf, pt, qt] = flows;
+        let rate = branch.rate_c;
+        let from = (pf * pf + qf * qf).sqrt() - rate * volts.0;
+        let to = (pt * pt + qt * qt).sqrt() - rate * volts.1;
+        (rate + from.max(to)) * self.base_mva
     }
 
     /// Contingency `c`'s evaluation (`evaluation.py`'s `eval_ctg`), counting from 0 in the

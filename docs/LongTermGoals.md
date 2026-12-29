@@ -103,6 +103,25 @@ Phase S5's decisions are made too (2026-12-26). A DC SCOPF of the base case disp
 contingencies entering by screening: each round, each violated contingency's worst branch,
 the largest overloads first, enters as a cut priced in Table 50's blocks, generator outages
 by a linear participation response. It's judged as a DC problem; scoring waits for S6.
+Phase S5 is complete (2026-12-26): `scopf::dc` checks every contingency and solves the DC SCOPF
+by screening. Its survey met its bar
+([`scopf-s5-dc-2026-12-26.md`](benchmarks/scopf-s5-dc-2026-12-26.md)): all 240 scenarios end
+secure, in 3 to 11 rounds, every overload left one the OPF chose to pay for.
+Phase S6's decisions are made too (2026-12-28). The AC SCOPF is a loop around one AC base case:
+solve it, answer every contingency by S4's responses, tighten the voltages and add the
+flow cuts that the responses show are needed, and solve again, keeping the best-scoring round.
+The cuts are soft, priced as the evaluator charges an overload, and in the generators' outputs.
+Contingencies inside the OPF wait for goal 7, since they need soft limits. The loop is built
+(`scopf::ac`): on each network's first and fifth Offline scenarios it takes S4's objective from
+between 3.6e4 and 6.1e7 $/h to within 12% of the generation cost, but for Network 10's fifth, 2.7
+times its cost. Trials set when it stops, after 5 rounds without an improvement and 14 at most,
+and changed no other setting. S6's survey met its bar on its second run
+([`scopf-s6-ac-2026-12-28.md`](benchmarks/scopf-s6-ac-2026-12-28.md)): all 240 scenarios are
+feasible and better than S4's, in under 10 minutes each. Responses that hold a voltage bound, and a
+second try at a failed round 0, followed. The survey again with both
+([`scopf-s6-ac-2026-12-29.md`](benchmarks/scopf-s6-ac-2026-12-29.md)) leaves 3 scenarios over 25%
+above their generation cost, all Network 03's, where 12 were, and takes at most 394 s. It covers
+phase S7 too.
 
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 
