@@ -13,48 +13,21 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
 
 ## [0.6.0](https://github.com/slitchfield/ybus/compare/v0.5.0...v0.6.0) - 2026-12-29
 
-### Other
-
-- Hold voltage bounds in the responses, and retry round 0 with the margin (S6)
-- Lower the AC SCOPF's round limit to 14 (S6 item 8)
-- Settle the AC SCOPF's defaults by trials (S6 item 6)
-- Add the AC SCOPF's example and trial settings (S6 item 6)
-- Add the AC SCOPF's loop, ac_scopf (S6 item 5)
-- Tighten the base case's voltages by the responses (S6 item 4)
-- Take the caller's linear constraints in the AC OPF (S6 item 3)
-- Reuse the base case's Jacobian across the responses (S6 item 2)
-- Answer the contingencies S4 left failing (S6 item 1)
-- Keep every cut version, factor by LDLᵀ, and make the DC survey resumable
-- Add the DC SCOPF's screening loop (S5 items 5 and 6)
-- Add the DC contingency cuts (S5 item 4)
-- Add the DC contingency check (S5 item 3)
-- Add the caller's constraints to the DC OPF (S5 item 2)
-- Add soft limits to the DC OPF (S5 item 1)
-- Merge pull request #138 from slitchfield/dev/scopf-s4
-- Record S4's survey: power flow responses on all 240 GO scenarios
-- Write S4's survey bar, and add the responses to the SCOPF survey
-- Answer each contingency by a power flow: scopf::response
-- Switch voltage control both ways at reactive limits: ReactiveLimits::TwoWay
-- Hold a distributed slack's generators within their real power limits
-- Distribute the AC power flow's slack over weighted generators
-- Trim the three slowest parallel-equals-serial tests
-- Write S3's survey bar, and add the soft baseline to its script
-- Defer the soft limits' robustness to goal 7, and check the data
-- Add soft limits to the AC OPF, priced in Challenge 1's blocks
-- Limit current-rated branches by current in the AC OPF
-- Give each branch a rating kind: apparent power or current
-- Write the evaluator survey's bar, and its script
-- Cross-check the evaluator against evaluation.py
-- Carry a base case over to the contingencies, for the baseline
-- Build the c_slack solution and score with it
-- Port the competition's evaluator
-- Read and write the SCOPF's solution files
-- Add the SCOPF's solution types
-- Fall back from MIPS to the predictor-corrector method in the OPFs
-- Rework the GO survey's diagnosis for continuous switched shunts
-- Make switched shunts AC OPF variables, with a Fixed opt-out
-- Keep switched shunts in a list of their own on Case
-- Mark Case and the OPF solutions non_exhaustive, and add Case::new
+The security-constrained OPF of the GO Competition's Challenge 1, a first version (goal 3,
+`docs/ScopfChecklist.md`, all its phases): its evaluator, the pieces the formulation needs of
+the power flow and the OPFs, and two SCOPFs, DC (`scopf::dc::dc_scopf`) and AC
+(`scopf::ac::ac_scopf`).
+- **What the AC SCOPF does:** on each of the 240 scenarios of Challenge 1's original bundles it
+  gives a solution the evaluator finds feasible, in at most 394 s on an i7-14700K. All but 3 are
+  within 25% of the solution's own generation cost
+  (`docs/benchmarks/scopf-s6-ac-2026-12-29.md`).
+- **What it's not yet:** compared with the competition's entrants. Its settings were chosen on
+  those same scenarios. Some contingencies' power flows don't converge, and a few of the loops
+  end early on an OPF that fails.
+- **Why a minor release:** six breaking changes to `ybus_powerflow`, and defaults that change
+  the OPF's results for GO cases, and for solves MIPS doesn't finish. Both are under Changed. A
+  MATPOWER case's OPF that MIPS converges on is unchanged, bit for bit.
+- **`ybus_sparse`, `ybus_ipm` and `ybus_cuda`** are unchanged, released at the shared version.
 
 ### Added
 
@@ -188,9 +161,10 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   one. Each is solved by the distributed slack over the contingency's participating
   generators, weighted by their factors and held within their real power limits, with
   `TwoWay` reactive limits around the base case's voltages and the switched shunts at the
-  base case's values. Where the power flow fails, or no generator participates, or its
-  response breaks a hard constraint or pays more than carrying the base case over, the
-  response is the carried-over one, and `ResponseSource` says why. On GO Network 01's first
+  base case's values, and a bus that would pass its emergency voltage bound held at it. Where
+  the power flow fails, or no generator participates, or its response still breaks a hard
+  constraint or pays more than carrying the base case over, the response is the carried-over
+  one, and `ResponseSource` says why. On GO Network 01's first
   scenario, from the AC OPF's base case, 305 of the 377 contingencies are answered by the
   power flow, and the objective falls from 34.1 million to 10.2 million, still feasible.
   - **The base case's Jacobian is reused** (goal 3, phase S6): laid out, ordered and factored
@@ -202,7 +176,7 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
     (`docs/benchmarks/scopf-s4-responses-2026-12-25.md`): the power flow answers 83% of the
     245,702 contingencies, every solution stays feasible, and the summed objective falls to
     27% of the carried-over baseline's. Most of the rest fall back for a voltage past its
-    emergency bounds, which only an OPF's response could avoid.
+    emergency bounds, which are now held (`voltage_bounds`, below).
   - **Two kinds of failure answered since that survey** (goal 3, phase S6): participants all
     held at their limits, what's left spread evenly over the buses and reported in
     `ResponseSource::PowerFlow`'s `imbalance_mw`; and an outage that leaves a bus with
@@ -266,8 +240,9 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   - The `ac_scopf` example, and `scripts/benchmark-scopf.sh`'s `YBUS_BENCH_AC=1` mode, which
     runs it at any settings.
   - Surveyed on all 240 scenarios of Challenge 1's original bundles
-    (`docs/benchmarks/scopf-s6-ac-2026-12-29.md`): every solution is feasible and better than
-    S4's, at 3.4% of its objective by the geometric mean, in at most 394 s on an i7-14700K.
+    (`docs/benchmarks/scopf-s6-ac-2026-12-29.md`): every solution is feasible, its
+    objective 3.4% of the untightened AC OPF's with `respond_all` by the geometric mean, in at
+    most 394 s on an i7-14700K.
 - **Voltage bounds in the distributed slack, `DistributedSlack::voltage_bounds`** (goal 3, phase
   S6): a bus that would pass its bound is held at it, its reactive power left out of balance by
   what that takes (`AcSolution::voltage_held`). `scopf::response` uses it for a contingency whose

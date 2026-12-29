@@ -19,9 +19,11 @@ Power flow for electrical grids, validated against
   (`opf::ac::AcOpfModel`, `opf::dc::DcOpfModel`), and batches of a case's outages
   (`opf::batch`).
 - **GO Challenge 1 instances,** ARPA-E's security-constrained AC OPF data, read into a case
-  and its contingencies (`case::go::GoInstance`; see below), and the solutions the
-  competition scored (`scopf::ScopfSolution`), with its evaluator ported
-  (`scopf::evaluation`), toward its security-constrained OPF.
+  and its contingencies (`case::go::GoInstance`; see below).
+- **Their security-constrained OPF,** AC (`scopf::ac::ac_scopf`) and DC
+  (`scopf::dc::dc_scopf`), scored by a port of the competition's evaluator
+  (`scopf::evaluation`). It's a first version, not yet compared with the competition's
+  entrants.
 - **Islands and bridges** of a network (`islands::find_islands`, `islands::find_bridges`).
 
 The linear algebra is [`ybus_sparse`](https://crates.io/crates/ybus_sparse)'s.
@@ -137,13 +139,47 @@ fn main() -> Result<(), PowerflowError> {
   OPF chooses each one's susceptance within it, as Challenge 1 does (`SwitchedShunts`, which
   can hold each at its initial susceptance instead), while the power flows hold it there.
 - **What the `Case` can't hold:** its limits are the base case's;
-  `GoInstance::contingency_case` gives the emergency ratings and voltage limits. Challenge 1's
-  penalties on overloads and its participation-factor response aren't modelled, so these OPFs
-  aren't its SC-ACOPF.
+  `GoInstance::contingency_case` gives the emergency ratings and voltage limits. These OPFs
+  alone don't model Challenge 1's penalties or its participation-factor response: `scopf`,
+  below, does.
 - **Validated** on all 240 scenarios of the two original datasets' bundles: each reads, its
   bus power balance agrees with the formulation's equations within 1e-11 p.u., and its DC OPF
   converges ([the survey](https://github.com/slitchfield/ybus/blob/main/docs/benchmarks/go-c1-reader-2026-12-24.md)).
   The data is on [OEDI](https://doi.org/10.25984/2437761), under CC BY 4.0.
+
+## Solving a GO Challenge 1 instance
+
+`scopf::ac::ac_scopf` solves an instance's security-constrained AC OPF: it solves the base
+case, answers every contingency by a power flow, scores the whole as the competition's evaluator
+did, tightens the base case by what the contingencies broke, and solves again, keeping the best.
+
+```rust,no_run
+use std::path::Path;
+use ybus_powerflow::case::go::GoInstance;
+use ybus_powerflow::scopf::ac::{ac_scopf, AcScopfOptions};
+use ybus_powerflow::scopf::evaluation::Evaluator;
+use ybus_powerflow::PowerflowError;
+
+fn main() -> Result<(), PowerflowError> {
+    let instance = GoInstance::from_scenario_dir("Network_01O-10/scenario_1")?;
+    let evaluator = Evaluator::new(&instance)?;
+
+    // Or par_ac_scopf, with the rayon feature: the contingencies in parallel
+    let answer = ac_scopf(&evaluator, &AcScopfOptions::default())?;
+    let score = &answer.evaluation;
+    println!("{:.2} $/h, of it {:.2} generation cost", score.objective, score.cost);
+
+    // The competition's solution1.txt and solution2.txt
+    let (base, contingencies) = (Path::new("solution1.txt"), Path::new("solution2.txt"));
+    answer.solution.write_files(&instance, base, contingencies)
+}
+```
+
+- **Surveyed** on the same 240 scenarios: every solution is feasible by the evaluator, all but 3
+  within 25% of their own generation cost, in at most 394 s on a 28-thread desktop
+  ([the survey](https://github.com/slitchfield/ybus/blob/main/docs/benchmarks/scopf-s6-ac-2026-12-29.md)).
+- **A first version:** its settings were chosen on those scenarios, and it hasn't been compared
+  with the competition's entrants.
 
 ## Features
 
