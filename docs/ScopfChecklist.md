@@ -2781,6 +2781,8 @@ OUTPUT: best, as solution1.txt and solution2.txt
       the survey, taken up with the maintainer 2026-12-29). The margin's points all lie within the
       limits, so its solution is one of the untightened problem's. If it fails too, the first
       failure's answer stands, as now, and a round's record says whether its OPF had the margin.
+      - **Done (2026-12-29),** by the bar below: the three loops expected to go past round 0 do,
+        ending 27% to 32% lower. Network 05's 05R-10 scenario 6 fails with the margin too.
 - [x] **Responses that hold a voltage bound** (likewise). Where a contingency's power flow leaves
       buses outside their emergency bounds, it's solved again with each such bus held at its
       bound, the reactive power that takes left as an imbalance at the bus, which the evaluator
@@ -2799,6 +2801,14 @@ OUTPUT: best, as solution1.txt and solution2.txt
            within 25% of their cost, or are diagnosed.
         3. Of the four loops that failed in round 0, the three the margin solves go on past it.
         4. A scenario over 1% worse than in the survey is diagnosed.
+      - **Done (2026-12-29),** the bar met
+        ([`scopf-s6-ac-2026-12-29.md`](benchmarks/scopf-s6-ac-2026-12-29.md)): no response is
+        discarded for a voltage in any round, and every scenario of Networks 05 and 10 is within
+        25% of its cost, where nine weren't. 18 scenarios improve by over 1%, by up to 61%, none
+        is worse by over 0.72%, and the 96 that couldn't change didn't.
+      - **The slowest takes 394 s,** not 592 s: the loops reach their best in fewer rounds.
+      - **What's left:** the power flows that don't converge, 32 at the best rounds, not
+        diagnosed; and on Network 10's scenario 2 one bus held 2.3 p.u. short.
 
 **Left for later:** responses that move the shunts, and contingencies inside the OPF, both
 waiting on goal 7.
@@ -2808,7 +2818,8 @@ waiting on goal 7.
 - [x] **Covered by S6's survey** (decided with the maintainer, 2026-12-29): every scenario solved
       and scored by S2's evaluator, under a bar written before it ran, against `c_slack` and S4's
       record, with times
-      ([`scopf-s6-ac-2026-12-28.md`](benchmarks/scopf-s6-ac-2026-12-28.md)).
+      ([`scopf-s6-ac-2026-12-28.md`](benchmarks/scopf-s6-ac-2026-12-28.md), and again with S6's
+      follow-ups, [`scopf-s6-ac-2026-12-29.md`](benchmarks/scopf-s6-ac-2026-12-29.md)).
 
 ## Later
 

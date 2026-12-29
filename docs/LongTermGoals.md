@@ -117,8 +117,11 @@ between 3.6e4 and 6.1e7 $/h to within 12% of the generation cost, but for Networ
 times its cost. Trials set when it stops, after 5 rounds without an improvement and 14 at most,
 and changed no other setting. S6's survey met its bar on its second run
 ([`scopf-s6-ac-2026-12-28.md`](benchmarks/scopf-s6-ac-2026-12-28.md)): all 240 scenarios are
-feasible and better than S4's, in under 10 minutes each. 12 are over 25% above their generation
-cost, most from a few responses discarded for small voltage breaches.
+feasible and better than S4's, in under 10 minutes each. Responses that hold a voltage bound, and a
+second try at a failed round 0, followed. The survey again with both
+([`scopf-s6-ac-2026-12-29.md`](benchmarks/scopf-s6-ac-2026-12-29.md)) leaves 3 scenarios over 25%
+above their generation cost, all Network 03's, where 12 were, and takes at most 394 s. It covers
+phase S7 too.
 
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 

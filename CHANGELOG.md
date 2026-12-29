@@ -221,8 +221,8 @@ version bump (0.1 to 0.2) may break the API, and a patch bump doesn't.
   - The `ac_scopf` example, and `scripts/benchmark-scopf.sh`'s `YBUS_BENCH_AC=1` mode, which
     runs it at any settings.
   - Surveyed on all 240 scenarios of Challenge 1's original bundles
-    (`docs/benchmarks/scopf-s6-ac-2026-12-28.md`): every solution is feasible and better than
-    S4's, at 3.5% of its objective by the geometric mean, in at most 592 s on an i7-14700K.
+    (`docs/benchmarks/scopf-s6-ac-2026-12-29.md`): every solution is feasible and better than
+    S4's, at 3.4% of its objective by the geometric mean, in at most 394 s on an i7-14700K.
 - **Voltage bounds in the distributed slack, `DistributedSlack::voltage_bounds`** (goal 3, phase
   S6): a bus that would pass its bound is held at it, its reactive power left out of balance by
   what that takes (`AcSolution::voltage_held`). `scopf::response` uses it for a contingency whose
