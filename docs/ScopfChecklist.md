@@ -2764,14 +2764,27 @@ OUTPUT: best, as solution1.txt and solution2.txt
 
       Two things to weigh: 592 s is only 8 s inside the limit, and the default was chosen on the
       survey's own scenarios.
-- [ ] **The survey:** the 240 scenarios scored by S2's evaluator, recorded in
+- [x] **The survey:** the 240 scenarios scored by S2's evaluator, recorded in
       `docs/benchmarks/` against the bar, with the CHANGELOG entry. Its times are the
       i7-14700K's, where S1 to S5's were the i7-6600U laptop's, so S4's are taken from round 0
       (the bar's item 10).
+      - **Done (2026-12-28),** the bar met on the second run
+        ([`scopf-s6-ac-2026-12-28.md`](benchmarks/scopf-s6-ac-2026-12-28.md)): all 240 feasible
+        and better than S4's, at 3.5% of its objective (the geometric mean), the slowest in 592 s.
+      - **12 scenarios over 25% above their cost:** on Networks 05 and 10 a few responses
+        discarded, many for a voltage a few 1e-3 p.u. past its bound; on Network 03 the OPF's
+        balance residual and overloads.
+      - **9 loops ended on a failed OPF,** 4 in round 0. Those 4 are feasible, and 3 solve with
+        the loop's voltage margin.
+
+**Follow-ups from the survey,** not started:
+- **Round 0 again with the voltage margin** when its OPF fails.
+- **Responses that keep a voltage bound** when they'd miss it by little, in place of the base
+  case carried over: the largest penalties left.
 
 **Left for later:** responses that move the shunts, and contingencies inside the OPF, both
-waiting on goal 7. S7 is kept as it is; whether item 8 already covers it is decided once it has
-run.
+waiting on goal 7. S7 is kept as it is; whether item 8 already covers it is to be decided with the
+maintainer.
 
 ## Phase S7: The survey
 

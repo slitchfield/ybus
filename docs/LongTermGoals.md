@@ -115,7 +115,10 @@ Contingencies inside the OPF wait for goal 7, since they need soft limits. The l
 (`scopf::ac`): on each network's first and fifth Offline scenarios it takes S4's objective from
 between 3.6e4 and 6.1e7 $/h to within 12% of the generation cost, but for Network 10's fifth, 2.7
 times its cost. Trials set when it stops, after 5 rounds without an improvement and 14 at most,
-and changed no other setting. The survey is next.
+and changed no other setting. S6's survey met its bar on its second run
+([`scopf-s6-ac-2026-12-28.md`](benchmarks/scopf-s6-ac-2026-12-28.md)): all 240 scenarios are
+feasible and better than S4's, in under 10 minutes each. 12 are over 25% above their generation
+cost, most from a few responses discarded for small voltage breaches.
 
 ## 4. Parsing ARPA-E's SC-ACOPF case and contingency files
 
