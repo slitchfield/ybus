@@ -42,8 +42,9 @@
 //!   [`opf::dc::DcOpfModel`]), and [`opf::batch`] solves a case's outages.
 //! - [`islands`]: a network's islands and bridges ([`islands::find_islands`],
 //!   [`islands::find_bridges`]), as MATPOWER's `find_islands` and `find_bridges` define them.
-//! - [`scopf`]: toward the security-constrained OPF of the GO Competition's Challenge 1, so
-//!   far its solutions ([`scopf::ScopfSolution`]) and its evaluator, ported
+//! - [`scopf`]: the security-constrained OPF of the GO Competition's Challenge 1, AC
+//!   ([`scopf::ac::ac_scopf`]) and DC ([`scopf::dc::dc_scopf`]), its solutions
+//!   ([`scopf::ScopfSolution`]) and the competition's evaluator, ported
 //!   ([`scopf::evaluation::evaluate`]).
 //! - With the `rayon` feature, parallel batches, bit for bit the serial results: a DC study's
 //!   outages and sensitivities, and OPF solves of a case's outages or of many cases on one

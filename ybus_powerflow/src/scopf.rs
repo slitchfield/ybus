@@ -1,9 +1,9 @@
-//! Toward the security-constrained optimal power flow of the GO Competition's Challenge 1
+//! The security-constrained optimal power flow of the GO Competition's Challenge 1
 //! (goal 3, `docs/ScopfChecklist.md`): a base case dispatch, and each contingency's response
 //! to it, scored as the competition scored them.
 //!
-//! So far, the solutions the competition's evaluator scores ([`ScopfSolution`]), as its
-//! `solution1.txt` and `solution2.txt` hold them (the formulation's Appendix E): each bus's
+//! A [`ScopfSolution`] is what the competition's evaluator scores, as its `solution1.txt` and
+//! `solution2.txt` hold it (the formulation's Appendix E): each bus's
 //! voltage and switched shunt susceptance, and each generator's output, in the base case and in
 //! each contingency, with the contingency's real power change `Δ_k`. Read a
 //! [`GoInstance`] for the problem, with [`crate::case::go`].
@@ -13,7 +13,8 @@
 //! evaluator did ([`evaluation::evaluate`]), [`response`] answers each contingency of a given
 //! base case by a power flow ([`response::respond_all`]), [`voltage`] tightens the base case's
 //! voltages by what the responses show ([`voltage::VoltageTargets`]), [`dc`] checks each
-//! contingency of a DC base case ([`dc::DcCheck`]), and [`ac`] puts them together: the AC SCOPF,
+//! contingency of a DC base case ([`dc::DcCheck`]) and solves the DC SCOPF by screening them
+//! ([`dc::dc_scopf`]), and [`ac`] puts them together: the AC SCOPF,
 //! an AC base case solved again and again, tightened by its responses ([`ac::ac_scopf`]).
 //!
 //! Solutions are in the files' units (MW, MVAr, degrees and per unit), indexed by the
